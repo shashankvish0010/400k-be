@@ -1,0 +1,129 @@
+import 'reflect-metadata';
+import express, { Application, Request, Response } from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import dotenv from 'dotenv';
+import { AppDataSource } from './Database/config/database';
+import versionRouter from './routes/versionRouter';
+import { uploadQueueService } from './services/uploadQueueService';
+import { ingestionWorker } from './workers/ingestionWorker';
+
+
+// Load environment variables
+dotenv.config();
+
+// Create Express application
+const app: Application = express();
+const PORT = process.env.PORT || 5000;
+
+// Security and CORS middleware
+app.use(helmet()); // Security headers
+app.use(cors()); // Enable CORS
+
+// Body parsing middleware
+app.use(express.json({ limit: '10mb' })); // Parse JSON bodies
+app.use(express.urlencoded({ extended: true })); // Parse URL-encoded bodies
+
+// Request logging middleware
+app.use((req: Request, res: Response, next: any) => {
+  const start = Date.now();
+  
+  // Log the incoming request
+  console.log(`🔵 ${new Date().toISOString()} - ${req.method} ${req.url}`);
+  
+  // Override res.end to log response
+  const originalEnd = res.end.bind(res);
+  res.end = function(chunk?: any, encoding?: any, cb?: any) {
+    const duration = Date.now() - start;
+    const statusColor = res.statusCode >= 400 ? '🔴' : res.statusCode >= 300 ? '🟡' : '🟢';
+    console.log(`${statusColor} ${new Date().toISOString()} - ${req.method} ${req.url} - ${res.statusCode} - ${duration}ms`);
+    return originalEnd(chunk, encoding, cb);
+  };
+  
+  next();
+});
+
+// Initialize database connection
+AppDataSource.initialize()
+  .then(() => {
+    console.log('✅ Database connection established successfully');
+    uploadQueueService.start();
+    if (process.env.INGESTION_WORKER === 'true') {
+      ingestionWorker.start().catch((e) => console.error('IngestionWorker start failed', e));
+    }
+  })
+  .catch((error: any) => {
+    console.error('❌ Error during database connection:', error);
+    process.exit(1); // Exit if database connection fails
+  });
+
+// API Routes
+app.use('/api/v1', versionRouter);
+
+// Root endpoint
+app.get('/', (req: Request, res: Response) => {
+  res.json({
+    message: 'Welcome to LawFirm AI Backend Server',
+    version: process.env.API_VERSION || 'v1',
+    status: 'running',
+    timestamp: new Date().toISOString(),
+    endpoints: {
+      health: '/health',
+      api: '/api/v1',
+      docs: '/api/v1/docs' // Future documentation endpoint
+    }
+  });
+});
+
+// Health check endpoint
+app.get('/health', (req: Request, res: Response) => {
+  res.status(200).json({
+    status: 'healthy',
+    uptime: process.uptime(),
+    timestamp: new Date().toISOString(),
+    database: AppDataSource.isInitialized ? 'connected' : 'disconnected',
+    environment: process.env.NODE_ENV || 'development',
+    version: process.env.API_VERSION || 'v1'
+  });
+});
+
+// 404 handler for undefined routes
+app.use('*', (req: Request, res: Response) => {
+  res.status(404).json({
+    error: 'Route not found',
+    message: `The requested endpoint ${req.originalUrl} does not exist`,
+    path: req.originalUrl,
+    method: req.method,
+    availableEndpoints: [
+      '/',
+      '/health',
+      '/api/v1/*'
+    ]
+  });
+});
+
+// Global error handling middleware
+app.use((err: Error, req: Request, res: Response, next: any) => {
+  console.error('❌ Error:', err.message);
+  console.error('Stack:', err.stack);
+  
+  res.status(500).json({
+    error: 'Internal server error',
+    message: process.env.NODE_ENV === 'development' ? err.message : 'Something went wrong',
+    timestamp: new Date().toISOString()
+  });
+});
+
+// Start server
+app.listen(PORT, () => {
+  console.log('🚀 ======================================');
+  console.log(`   LawFirm AI Backend Server Started`);
+  console.log('🚀 ======================================');
+  console.log(`📍 Environment: ${process.env.NODE_ENV || 'development'}`);
+  console.log(`🔗 Server URL: http://localhost:${PORT}`);
+  console.log(`💚 Health check: http://localhost:${PORT}/health`);
+  console.log(`🔧 API Base: http://localhost:${PORT}/api/v1`);
+  console.log('🚀 ======================================');
+});
+
+export default app; 

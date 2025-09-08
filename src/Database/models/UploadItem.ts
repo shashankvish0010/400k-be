@@ -1,0 +1,42 @@
+import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, UpdateDateColumn, ManyToOne, Index } from 'typeorm';
+import { UploadBatch } from './UploadBatch';
+
+export type UploadStatus = 'queued' | 'uploading' | 'uploaded' | 'failed';
+
+@Entity('upload_items')
+export class UploadItem {
+  @PrimaryGeneratedColumn('uuid')
+  id!: string;
+
+  @ManyToOne(() => UploadBatch, (batch) => batch.items, { onDelete: 'CASCADE' })
+  batch!: UploadBatch;
+
+  @Index()
+  @Column({ type: 'varchar', length: 255 })
+  originalFileName!: string;
+
+  @Index()
+  @Column({ type: 'varchar', length: 255 })
+  objectKey!: string;
+
+  @Column({ type: 'varchar', length: 100 })
+  contentType!: string;
+
+  @Column({ type: 'bigint' })
+  contentLength!: string; // store as string to support bigints on JS side
+
+  @Column({ type: 'varchar', length: 20, default: 'queued' })
+  status!: UploadStatus;
+
+  @Column({ type: 'text', nullable: true })
+  errorMessage!: string | null;
+
+  @Column({ type: 'text', nullable: true })
+  presignedUrl!: string | null;
+
+  @CreateDateColumn()
+  createdAt!: Date;
+
+  @UpdateDateColumn()
+  updatedAt!: Date;
+}
