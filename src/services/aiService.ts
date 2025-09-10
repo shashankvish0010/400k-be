@@ -320,6 +320,163 @@ class AIService implements AIProviderAdapter {
     const messages = buildRagMessages(userInput, rag);
     return this.chatStream(messages, options);
   }
+
+  // RAG with automatic context retrieval from OpenSearch
+  async chatWithSearch(
+    userInput: string, 
+    searchOptions: {
+      tenantId?: string;
+      docId?: string;
+      maxResults?: number;
+      minScore?: number;
+      searchType?: 'vector' | 'text' | 'hybrid';
+    } = {},
+    chatOptions?: ChatRequestOptions
+  ): Promise<ChatResponse> {
+    // Import search functions dynamically to avoid circular dependencies
+    const { searchChunksByVector, searchChunksByText, searchChunksHybrid } = await import('./searchService');
+    
+    let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
+
+    try {
+      // Generate embedding for the user input
+      const embedding = await this.embed(userInput);
+      const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
+
+      // Search based on type
+      let searchResults;
+      switch (searchOptions.searchType || 'hybrid') {
+        case 'vector':
+          searchResults = await searchChunksByVector(queryVector, {
+            size: searchOptions.maxResults || 5,
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: searchOptions.minScore
+          });
+          break;
+        case 'text':
+          searchResults = await searchChunksByText(userInput, {
+            size: searchOptions.maxResults || 5,
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: searchOptions.minScore
+          });
+          break;
+        case 'hybrid':
+        default:
+          searchResults = await searchChunksHybrid(queryVector, userInput, {
+            size: searchOptions.maxResults || 5,
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: searchOptions.minScore
+          });
+          break;
+      }
+
+      // Transform search results to RAG context format
+      retrievedContexts = searchResults.map(result => ({
+        id: result.chunk_id,
+        text: result.text,
+        score: result.score,
+        metadata: {
+          doc_id: result.doc_id,
+          page_start: result.page_start,
+          page_end: result.page_end,
+          created_at: result.created_at
+        }
+      }));
+
+    } catch (error) {
+      console.warn('Search failed, proceeding without context:', error);
+    }
+
+    // Build RAG context
+    const ragContext: RagContext = {
+      systemPrompt: 'You are a helpful legal assistant. Use the provided context to answer questions accurately. Always cite the source document and page numbers when available. If the context doesn\'t contain enough information to answer the question, say so clearly.',
+      retrievedContexts
+    };
+
+    // Generate response with RAG
+    return this.chatWithRag(userInput, ragContext, chatOptions);
+  }
+
+  async streamWithSearch(
+    userInput: string, 
+    searchOptions: {
+      tenantId?: string;
+      docId?: string;
+      maxResults?: number;
+      minScore?: number;
+      searchType?: 'vector' | 'text' | 'hybrid';
+    } = {},
+    chatOptions?: ChatRequestOptions
+  ): Promise<Readable> {
+    // Import search functions dynamically to avoid circular dependencies
+    const { searchChunksByVector, searchChunksByText, searchChunksHybrid } = await import('./searchService');
+    
+    let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
+
+    try {
+      // Generate embedding for the user input
+      const embedding = await this.embed(userInput);
+      const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
+
+      // Search based on type
+      let searchResults;
+      switch (searchOptions.searchType || 'hybrid') {
+        case 'vector':
+          searchResults = await searchChunksByVector(queryVector, {
+            size: searchOptions.maxResults || 5,
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: searchOptions.minScore
+          });
+          break;
+        case 'text':
+          searchResults = await searchChunksByText(userInput, {
+            size: searchOptions.maxResults || 5,
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: searchOptions.minScore
+          });
+          break;
+        case 'hybrid':
+        default:
+          searchResults = await searchChunksHybrid(queryVector, userInput, {
+            size: searchOptions.maxResults || 5,
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: searchOptions.minScore
+          });
+          break;
+      }
+
+      // Transform search results to RAG context format
+      retrievedContexts = searchResults.map(result => ({
+        id: result.chunk_id,
+        text: result.text,
+        score: result.score,
+        metadata: {
+          doc_id: result.doc_id,
+          page_start: result.page_start,
+          page_end: result.page_end,
+          created_at: result.created_at
+        }
+      }));
+
+    } catch (error) {
+      console.warn('Search failed, proceeding without context:', error);
+    }
+
+    // Build RAG context
+    const ragContext: RagContext = {
+      systemPrompt: 'You are a helpful legal assistant. Use the provided context to answer questions accurately. Always cite the source document and page numbers when available. If the context doesn\'t contain enough information to answer the question, say so clearly.',
+      retrievedContexts
+    };
+
+    // Generate streaming response with RAG
+    return this.streamWithRag(userInput, ragContext, chatOptions);
+  }
 }
 
 // Singleton export for global use

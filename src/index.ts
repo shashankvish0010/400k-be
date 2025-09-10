@@ -21,7 +21,7 @@ app.use(helmet()); // Security headers
 app.use(cors()); // Enable CORS
 
 // Body parsing middleware
-app.use(express.json({ limit: '10mb' })); // Parse JSON bodies
+app.use(express.json({ limit: '100mb' })); // Parse JSON bodies
 app.use(express.urlencoded({ extended: true })); // Parse URL-encoded bodies
 
 // Request logging middleware

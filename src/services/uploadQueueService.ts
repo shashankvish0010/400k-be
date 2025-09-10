@@ -36,12 +36,16 @@ export class UploadQueueService {
     // Find a small set of queued items and check if they have arrived in S3 (client uploaded via presigned URL)
     const queued = await itemRepo.find({ where: { status: 'queued' as any }, take: 25 });
     if (queued.length === 0) return;
+    
+    console.log(`🔍 UploadQueueService: Checking ${queued.length} queued items...`);
 
     for (const item of queued) {
       try {
+        console.log(`🔍 Checking S3 for item: ${item.objectKey}`);
         const head = new HeadObjectCommand({ Bucket: BUCKET, Key: item.objectKey });
         await s3Client.send(head);
         // If succeeds, mark as uploaded
+        console.log(`✅ Item found in S3, marking as uploaded: ${item.objectKey}`);
         item.status = 'uploaded';
         item.errorMessage = null;
         await itemRepo.save(item);
