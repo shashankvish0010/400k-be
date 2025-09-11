@@ -16,7 +16,7 @@ const router = Router();
 router.use(authenticateToken);
 
 // Send chat message with RAG
-router.post('/send', async (req: AuthenticatedRequest, res: Response) => {
+router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {
     const { message, searchOptions = {} } = req.body;
     
@@ -55,7 +55,7 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response) => {
 });
 
 // Stream chat message with RAG
-router.post('/stream', async (req: AuthenticatedRequest, res: Response) => {
+router.post('/stream', async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {
     const { message, searchOptions = {} } = req.body;
     
@@ -106,7 +106,7 @@ router.post('/stream', async (req: AuthenticatedRequest, res: Response) => {
 });
 
 // Simple chat without RAG (for testing)
-router.post('/simple', async (req: AuthenticatedRequest, res: Response) => {
+router.post('/simple', async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   try {
     const { message } = req.body;
     

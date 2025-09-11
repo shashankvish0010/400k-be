@@ -4,19 +4,19 @@ import bcrypt from "bcryptjs";
 @Entity("users")
 export class User {
   @PrimaryGeneratedColumn("uuid")
-  id: string;
+  id!: string;
 
   @Column({ length: 50 })
-  firstName: string;
+  firstName!: string;
 
   @Column({ length: 50 })
-  lastName: string;
+  lastName!: string;
 
   @Column({ unique: true })
-  email: string;
+  email!: string;
 
   @Column()
-  password: string;
+  password!: string;
 
   @Column({ nullable: true, length: 20 })
   phone?: string;
@@ -26,19 +26,19 @@ export class User {
     enum: ["client", "lawyer", "admin"],
     default: "client"
   })
-  role: string;
+  role!: string;
 
   @Column({ default: true })
-  isActive: boolean;
+  isActive!: boolean;
 
   @Column({ nullable: true })
   lastLogin?: Date;
 
   @CreateDateColumn()
-  createdAt: Date;
+  createdAt!: Date;
 
   @UpdateDateColumn()
-  updatedAt: Date;
+  updatedAt!: Date;
 
   // Instance methods
   async comparePassword(candidatePassword: string): Promise<boolean> {

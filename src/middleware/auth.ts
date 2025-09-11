@@ -5,7 +5,7 @@ import { User } from '../Database/models/User';
 
 const userRepository = AppDataSource.getRepository(User);
 
-export const authenticateToken = async (req: Request, res: Response, next: NextFunction) => {
+export const authenticateToken = async (req: Request, res: Response, next: NextFunction): Promise<Response | void> => {
   try {
     // Get token from header
     const authHeader = req.headers['authorization'];

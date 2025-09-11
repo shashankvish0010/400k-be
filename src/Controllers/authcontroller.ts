@@ -111,7 +111,7 @@ export const signup = async (req: Request, res: Response): Promise<Response> => 
       }
     });
 
-  } catch (error) {
+  } catch (error: any) {
     console.error('Signup error:', error);
     return res.status(500).json({
       success: false,
@@ -190,7 +190,7 @@ export const login = async (req: Request, res: Response): Promise<Response> => {
       }
     });
 
-  } catch (error) {
+  } catch (error: any) {
     console.error('Login error:', error);
     return res.status(500).json({
       success: false,
@@ -230,7 +230,7 @@ export const getProfile = async (req: Request, res: Response): Promise<Response>
       }
     });
 
-  } catch (error) {
+  } catch (error: any) {
     console.error('Get profile error:', error);
     return res.status(500).json({
       success: false,

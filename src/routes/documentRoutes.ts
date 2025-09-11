@@ -97,7 +97,7 @@ router.get('/', (req, res) => {
 });
 
 // Search endpoints
-router.post('/search/vector', async (req: AuthenticatedRequest, res: Response) => {
+router.post('/search/vector', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
     
@@ -118,7 +118,7 @@ router.post('/search/vector', async (req: AuthenticatedRequest, res: Response) =
       tenantId: req.user?.tenantId
     });
 
-    res.json({
+    return res.json({
       success: true,
       data: {
         results,
@@ -128,7 +128,7 @@ router.post('/search/vector', async (req: AuthenticatedRequest, res: Response) =
     });
   } catch (error: any) {
     console.error('Vector search error:', error);
-    res.status(500).json({ 
+    return res.status(500).json({ 
       success: false, 
       message: 'Vector search failed', 
       error: error?.message 
@@ -136,7 +136,7 @@ router.post('/search/vector', async (req: AuthenticatedRequest, res: Response) =
   }
 });
 
-router.post('/search/text', async (req: AuthenticatedRequest, res: Response) => {
+router.post('/search/text', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
     
@@ -153,7 +153,7 @@ router.post('/search/text', async (req: AuthenticatedRequest, res: Response) => 
       tenantId: req.user?.tenantId
     });
 
-    res.json({
+    return res.json({
       success: true,
       data: {
         results,
@@ -163,7 +163,7 @@ router.post('/search/text', async (req: AuthenticatedRequest, res: Response) => 
     });
   } catch (error: any) {
     console.error('Text search error:', error);
-    res.status(500).json({ 
+    return res.status(500).json({ 
       success: false, 
       message: 'Text search failed', 
       error: error?.message 
@@ -171,7 +171,7 @@ router.post('/search/text', async (req: AuthenticatedRequest, res: Response) => 
   }
 });
 
-router.post('/search/hybrid', async (req: AuthenticatedRequest, res: Response) => {
+router.post('/search/hybrid', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
     
@@ -192,7 +192,7 @@ router.post('/search/hybrid', async (req: AuthenticatedRequest, res: Response) =
       tenantId: req.user?.tenantId
     });
 
-    res.json({
+    return res.json({
       success: true,
       data: {
         results,
@@ -202,7 +202,7 @@ router.post('/search/hybrid', async (req: AuthenticatedRequest, res: Response) =
     });
   } catch (error: any) {
     console.error('Hybrid search error:', error);
-    res.status(500).json({ 
+    return res.status(500).json({ 
       success: false, 
       message: 'Hybrid search failed', 
       error: error?.message 
@@ -210,7 +210,7 @@ router.post('/search/hybrid', async (req: AuthenticatedRequest, res: Response) =
   }
 });
 
-router.post('/search/documents', async (req: AuthenticatedRequest, res: Response) => {
+router.post('/search/documents', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
     
@@ -227,7 +227,7 @@ router.post('/search/documents', async (req: AuthenticatedRequest, res: Response
       tenantId: req.user?.tenantId
     });
 
-    res.json({
+    return res.json({
       success: true,
       data: {
         results,
@@ -237,7 +237,7 @@ router.post('/search/documents', async (req: AuthenticatedRequest, res: Response
     });
   } catch (error: any) {
     console.error('Document search error:', error);
-    res.status(500).json({ 
+    return res.status(500).json({ 
       success: false, 
       message: 'Document search failed', 
       error: error?.message 
@@ -245,7 +245,7 @@ router.post('/search/documents', async (req: AuthenticatedRequest, res: Response
   }
 });
 
-router.get('/search/document/:docId/chunks', async (req: AuthenticatedRequest, res: Response) => {
+router.get('/search/document/:docId/chunks', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { docId } = req.params;
     const { size = 100, includeMetadata = false } = req.query;
@@ -257,7 +257,7 @@ router.get('/search/document/:docId/chunks', async (req: AuthenticatedRequest, r
       includeMetadata: includeMetadata === 'true'
     });
 
-    res.json({
+    return res.json({
       success: true,
       data: {
         results,
@@ -267,7 +267,7 @@ router.get('/search/document/:docId/chunks', async (req: AuthenticatedRequest, r
     });
   } catch (error: any) {
     console.error('Get document chunks error:', error);
-    res.status(500).json({ 
+    return res.status(500).json({ 
       success: false, 
       message: 'Failed to get document chunks', 
       error: error?.message 
@@ -275,20 +275,20 @@ router.get('/search/document/:docId/chunks', async (req: AuthenticatedRequest, r
   }
 });
 
-router.delete('/search/document/:docId/chunks', async (req: AuthenticatedRequest, res: Response) => {
+router.delete('/search/document/:docId/chunks', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { docId } = req.params;
 
     // Delete all chunks for a specific document
     await deleteDocumentChunks(docId, req.user?.tenantId);
 
-    res.json({
+    return res.json({
       success: true,
       message: `All chunks for document ${docId} have been deleted`
     });
   } catch (error: any) {
     console.error('Delete document chunks error:', error);
-    res.status(500).json({ 
+    return res.status(500).json({ 
       success: false, 
       message: 'Failed to delete document chunks', 
       error: error?.message 
@@ -296,18 +296,18 @@ router.delete('/search/document/:docId/chunks', async (req: AuthenticatedRequest
   }
 });
 
-router.get('/search/stats', async (req: AuthenticatedRequest, res: Response) => {
+router.get('/search/stats', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     // Get search statistics
     const stats = await getSearchStats();
 
-    res.json({
+    return res.json({
       success: true,
       data: stats
     });
   } catch (error: any) {
     console.error('Get search stats error:', error);
-    res.status(500).json({ 
+    return res.status(500).json({ 
       success: false, 
       message: 'Failed to get search statistics', 
       error: error?.message 
