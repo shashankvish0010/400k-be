@@ -1,3 +1,3 @@
-web: npm --prefix backend run start
-worker: node backend/dist/workers/sqs-embeddings-worker.js
+web: npm run start
+worker: node dist/workers/sqs-embeddings-worker.js
 
