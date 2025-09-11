@@ -5,7 +5,6 @@ import helmet from 'helmet';
 import dotenv from 'dotenv';
 import { AppDataSource } from './Database/config/database';
 import versionRouter from './routes/versionRouter';
-import { uploadQueueService } from './services/uploadQueueService';
 import { ingestionWorker } from './workers/ingestionWorker';
 
 
@@ -47,7 +46,6 @@ app.use((req: Request, res: Response, next: any) => {
 AppDataSource.initialize()
   .then(() => {
     console.log('✅ Database connection established successfully');
-    uploadQueueService.start();
     if (process.env.INGESTION_WORKER === 'true') {
       ingestionWorker.start().catch((e) => console.error('IngestionWorker start failed', e));
     }
