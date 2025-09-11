@@ -16,7 +16,7 @@ const router = Router();
 router.use(authenticateToken);
 
 // Send chat message with RAG
-router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { message, searchOptions = {} } = req.body;
     
@@ -36,7 +36,7 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<v
       ...searchOptions
     });
 
-    res.json({
+    return res.json({
       success: true,
       data: {
         response: response.text,
@@ -46,7 +46,7 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<v
     });
   } catch (error: any) {
     console.error('AI chat error:', error);
-    res.status(500).json({ 
+    return res.status(500).json({ 
       success: false, 
       message: 'Chat failed', 
       error: error?.message 
@@ -55,7 +55,7 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<v
 });
 
 // Stream chat message with RAG
-router.post('/stream', async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+router.post('/stream', async (req: AuthenticatedRequest, res: Response): Promise<Response | void> => {
   try {
     const { message, searchOptions = {} } = req.body;
     
@@ -97,7 +97,7 @@ router.post('/stream', async (req: AuthenticatedRequest, res: Response): Promise
 
   } catch (error: any) {
     console.error('AI chat stream error:', error);
-    res.status(500).json({ 
+    return res.status(500).json({ 
       success: false, 
       message: 'Chat stream failed', 
       error: error?.message 
@@ -106,7 +106,7 @@ router.post('/stream', async (req: AuthenticatedRequest, res: Response): Promise
 });
 
 // Simple chat without RAG (for testing)
-router.post('/simple', async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+router.post('/simple', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { message } = req.body;
     
@@ -122,7 +122,7 @@ router.post('/simple', async (req: AuthenticatedRequest, res: Response): Promise
       { role: 'user', content: message }
     ]);
 
-    res.json({
+    return res.json({
       success: true,
       data: {
         response: response.text,
@@ -132,7 +132,7 @@ router.post('/simple', async (req: AuthenticatedRequest, res: Response): Promise
     });
   } catch (error: any) {
     console.error('Simple AI chat error:', error);
-    res.status(500).json({ 
+    return res.status(500).json({ 
       success: false, 
       message: 'Simple chat failed', 
       error: error?.message 
