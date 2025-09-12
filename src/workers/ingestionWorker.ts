@@ -16,6 +16,11 @@ const BUCKET = process.env.AWS_S3_BUCKET as string;
 const MAX_CONCURRENT_PROCESSING = parseInt(process.env.MAX_CONCURRENT_PROCESSING || '5');
 const MAX_SQS_MESSAGES = parseInt(process.env.MAX_SQS_MESSAGES || '10');
 
+// Polling optimization settings
+const MAX_CONSECUTIVE_EMPTY_POLLS = parseInt(process.env.MAX_CONSECUTIVE_EMPTY_POLLS || '10');
+const MAX_BACKOFF_WAIT_MS = parseInt(process.env.MAX_BACKOFF_WAIT_MS || '30000'); // 30 seconds
+const RESET_POLL_COUNT = parseInt(process.env.RESET_POLL_COUNT || '10000');
+
 // Create concurrency limiter
 const limit = pLimit(MAX_CONCURRENT_PROCESSING);
 
@@ -40,7 +45,7 @@ export class IngestionWorker {
 
   async start() {
     if (this.running) return;
-    await ensureIndices().catch((e) => console.warn('ensureIndices error', e.message));
+    // Note: Indices should be created during deployment, not at worker startup
     this.running = true;
     console.log(`🧵 IngestionWorker started with ${MAX_CONCURRENT_PROCESSING} concurrent processors`);
     this.loopPromise = this.loop();
@@ -50,24 +55,68 @@ export class IngestionWorker {
     this.running = false;
   }
 
+  getHealthStatus() {
+    const uptime = Date.now() - this.processingStats.startTime;
+    return {
+      running: this.running,
+      uptimeMs: uptime,
+      uptimeMinutes: Math.round(uptime / 60000),
+      totalProcessed: this.processingStats.totalProcessed,
+      totalFailed: this.processingStats.totalFailed,
+      totalChunks: this.processingStats.totalChunks,
+      successRate: this.processingStats.totalProcessed + this.processingStats.totalFailed > 0
+        ? Math.round((this.processingStats.totalProcessed / (this.processingStats.totalProcessed + this.processingStats.totalFailed)) * 100)
+        : 0,
+      docsPerMinute: Math.round((this.processingStats.totalProcessed / Math.max(1, uptime / 60000)) * 100) / 100
+    };
+  }
+
   private async loop() {
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     let pollCount = 0;
-    
+    let consecutiveEmptyPolls = 0;
+
     console.log('🔄 Starting SQS ingestion worker loop...');
-    
+
     while (this.running) {
       try {
         pollCount++;
-        console.log(`🔄 Poll attempt #${pollCount} - ${new Date().toISOString()}`);
-        
+
+        // Reset poll count periodically to prevent memory issues
+        if (pollCount >= RESET_POLL_COUNT) {
+          pollCount = 1;
+          console.log('🔄 Poll count reset to prevent memory accumulation');
+        }
+
+        // Only log every 100 polls or when processing messages
+        const shouldLogPoll = pollCount % 100 === 0;
+        if (shouldLogPoll) {
+          console.log(`🔄 Poll attempt #${pollCount} - ${new Date().toISOString()}`);
+        }
+
         // Fetch more messages for parallel processing
         const messages = await receiveIngest(MAX_SQS_MESSAGES, 20);
+
         if (!messages || messages.length === 0) {
-          console.log('⏳ No messages available, waiting 1s before next poll...');
-          await sleep(1000);
+          consecutiveEmptyPolls++;
+
+          // Implement exponential backoff for empty polls
+          let waitTime = 1000; // Base 1 second
+          if (consecutiveEmptyPolls > MAX_CONSECUTIVE_EMPTY_POLLS) {
+            // Cap at configured max wait time
+            waitTime = Math.min(MAX_BACKOFF_WAIT_MS, 1000 * Math.pow(1.5, consecutiveEmptyPolls - MAX_CONSECUTIVE_EMPTY_POLLS));
+          }
+
+          if (shouldLogPoll || consecutiveEmptyPolls % 10 === 0) {
+            console.log(`⏳ No messages available (${consecutiveEmptyPolls} consecutive empty polls), waiting ${waitTime}ms...`);
+          }
+
+          await sleep(waitTime);
           continue;
         }
+
+        // Reset consecutive empty polls counter when we get messages
+        consecutiveEmptyPolls = 0;
 
         console.log(`📦 Processing ${messages.length} message(s) in parallel...`);
         
@@ -89,8 +138,8 @@ export class IngestionWorker {
         this.processingStats.totalProcessed += successful;
         this.processingStats.totalFailed += failed;
         
-        // Log stats every 10 batches
-        if (pollCount % 10 === 0) {
+        // Log stats every 50 successful batches to reduce log noise
+        if (pollCount % 50 === 0 && successful > 0) {
           this.logStats();
         }
         
@@ -111,23 +160,29 @@ export class IngestionWorker {
       const body = JSON.parse(message.Body || '{}');
       console.log('📋 Processing message:', {
         messageId: message.MessageId,
-        type: body.type,
-        bucket: body.bucket,
-        key: body.key,
-        itemId: body.itemId
+        bodyType: typeof body,
+        hasRecords: Array.isArray(body.Records),
+        recordsCount: Array.isArray(body.Records) ? body.Records.length : 0
       });
       
-      if (body.type !== 'INGEST_OBJECT') {
-        console.log('⚠️ Skipping non-ingest message:', body.type);
+      // Handle S3 event notifications (SNS messages)
+      if (body.Records && Array.isArray(body.Records)) {
+        console.log('🔄 Processing S3 event notification...');
+        await this.processS3Event(body);
+      }
+      // Handle custom INGEST_OBJECT messages
+      else if (body.type === 'INGEST_OBJECT') {
+        console.log('🔄 Processing custom ingest message...');
+        await this.processObject(body);
+      }
+      else {
+        console.log('⚠️ Skipping unknown message type:', body.type || 'unknown');
         await deleteMessage(receipt);
         return;
       }
       
-      console.log('🔄 Starting object processing...');
-      await this.processObject(body);
-      
       const processingTime = Date.now() - startTime;
-      console.log(`✅ Object processed successfully in ${processingTime}ms`);
+      console.log(`✅ Message processed successfully in ${processingTime}ms`);
       
       await deleteMessage(receipt);
       console.log('🗑️ Message deleted from queue');
@@ -142,6 +197,38 @@ export class IngestionWorker {
       });
       // Don't delete message to allow retry
       throw err;
+    }
+  }
+
+  private async processS3Event(s3Event: any): Promise<void> {
+    console.log('📦 Processing S3 event with', s3Event.Records.length, 'record(s)');
+    
+    for (const record of s3Event.Records) {
+      try {
+        if (record.eventSource === 'aws:s3' && record.eventName?.startsWith('ObjectCreated')) {
+          const bucket = record.s3.bucket.name;
+          const key = decodeURIComponent(record.s3.object.key.replace(/\+/g, ' '));
+          
+          console.log('📄 Processing S3 object:', { bucket, key });
+          
+          // Process the S3 object
+          await this.processObject({
+            bucket,
+            key,
+            contentType: record.s3.object.contentType || 'application/octet-stream'
+          });
+        } else {
+          console.log('⚠️ Skipping non-ObjectCreated event:', record.eventName);
+        }
+      } catch (err: any) {
+        console.error('❌ Error processing S3 record:', {
+          eventName: record.eventName,
+          bucket: record.s3?.bucket?.name,
+          key: record.s3?.object?.key,
+          error: err?.message
+        });
+        // Continue processing other records
+      }
     }
   }
 
@@ -162,8 +249,19 @@ export class IngestionWorker {
       console.log('✅ S3 object exists');
     } catch (e: any) {
       if (e?.$metadata?.httpStatusCode === 404) {
-        console.log('❌ S3 object not found, skipping...');
-        throw new Error('Object not yet uploaded');
+        console.log('❌ S3 object not found, skipping and marking as processed...');
+        // Update item status if itemId is provided
+        if (itemId) {
+          const repo = AppDataSource.getRepository(UploadItem);
+          const item = await repo.findOne({ where: { id: itemId } });
+          if (item) {
+            item.errorMessage = 'S3 object not found';
+            await repo.save(item);
+            console.log('✅ Upload item marked as failed (object not found)');
+          }
+        }
+        // Return without throwing error to allow SQS message deletion
+        return;
       }
       throw e;
     }
@@ -201,35 +299,81 @@ export class IngestionWorker {
       console.log('⚠️ No chunks created');
       return;
     }
-    console.log(`📦 Created ${chunks.length} chunks`);
+    console.log(`📦 Created ${chunks.length} chunks:`, {
+      totalChunks: chunks.length,
+      chunkSizes: chunks.map(c => c.length),
+      totalTextLength: chunks.reduce((sum, c) => sum + c.length, 0),
+      averageChunkSize: Math.round(chunks.reduce((sum, c) => sum + c.length, 0) / chunks.length)
+    });
 
     // Embeddings (batch)
     console.log('🧠 Generating embeddings...');
-    const embedRes = await aiService.embed(chunks);
-    const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
-    console.log(`🔢 Generated ${vectors.length} embeddings`);
-
-    // Index in parallel
-    console.log('💾 Indexing chunks in OpenSearch...');
-    const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-    const now = new Date().toISOString();
-    
-    // Index chunks in parallel for better performance
-    const indexingPromises = chunks.map(async (chunk, i) => {
-      const chunk_id = uuidv4();
-      await indexChunk({
-        chunk_id,
-        doc_id: itemId || key,
-        text: chunk,
-        knn_vector: vectors[i],
-        model_version: String(modelVersion || ''),
-        created_at: now,
+    try {
+      const embedRes = await aiService.embed(chunks);
+      const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
+      const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+      
+      console.log(`🔢 Generated ${vectors.length} embeddings:`, {
+        vectorCount: vectors.length,
+        vectorDimensions: vectors[0]?.length || 0,
+        model: modelVersion,
+        allVectorsValid: vectors.every(v => Array.isArray(v) && v.length > 0)
       });
-      console.log(`📝 Indexed chunk ${i + 1}/${chunks.length}`);
-    });
-    
-    await Promise.all(indexingPromises);
-    console.log('✅ All chunks indexed successfully');
+      
+      // Validate vectors before indexing
+      const invalidVectors = vectors.filter((v, i) => !Array.isArray(v) || v.length === 0);
+      if (invalidVectors.length > 0) {
+        console.error('❌ Invalid vectors detected:', {
+          invalidCount: invalidVectors.length,
+          invalidIndices: vectors.map((v, i) => !Array.isArray(v) || v.length === 0 ? i : null).filter(i => i !== null)
+        });
+        throw new Error(`Found ${invalidVectors.length} invalid vectors`);
+      }
+
+      // Index in parallel
+      console.log('💾 Indexing chunks in OpenSearch...');
+      const now = new Date().toISOString();
+      
+      // Index chunks in parallel for better performance
+      const indexingPromises = chunks.map(async (chunk, i) => {
+        const chunk_id = uuidv4();
+        console.log(`🔄 Processing chunk ${i + 1}/${chunks.length}:`, {
+          chunk_id,
+          chunk_length: chunk.length,
+          vector_length: vectors[i].length,
+          doc_id: itemId || key
+        });
+        
+        try {
+          await indexChunk({
+            chunk_id,
+            doc_id: itemId || key,
+            text: chunk,
+            knn_vector: vectors[i],
+            model_version: String(modelVersion || ''),
+            created_at: now,
+          });
+          console.log(`✅ Successfully indexed chunk ${i + 1}/${chunks.length}`);
+        } catch (chunkError) {
+          console.error(`❌ Failed to index chunk ${i + 1}/${chunks.length}:`, {
+            chunk_id,
+            error: chunkError
+          });
+          throw chunkError;
+        }
+      });
+      
+      await Promise.all(indexingPromises);
+      console.log('✅ All chunks indexed successfully');
+      
+    } catch (embedError) {
+      console.error('❌ Embedding generation failed:', {
+        error: embedError,
+        chunkCount: chunks.length,
+        textLength: extract.text.length
+      });
+      throw embedError;
+    }
     
     // Update stats
     this.processingStats.totalChunks += chunks.length;

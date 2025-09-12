@@ -1,0 +1,154 @@
+# Environment Variables Configuration
+
+This document lists all the environment variables required for the LawFirm AI Backend project.
+
+## Required Environment Variables
+
+Create a `.env` file in the `backend/` directory with the following variables:
+
+### Server Configuration
+```env
+NODE_ENV=development
+PORT=5000
+API_VERSION=v1
+```
+
+### Database Configuration
+```env
+# PostgreSQL Database
+DB_URI=postgresql://username:password@localhost:5432/lawfirm_db
+DB_HOST=localhost
+DB_PORT=5432
+DB_USERNAME=your_db_username
+DB_PASSWORD=your_db_password
+DB_NAME=lawfirm_db
+DB_SYNCHRONIZE=false
+```
+
+### JWT Authentication
+```env
+JWT_SECRET=your-super-secret-jwt-key-change-this-in-production
+```
+
+### AWS Configuration
+```env
+AWS_REGION=us-east-1
+AWS_ACCESS_KEY_ID=your_aws_access_key_id
+AWS_SECRET_ACCESS_KEY=your_aws_secret_access_key
+
+# S3 Configuration
+AWS_S3_BUCKET=your-s3-bucket-name
+AWS_S3_ACCELERATE=false
+```
+
+### SQS Configuration
+```env
+SQS_QUEUE_URL=https://sqs.us-east-1.amazonaws.com/123456789012/your-queue-name
+SQS_REGION=us-east-1
+```
+
+### AI Service Configuration
+```env
+# AI Provider (openai or anthropic)
+AI_PROVIDER=openai
+
+# OpenAI Configuration
+OPENAI_API_KEY=your_openai_api_key
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=gpt-4o-mini
+OPENAI_EMBEDDING_MODEL=text-embedding-3-small
+
+# Anthropic Configuration
+ANTHROPIC_API_KEY=your_anthropic_api_key
+ANTHROPIC_BASE_URL=https://api.anthropic.com/v1
+ANTHROPIC_MODEL=claude-3-haiku-20240307
+```
+
+### OpenSearch Configuration
+```env
+OPENSEARCH_URL=https://your-opensearch-domain.us-east-1.es.amazonaws.com
+OPENSEARCH_USERNAME=your_opensearch_username
+OPENSEARCH_PASSWORD=your_opensearch_password
+EMBEDDING_DIM=1536
+OS_CHUNKS_INDEX=chunks
+OS_DOCS_INDEX=documents
+```
+
+### Worker Configuration
+```env
+# Enable ingestion worker in main process (set to 'true' for single dyno deployment)
+INGESTION_WORKER=false
+
+# Worker concurrency settings
+MAX_CONCURRENT_PROCESSING=5
+MAX_SQS_MESSAGES=10
+```
+
+### Text Extraction Configuration
+```env
+# Enable AWS Textract for advanced text extraction
+ENABLE_TEXTRACT=false
+```
+
+### Frontend Configuration
+```env
+# Frontend API URL (for CORS and API calls)
+NEXT_PUBLIC_API_URL=http://localhost:5000
+```
+
+## Variable Descriptions
+
+| Variable | Description | Required | Default |
+|----------|-------------|----------|---------|
+| `NODE_ENV` | Environment mode (development/production) | Yes | development |
+| `PORT` | Server port | No | 5000 |
+| `API_VERSION` | API version | No | v1 |
+| `DB_URI` | Complete database connection string | Yes | - |
+| `DB_HOST` | Database host | Yes | - |
+| `DB_PORT` | Database port | Yes | - |
+| `DB_USERNAME` | Database username | Yes | - |
+| `DB_PASSWORD` | Database password | Yes | - |
+| `DB_NAME` | Database name | Yes | - |
+| `DB_SYNCHRONIZE` | Auto-sync database schema | No | false |
+| `JWT_SECRET` | Secret key for JWT tokens | Yes | - |
+| `AWS_REGION` | AWS region | Yes | - |
+| `AWS_ACCESS_KEY_ID` | AWS access key | Yes | - |
+| `AWS_SECRET_ACCESS_KEY` | AWS secret key | Yes | - |
+| `AWS_S3_BUCKET` | S3 bucket name | Yes | - |
+| `AWS_S3_ACCELERATE` | Enable S3 transfer acceleration | No | false |
+| `SQS_QUEUE_URL` | SQS queue URL | Yes | - |
+| `SQS_REGION` | SQS region | No | AWS_REGION |
+| `MAX_CONCURRENT_PROCESSING` | Max concurrent document processing | No | 5 |
+| `MAX_SQS_MESSAGES` | Max SQS messages per poll | No | 10 |
+| `MAX_CONSECUTIVE_EMPTY_POLLS` | Consecutive empty polls before backoff | No | 10 |
+| `MAX_BACKOFF_WAIT_MS` | Max wait time during backoff (ms) | No | 30000 |
+| `RESET_POLL_COUNT` | Poll count before reset to prevent memory issues | No | 10000 |
+| `AI_PROVIDER` | AI service provider (openai/anthropic) | No | openai |
+| `OPENAI_API_KEY` | OpenAI API key | Yes* | - |
+| `OPENAI_BASE_URL` | OpenAI API base URL | No | https://api.openai.com/v1 |
+| `OPENAI_MODEL` | OpenAI model | No | gpt-4o-mini |
+| `OPENAI_EMBEDDING_MODEL` | OpenAI embedding model | No | text-embedding-3-small |
+| `ANTHROPIC_API_KEY` | Anthropic API key | Yes* | - |
+| `ANTHROPIC_BASE_URL` | Anthropic API base URL | No | https://api.anthropic.com/v1 |
+| `ANTHROPIC_MODEL` | Anthropic model | No | claude-3-haiku-20240307 |
+| `OPENSEARCH_URL` | OpenSearch cluster URL | Yes | - |
+| `OPENSEARCH_USERNAME` | OpenSearch username | No | - |
+| `OPENSEARCH_PASSWORD` | OpenSearch password | No | - |
+| `EMBEDDING_DIM` | Embedding dimension | No | 1536 |
+| `OS_CHUNKS_INDEX` | OpenSearch chunks index name | No | chunks |
+| `OS_DOCS_INDEX` | OpenSearch documents index name | No | documents |
+| `INGESTION_WORKER` | Enable worker in main process | No | false |
+| `MAX_CONCURRENT_PROCESSING` | Max concurrent processing | No | 5 |
+| `MAX_SQS_MESSAGES` | Max SQS messages per poll | No | 10 |
+| `ENABLE_TEXTRACT` | Enable AWS Textract | No | false |
+| `NEXT_PUBLIC_API_URL` | Frontend API URL | No | http://localhost:5000 |
+
+*At least one AI provider API key is required (OpenAI or Anthropic)
+
+## Production Notes
+
+1. **Security**: Change all default values and use strong, unique secrets
+2. **Database**: Use connection pooling in production
+3. **AWS**: Use IAM roles instead of access keys when possible
+4. **JWT**: Use a cryptographically secure random string for JWT_SECRET
+5. **Environment**: Set NODE_ENV=production for production deployments

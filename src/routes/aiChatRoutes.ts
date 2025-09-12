@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { authenticateToken } from '../middleware/auth';
 import aiService from '../services/aiService';
+import { validateAndFixIndexMapping } from '../services/searchService';
 
 // Extend Request type to include user
 interface AuthenticatedRequest extends Request {
@@ -18,15 +19,25 @@ router.use(authenticateToken);
 // Send chat message with RAG
 router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
+    console.log('🔵 AI Chat API Request received:', {
+      method: req.method,
+      url: req.url,
+      body: req.body,
+      user: req.user,
+      timestamp: new Date().toISOString()
+    });
+
     const { message, searchOptions = {} } = req.body;
     
     if (!message) {
+      console.log('❌ Missing message in request');
       return res.status(400).json({ 
         success: false, 
         message: 'Message is required' 
       });
     }
 
+    console.log('🎯 Starting chatWithSearch...');
     // Use RAG with search for context
     const response = await aiService.chatWithSearch(message, {
       tenantId: req.user?.tenantId,
@@ -36,16 +47,29 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       ...searchOptions
     });
 
-    return res.json({
+    console.log('✅ Chat response ready, sending to client...');
+    const apiResponse = {
       success: true,
+      message: 'Message processed successfully',
       data: {
         response: response.text,
         model: response.model,
         usage: response.usage
       }
+    };
+
+    console.log('📤 Sending response:', {
+      success: apiResponse.success,
+      message: apiResponse.message,
+      responseLength: response.text.length,
+      model: response.model,
+      hasUsage: !!response.usage,
+      responsePreview: response.text.substring(0, 100) + '...'
     });
+
+    return res.json(apiResponse);
   } catch (error: any) {
-    console.error('AI chat error:', error);
+    console.error('❌ AI chat error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Chat failed', 
@@ -135,6 +159,26 @@ router.post('/simple', async (req: AuthenticatedRequest, res: Response): Promise
     return res.status(500).json({ 
       success: false, 
       message: 'Simple chat failed', 
+      error: error?.message 
+    });
+  }
+});
+
+// Admin endpoint to validate and fix index mapping
+router.post('/admin/fix-index', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    console.log('🔧 Admin request to validate and fix index mapping...');
+    await validateAndFixIndexMapping();
+    
+    return res.json({
+      success: true,
+      message: 'Index mapping validation completed. Check logs for details.'
+    });
+  } catch (error: any) {
+    console.error('❌ Failed to fix index mapping:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to fix index mapping', 
       error: error?.message 
     });
   }

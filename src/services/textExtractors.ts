@@ -10,12 +10,30 @@ function getExt(fileName?: string) {
 }
 
 async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
+  console.log('📄 Attempting PDF extraction:', {
+    bufferSize: buffer.length,
+    bufferStart: buffer.subarray(0, 20).toString('hex')
+  });
+  
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const pdfParse = require('pdf-parse');
     const res = await pdfParse(buffer);
-    return { text: String(res.text || ''), pageCount: Number(res.numpages || 0) };
-  } catch {
+    const extractedText = String(res.text || '');
+    const pageCount = Number(res.numpages || 0);
+    
+    console.log('✅ PDF extraction successful:', {
+      textLength: extractedText.length,
+      pageCount,
+      textPreview: extractedText.substring(0, 200) + '...'
+    });
+    
+    return { text: extractedText, pageCount };
+  } catch (error) {
+    console.error('❌ PDF extraction failed:', {
+      error: error instanceof Error ? error.message : String(error),
+      bufferSize: buffer.length
+    });
     return { text: '' };
   }
 }
@@ -99,15 +117,30 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
   const ext = getExt(fileName);
   const type = (contentType || '').toLowerCase();
 
+  console.log('🔍 Text extraction started:', {
+    fileName,
+    contentType,
+    extension: ext,
+    bufferSize: buffer.length,
+    detectedType: type
+  });
+
   // Plain text and calendars
   if (type.startsWith('text/') || ext === 'txt' || type === 'text/calendar' || ext === 'ics') {
+    console.log('📝 Using plain text extraction');
     return { text: buffer.toString('utf8') };
   }
 
   // PDF
   if (type === 'application/pdf' || ext === 'pdf') {
+    console.log('📄 Using PDF extraction');
     const r = await extractPdf(buffer);
-    if (r.text) return r;
+    if (r.text) {
+      console.log('✅ PDF extraction returned text:', r.text.length, 'characters');
+      return r;
+    } else {
+      console.log('⚠️ PDF extraction returned empty text, continuing to fallback');
+    }
   }
 
   // DOCX
@@ -149,5 +182,12 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
   }
 
   // Fallback: best-effort UTF-8 decode
-  return { text: buffer.toString('utf8') };
+  console.log('⚠️ Using fallback UTF-8 extraction (this usually means extraction failed)');
+  const fallbackText = buffer.toString('utf8');
+  console.log('📝 Fallback extraction result:', {
+    textLength: fallbackText.length,
+    textPreview: fallbackText.substring(0, 200) + '...',
+    containsBinaryData: /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\xFF]/.test(fallbackText.substring(0, 100))
+  });
+  return { text: fallbackText };
 }

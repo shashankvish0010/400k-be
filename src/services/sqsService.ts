@@ -45,10 +45,8 @@ export const enqueueIngest = async (msg: IngestMessageBody): Promise<void> => {
   const command = new SendMessageCommand({
     QueueUrl: SQS_QUEUE_URL,
     MessageBody: JSON.stringify(msg),
-    // Best-effort deduplication when FIFO is used; ignored by Standard queues
-    MessageGroupId: msg.tenantId || 'default',
-    MessageDeduplicationId: `${msg.key}:${msg.itemId || ''}`.slice(0, 128),
-  } as any);
+    // Standard queue - no FIFO parameters needed
+  });
   
   try {
     const result = await sqsClient.send(command);

@@ -5,37 +5,166 @@ const PASS = process.env.OPENSEARCH_PASSWORD as string | undefined;
 const EMBED_DIM = Number(process.env.EMBEDDING_DIM || 1536);
 export const CHUNKS_INDEX = process.env.OS_CHUNKS_INDEX || 'chunks';
 export const DOCS_INDEX = process.env.OS_DOCS_INDEX || 'documents';
+// Allow field/query-style overrides for compatibility with existing indices
+const VECTOR_FIELD = process.env.OS_VECTOR_FIELD || 'knn_vector';
+const TEXT_FIELD = process.env.OS_TEXT_FIELD || 'text';
+// 'knn' (default, nested object style) or 'neural' (OpenSearch Neural Search)
+const VECTOR_QUERY_STYLE = (process.env.OS_VECTOR_QUERY_STYLE || 'knn').toLowerCase();
+
+function buildVectorClause(queryVector: number[], size: number) {
+  if (VECTOR_QUERY_STYLE === 'neural') {
+    // { neural: { [field]: { query_vector, k } } }
+    return {
+      neural: {
+        [VECTOR_FIELD]: {
+          query_vector: queryVector,
+          k: size
+        }
+      }
+    } as any;
+  }
+  // Default k-NN plugin nested style
+  return {
+    knn: {
+      [VECTOR_FIELD]: {
+        vector: queryVector,
+        k: size
+      }
+    }
+  } as any;
+}
+
+// Check and fix index mapping if needed
+export async function validateAndFixIndexMapping(): Promise<void> {
+  try {
+    console.log('🔍 Checking chunks index mapping...');
+    const mapping = await request(`/${CHUNKS_INDEX}/_mapping`, { method: 'GET' });
+    
+    const properties = mapping[CHUNKS_INDEX]?.mappings?.properties;
+    const vectorField = properties?.[VECTOR_FIELD];
+    
+    console.log('📋 Current vector field mapping:', {
+      field: VECTOR_FIELD,
+      type: vectorField?.type,
+      dimension: vectorField?.dimension,
+      expected: 'knn_vector',
+      expectedDimension: EMBED_DIM
+    });
+    
+    if (vectorField?.type !== 'knn_vector' || vectorField?.dimension !== EMBED_DIM) {
+      console.log('❌ Invalid vector field mapping detected. Recreating index...');
+      await recreateChunksIndex();
+    } else {
+      console.log('✅ Vector field mapping is correct');
+    }
+  } catch (error) {
+    console.error('❌ Failed to validate index mapping:', error);
+    console.log('🔄 Attempting to recreate chunks index...');
+    await recreateChunksIndex();
+  }
+}
+
+// Recreate chunks index with correct mapping
+async function recreateChunksIndex(): Promise<void> {
+  try {
+    console.log('🗑️ Deleting existing chunks index...');
+    try {
+      await request(`/${CHUNKS_INDEX}`, { method: 'DELETE' });
+      console.log('✅ Existing index deleted');
+    } catch (deleteError) {
+      console.log('ℹ️ Index may not exist, proceeding with creation');
+    }
+    
+    // Wait a moment for deletion to propagate
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    
+    console.log('🔧 Creating new chunks index with correct mapping...');
+    await ensureChunksIndex();
+    
+    console.log('✅ Chunks index recreated successfully');
+    console.log('⚠️ Note: You will need to re-index your documents');
+    
+  } catch (error) {
+    console.error('❌ Failed to recreate chunks index:', error);
+    throw error;
+  }
+}
 
 function authHeaders() {
+  console.log('🔐 OpenSearch Auth Debug:', {
+    hasUser: !!USER,
+    hasPass: !!PASS,
+    userLength: USER?.length || 0,
+    passLength: PASS?.length || 0
+  });
+  
   if (USER && PASS) {
     const basic = Buffer.from(`${USER}:${PASS}`).toString('base64');
+    console.log('🔐 Using Basic Auth for OpenSearch');
     return { Authorization: `Basic ${basic}` } as Record<string, string>;
   }
+  
+  console.log('⚠️ No OpenSearch credentials provided - using anonymous access');
   return {};
 }
 
 async function request(path: string, init: RequestInit): Promise<any> {
   if (!BASE_URL) throw new Error('OPENSEARCH_URL is not configured');
-  const res = await fetch(`${BASE_URL}${path}`, {
-    ...init,
-    headers: {
-      'content-type': 'application/json',
-      ...(init.headers || {}),
-      ...authHeaders(),
-    },
+  
+  const authHeadersObj = authHeaders();
+  const finalHeaders = {
+    'content-type': 'application/json',
+    ...(init.headers || {}),
+    ...authHeadersObj,
+  };
+  
+  const fullUrl = `${BASE_URL}${path}`;
+  console.log('🌐 OpenSearch Request Debug:', {
+    url: fullUrl,
+    method: init.method || 'GET',
+    hasAuth: !!authHeadersObj.Authorization,
+    authHeader: authHeadersObj.Authorization ? 'Basic ***' : 'None',
+    baseUrl: BASE_URL,
+    path: path
   });
+  
+  const res = await fetch(fullUrl, {
+    ...init,
+    headers: finalHeaders,
+  });
+  
+  console.log('📡 OpenSearch Response Debug:', {
+    status: res.status,
+    statusText: res.statusText,
+    url: fullUrl,
+    ok: res.ok
+  });
+  
   if (!res.ok) {
     const text = await res.text();
+    console.error('❌ OpenSearch Error Response:', {
+      status: res.status,
+      statusText: res.statusText,
+      body: text,
+      url: fullUrl
+    });
     throw new Error(`OpenSearch ${init.method || 'GET'} ${path} failed: ${res.status} ${text}`);
   }
   if (res.status === 204) return null;
   return res.json();
 }
 
+// This function should only be called during initial setup/deployment
+// Not during runtime search operations
 export async function ensureIndices() {
+  console.log('🔧 Creating OpenSearch indices (initial setup only)...');
   await ensureChunksIndex();
   await ensureDocsIndex();
+  console.log('✅ OpenSearch indices created');
 }
+
+// Note: Index existence checks removed - indices should be created during deployment
+// If indices don't exist, it's a configuration error that should be fixed properly
 
 async function ensureChunksIndex() {
   const mapping = {
@@ -61,9 +190,16 @@ async function ensureChunksIndex() {
     },
   } as any;
   try {
+    console.log('🔧 Creating chunks index...');
     await request(`/${CHUNKS_INDEX}`, { method: 'PUT', body: JSON.stringify(mapping) });
+    console.log('✅ Chunks index created successfully');
   } catch (e: any) {
-    if (!String(e.message).includes('resource_already_exists_exception')) throw e;
+    if (String(e.message).includes('resource_already_exists_exception')) {
+      console.log('ℹ️ Chunks index already exists, skipping creation');
+    } else {
+      console.error('❌ Failed to create chunks index:', e);
+      throw e;
+    }
   }
 }
 
@@ -85,9 +221,16 @@ async function ensureDocsIndex() {
     },
   } as any;
   try {
+    console.log('🔧 Creating documents index...');
     await request(`/${DOCS_INDEX}`, { method: 'PUT', body: JSON.stringify(mapping) });
+    console.log('✅ Documents index created successfully');
   } catch (e: any) {
-    if (!String(e.message).includes('resource_already_exists_exception')) throw e;
+    if (String(e.message).includes('resource_already_exists_exception')) {
+      console.log('ℹ️ Documents index already exists, skipping creation');
+    } else {
+      console.error('❌ Failed to create documents index:', e);
+      throw e;
+    }
   }
 }
 
@@ -102,10 +245,38 @@ export async function indexChunk(doc: {
   model_version?: string;
   created_at?: string;
 }) {
-  await request(`/${CHUNKS_INDEX}/_doc/${encodeURIComponent(doc.chunk_id)}`, {
-    method: 'PUT',
-    body: JSON.stringify(doc),
+  console.log('📝 Indexing chunk to OpenSearch:', {
+    chunk_id: doc.chunk_id,
+    doc_id: doc.doc_id,
+    text_length: doc.text.length,
+    vector_length: doc.knn_vector.length,
+    model_version: doc.model_version,
+    page_start: doc.page_start,
+    page_end: doc.page_end,
+    created_at: doc.created_at
   });
+
+  try {
+    const response = await request(`/${CHUNKS_INDEX}/_doc/${encodeURIComponent(doc.chunk_id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(doc),
+    });
+    
+    console.log('✅ Chunk indexed successfully:', {
+      chunk_id: doc.chunk_id,
+      doc_id: doc.doc_id,
+      response: response
+    });
+    
+    return response;
+  } catch (error) {
+    console.error('❌ Failed to index chunk:', {
+      chunk_id: doc.chunk_id,
+      doc_id: doc.doc_id,
+      error: error
+    });
+    throw error;
+  }
 }
 
 // Types for search functionality
@@ -148,46 +319,46 @@ export async function searchChunksByVector(
   queryVector: number[], 
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
-  const body = {
-    size: options.size || 10,
-    query: {
-      bool: {
-        must: [
-          {
-            knn: {
-              knn_vector: {
-                vector: queryVector,
-                k: options.size || 10
-              }
-            }
-          }
-        ],
-        filter: [
-          ...(options.tenantId ? [{ term: { tenant_id: options.tenantId } }] : []),
-          ...(options.docId ? [{ term: { doc_id: options.docId } }] : [])
-        ]
-      }
-    },
-    ...(options.minScore ? { min_score: options.minScore } : {})
-  };
+  try {
+    const body = {
+      size: options.size || 10,
+      query: {
+        bool: {
+          must: [ buildVectorClause(queryVector, options.size || 10) ],
+          filter: [
+            ...(options.tenantId ? [{ term: { tenant_id: options.tenantId } }] : []),
+            ...(options.docId ? [{ term: { doc_id: options.docId } }] : [])
+          ]
+        }
+      },
+      ...(options.minScore ? { min_score: options.minScore } : {})
+    };
 
-  const response = await request(`/${CHUNKS_INDEX}/_search`, {
-    method: 'POST',
-    body: JSON.stringify(body)
-  });
+    const response = await request(`/${CHUNKS_INDEX}/_search`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    });
 
-  return response.hits.hits.map((hit: any) => ({
-    chunk_id: hit._source.chunk_id,
-    doc_id: hit._source.doc_id,
-    tenant_id: hit._source.tenant_id,
-    text: hit._source.text,
-    page_start: hit._source.page_start,
-    page_end: hit._source.page_end,
-    model_version: hit._source.model_version,
-    created_at: hit._source.created_at,
-    score: hit._score,
-    ...(options.includeMetadata && { metadata: hit._source })
-  }));
+    return response.hits.hits.map((hit: any) => ({
+      chunk_id: hit._source.chunk_id,
+      doc_id: hit._source.doc_id,
+      tenant_id: hit._source.tenant_id,
+      text: hit._source.text,
+      page_start: hit._source.page_start,
+      page_end: hit._source.page_end,
+      model_version: hit._source.model_version,
+      created_at: hit._source.created_at,
+      score: hit._score,
+      ...(options.includeMetadata && { metadata: hit._source })
+    }));
+  } catch (error: any) {
+    if (error.message?.includes('not knn_vector type')) {
+      console.log('🔧 Vector field mapping issue detected, attempting to fix...');
+      await validateAndFixIndexMapping();
+      throw new Error('Index mapping was fixed. Please retry your search after re-indexing documents.');
+    }
+    throw error;
+  }
 }
 
 // Text-based search using OpenSearch text search
@@ -243,56 +414,56 @@ export async function searchChunksHybrid(
   queryText: string,
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
-  const body = {
-    size: options.size || 10,
-    query: {
-      bool: {
-        should: [
-          {
-            knn: {
-              knn_vector: {
-                vector: queryVector,
-                k: options.size || 10,
-                boost: 0.7
+  try {
+    const body = {
+      size: options.size || 10,
+      query: {
+        bool: {
+          should: [
+            buildVectorClause(queryVector, options.size || 10),
+            {
+              multi_match: {
+                query: queryText,
+                fields: [`${TEXT_FIELD}^2`, 'doc_id^1.5'],
+                type: 'best_fields',
+                fuzziness: 'AUTO'
               }
             }
-          },
-          {
-            multi_match: {
-              query: queryText,
-              fields: ['text^2', 'doc_id^1.5'],
-              type: 'best_fields',
-              fuzziness: 'AUTO',
-              boost: 0.3
-            }
-          }
-        ],
-        filter: [
-          ...(options.tenantId ? [{ term: { tenant_id: options.tenantId } }] : []),
-          ...(options.docId ? [{ term: { doc_id: options.docId } }] : [])
-        ]
-      }
-    },
-    ...(options.minScore ? { min_score: options.minScore } : {})
-  };
+          ],
+          filter: [
+            ...(options.tenantId ? [{ term: { tenant_id: options.tenantId } }] : []),
+            ...(options.docId ? [{ term: { doc_id: options.docId } }] : [])
+          ]
+        }
+      },
+      ...(options.minScore ? { min_score: options.minScore } : {})
+    };
 
-  const response = await request(`/${CHUNKS_INDEX}/_search`, {
-    method: 'POST',
-    body: JSON.stringify(body)
-  });
+    const response = await request(`/${CHUNKS_INDEX}/_search`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    });
 
-  return response.hits.hits.map((hit: any) => ({
-    chunk_id: hit._source.chunk_id,
-    doc_id: hit._source.doc_id,
-    tenant_id: hit._source.tenant_id,
-    text: hit._source.text,
-    page_start: hit._source.page_start,
-    page_end: hit._source.page_end,
-    model_version: hit._source.model_version,
-    created_at: hit._source.created_at,
-    score: hit._score,
-    ...(options.includeMetadata && { metadata: hit._source })
-  }));
+    return response.hits.hits.map((hit: any) => ({
+      chunk_id: hit._source.chunk_id,
+      doc_id: hit._source.doc_id,
+      tenant_id: hit._source.tenant_id,
+      text: hit._source.text,
+      page_start: hit._source.page_start,
+      page_end: hit._source.page_end,
+      model_version: hit._source.model_version,
+      created_at: hit._source.created_at,
+      score: hit._score,
+      ...(options.includeMetadata && { metadata: hit._source })
+    }));
+  } catch (error: any) {
+    if (error.message?.includes('not knn_vector type')) {
+      console.log('🔧 Vector field mapping issue detected in hybrid search, falling back to text-only...');
+      console.log('⚠️ Using text-only search until index mapping is fixed');
+      return await searchChunksByText(queryText, options);
+    }
+    throw error;
+  }
 }
 
 // Search documents by metadata

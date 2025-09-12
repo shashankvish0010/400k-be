@@ -138,6 +138,15 @@ class OpenAIAdapter implements AIProviderAdapter {
   async embed(input: string | string[], options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]> {
     const model = options?.model || process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small';
     const inputs = Array.isArray(input) ? input : [input];
+    
+    console.log('🔗 OpenAI Adapter embed called:', {
+      model,
+      inputCount: inputs.length,
+      inputLengths: inputs.map(i => i.length),
+      totalCharacters: inputs.reduce((sum, i) => sum + i.length, 0),
+      baseUrl: this.baseUrl
+    });
+    
     const res = await fetch(`${this.baseUrl}/embeddings`, {
       method: 'POST',
       headers: {
@@ -149,16 +158,39 @@ class OpenAIAdapter implements AIProviderAdapter {
         input: inputs,
       }),
     });
+    
+    console.log('📡 OpenAI Embeddings Response:', {
+      status: res.status,
+      statusText: res.statusText,
+      ok: res.ok
+    });
+    
     if (!res.ok) {
       const errorText = await res.text();
+      console.error('❌ OpenAI Embeddings Error:', {
+        status: res.status,
+        statusText: res.statusText,
+        errorText,
+        model,
+        inputCount: inputs.length
+      });
       throw new Error(`OpenAI embeddings failed: ${res.status} ${errorText}`);
     }
+    
     const json: any = await res.json();
     const results: EmbeddingResult[] = json.data.map((d: any) => ({
       vector: d.embedding,
       model: json.model ?? model,
       dimensions: d.embedding?.length ?? (options?.dimensions ?? 0),
     }));
+    
+    console.log('✅ OpenAI Embeddings Success:', {
+      resultCount: results.length,
+      model: json.model ?? model,
+      vectorDimensions: results[0]?.dimensions || 0,
+      allVectorsValid: results.every(r => Array.isArray(r.vector) && r.vector.length > 0)
+    });
+    
     return Array.isArray(input) ? results : results[0];
   }
 }
@@ -299,7 +331,24 @@ class AIService implements AIProviderAdapter {
   }
 
   async chat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
-    return this.adapter.chat(messages, options);
+    console.log('💬 Calling adapter.chat with:', {
+      messageCount: messages.length,
+      options,
+      adapterType: this.adapter.constructor.name
+    });
+    
+    try {
+      const response = await this.adapter.chat(messages, options);
+      console.log('✅ Adapter.chat successful:', {
+        responseLength: response.text.length,
+        model: response.model,
+        hasUsage: !!response.usage
+      });
+      return response;
+    } catch (error) {
+      console.error('❌ Adapter.chat failed:', error);
+      throw error;
+    }
   }
 
   async chatStream(messages: ChatMessage[], options?: ChatRequestOptions): Promise<Readable> {
@@ -307,13 +356,52 @@ class AIService implements AIProviderAdapter {
   }
 
   async embed(input: string | string[], options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]> {
-    return this.adapter.embed(input, options);
+    const inputs = Array.isArray(input) ? input : [input];
+    console.log('🧠 AI Service embed called:', {
+      inputCount: inputs.length,
+      inputLengths: inputs.map(i => i.length),
+      totalCharacters: inputs.reduce((sum, i) => sum + i.length, 0),
+      options,
+      adapterType: this.adapter.constructor.name
+    });
+    
+    try {
+      const result = await this.adapter.embed(input, options);
+      const results = Array.isArray(result) ? result : [result];
+      
+      console.log('✅ AI Service embed successful:', {
+        resultCount: results.length,
+        vectorDimensions: results[0]?.dimensions || results[0]?.vector?.length || 0,
+        model: results[0]?.model,
+        allVectorsValid: results.every(r => Array.isArray(r.vector) && r.vector.length > 0)
+      });
+      
+      return result;
+    } catch (error) {
+      console.error('❌ AI Service embed failed:', {
+        error,
+        inputCount: inputs.length,
+        inputLengths: inputs.map(i => i.length)
+      });
+      throw error;
+    }
   }
 
   // High-level helpers for RAG flows
   async chatWithRag(userInput: string, rag: RagContext, options?: ChatRequestOptions): Promise<ChatResponse> {
+    console.log('🔧 Building RAG messages...');
     const messages = buildRagMessages(userInput, rag);
-    return this.chat(messages, options);
+    console.log('📋 RAG messages built:', {
+      messageCount: messages.length,
+      systemPrompt: messages[0]?.content?.substring(0, 200) + '...',
+      userMessageLength: messages[1]?.content?.length || 0,
+      hasContext: rag.retrievedContexts && rag.retrievedContexts.length > 0
+    });
+    
+    console.log('🚀 Calling LLM adapter...');
+    const response = await this.chat(messages, options);
+    console.log('✅ LLM adapter response received');
+    return response;
   }
 
   async streamWithRag(userInput: string, rag: RagContext, options?: ChatRequestOptions): Promise<Readable> {
@@ -333,16 +421,31 @@ class AIService implements AIProviderAdapter {
     } = {},
     chatOptions?: ChatRequestOptions
   ): Promise<ChatResponse> {
+    console.log('🤖 Starting chatWithSearch:', {
+      userInput: userInput.substring(0, 100) + '...',
+      searchOptions,
+      timestamp: new Date().toISOString()
+    });
+
     // Import search functions dynamically to avoid circular dependencies
     const { searchChunksByVector, searchChunksByText, searchChunksHybrid } = await import('./searchService');
     
     let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
 
     try {
+      console.log('🧠 Generating embedding for user input...');
       // Generate embedding for the user input
       const embedding = await this.embed(userInput);
       const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
+      console.log('✅ Embedding generated:', {
+        vectorLength: queryVector.length,
+        model: Array.isArray(embedding) ? embedding[0].model : embedding.model
+      });
 
+      // OpenSearch indices should exist - if they don't, it's a configuration error
+      console.log('🔍 Proceeding with OpenSearch search (indices should already exist)');
+
+      console.log('🔍 Searching OpenSearch with type:', searchOptions.searchType || 'hybrid');
       // Search based on type
       let searchResults;
       switch (searchOptions.searchType || 'hybrid') {
@@ -373,6 +476,17 @@ class AIService implements AIProviderAdapter {
           break;
       }
 
+      console.log('📊 OpenSearch search results:', {
+        resultCount: searchResults.length,
+        results: searchResults.map(r => ({
+          chunk_id: r.chunk_id,
+          doc_id: r.doc_id,
+          score: r.score,
+          textLength: r.text.length,
+          textPreview: r.text.substring(0, 100) + '...'
+        }))
+      });
+
       // Transform search results to RAG context format
       retrievedContexts = searchResults.map(result => ({
         id: result.chunk_id,
@@ -386,8 +500,13 @@ class AIService implements AIProviderAdapter {
         }
       }));
 
+      console.log('📝 Retrieved contexts for RAG:', {
+        contextCount: retrievedContexts.length,
+        totalTextLength: retrievedContexts.reduce((sum, ctx) => sum + ctx.text.length, 0)
+      });
+
     } catch (error) {
-      console.warn('Search failed, proceeding without context:', error);
+      console.error('❌ Search failed, proceeding without context:', error);
     }
 
     // Build RAG context
@@ -396,8 +515,18 @@ class AIService implements AIProviderAdapter {
       retrievedContexts
     };
 
+    console.log('🎯 Calling LLM with RAG context...');
     // Generate response with RAG
-    return this.chatWithRag(userInput, ragContext, chatOptions);
+    const response = await this.chatWithRag(userInput, ragContext, chatOptions);
+    
+    console.log('✅ LLM response generated:', {
+      responseLength: response.text.length,
+      model: response.model,
+      usage: response.usage,
+      responsePreview: response.text.substring(0, 200) + '...'
+    });
+
+    return response;
   }
 
   async streamWithSearch(
