@@ -1,7 +1,14 @@
 export interface ExtractResult {
   text: string;
   pageCount?: number;
+  extractionMethod?: 'native' | 'ocr';
+  textDensity?: number; // characters per page
 }
+
+// Configuration for hybrid text extraction
+const HYBRID_EXTRACTION_ENABLED = true; // Enable hybrid native text + OCR approach
+const MIN_TEXT_DENSITY_THRESHOLD = 100; // Min characters per page before triggering OCR
+const OCR_FALLBACK_ENABLED = true; // Allow OCR fallback when native text is insufficient
 
 function getExt(fileName?: string) {
   const n = (fileName || '').toLowerCase();
@@ -36,6 +43,49 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
     });
     return { text: '' };
   }
+}
+
+// Analyze if text content is sufficient or if OCR is needed
+function analyzeTextDensity(text: string, pageCount: number): { needsOcr: boolean; density: number; reason: string } {
+  const density = pageCount > 0 ? text.length / pageCount : 0;
+
+  // Clean text for better analysis (remove excessive whitespace)
+  const cleanedText = text.replace(/\s+/g, ' ').trim();
+  const words = cleanedText.split(/\s+/).filter(word => word.length > 0);
+
+  console.log('📊 Text density analysis:', {
+    totalChars: text.length,
+    cleanedChars: cleanedText.length,
+    wordCount: words.length,
+    pageCount,
+    charsPerPage: Math.round(density),
+    wordsPerPage: Math.round(words.length / Math.max(1, pageCount))
+  });
+
+  // Determine if OCR is needed
+  if (density < MIN_TEXT_DENSITY_THRESHOLD) {
+    return {
+      needsOcr: true,
+      density,
+      reason: `Low text density (${Math.round(density)} chars/page < ${MIN_TEXT_DENSITY_THRESHOLD} threshold)`
+    };
+  }
+
+  // Additional check: if very few words per page, likely scanned
+  const wordsPerPage = words.length / Math.max(1, pageCount);
+  if (wordsPerPage < 20) { // Less than ~20 words per page suggests scanned content
+    return {
+      needsOcr: true,
+      density,
+      reason: `Low word count (${Math.round(wordsPerPage)} words/page suggests scanned document)`
+    };
+  }
+
+  return {
+    needsOcr: false,
+    density,
+    reason: `Sufficient text density (${Math.round(density)} chars/page, ${Math.round(wordsPerPage)} words/page)`
+  };
 }
 
 async function extractDocx(buffer: Buffer): Promise<ExtractResult> {
@@ -95,21 +145,46 @@ async function extractJson(buffer: Buffer): Promise<ExtractResult> {
   }
 }
 
-async function extractWithTextractIfAvailable(buffer: Buffer): Promise<ExtractResult> {
+async function extractWithTextract(buffer: Buffer): Promise<ExtractResult> {
   try {
-    if (process.env.ENABLE_TEXTRACT !== 'true') return { text: '' };
+    if (process.env.ENABLE_TEXTRACT !== 'true') {
+      console.log('⚠️ Textract not enabled via ENABLE_TEXTRACT environment variable');
+      return { text: '', extractionMethod: 'ocr' };
+    }
+
+    console.log('🤖 Starting Textract OCR extraction...');
+
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { TextractClient, DetectDocumentTextCommand } = require('@aws-sdk/client-textract');
-    const client = new TextractClient({ region: process.env.AWS_REGION });
+    const textractRegion = process.env.TEXTRACT_REGION || process.env.AWS_REGION;
+    const client = new TextractClient({ region: textractRegion });
     const command = new DetectDocumentTextCommand({ Document: { Bytes: buffer } });
+
+    const startTime = Date.now();
     const res = await client.send(command);
+    const processingTime = Date.now() - startTime;
+
     const lines = (res.Blocks || [])
       .filter((b: any) => b.BlockType === 'LINE')
       .map((b: any) => b.Text)
       .filter(Boolean);
-    return { text: lines.join('\n') };
-  } catch {
-    return { text: '' };
+
+    const extractedText = lines.join('\n');
+
+    console.log('✅ Textract OCR completed:', {
+      linesExtracted: lines.length,
+      textLength: extractedText.length,
+      processingTimeMs: processingTime,
+      textPreview: extractedText.substring(0, 100) + '...'
+    });
+
+    return {
+      text: extractedText,
+      extractionMethod: 'ocr'
+    };
+  } catch (error) {
+    console.error('❌ Textract OCR failed:', error);
+    return { text: '', extractionMethod: 'ocr' };
   }
 }
 
@@ -131,16 +206,60 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
     return { text: buffer.toString('utf8') };
   }
 
-  // PDF
+  // PDF - Hybrid approach: try native text first, then OCR if needed
   if (type === 'application/pdf' || ext === 'pdf') {
-    console.log('📄 Using PDF extraction');
-    const r = await extractPdf(buffer);
-    if (r.text) {
-      console.log('✅ PDF extraction returned text:', r.text.length, 'characters');
-      return r;
-    } else {
-      console.log('⚠️ PDF extraction returned empty text, continuing to fallback');
+    console.log('📄 Starting PDF extraction with hybrid approach');
+
+    // Step 1: Try native PDF text extraction first
+    const nativeResult = await extractPdf(buffer);
+
+    if (!nativeResult.text || nativeResult.text.trim().length === 0) {
+      console.log('⚠️ Native PDF extraction returned no text');
+
+      // If no text at all, try OCR if enabled
+      if (OCR_FALLBACK_ENABLED) {
+        console.log('🔄 Falling back to OCR for empty PDF');
+        const ocrResult = await extractWithTextract(buffer);
+        return {
+          ...ocrResult,
+          pageCount: nativeResult.pageCount // Preserve page count from native extraction
+        };
+      } else {
+        console.log('⚠️ OCR fallback disabled, returning empty result');
+        return { ...nativeResult, extractionMethod: 'native' };
+      }
     }
+
+    // Step 2: Analyze text density to determine if OCR is needed
+    if (HYBRID_EXTRACTION_ENABLED && nativeResult.pageCount) {
+      const analysis = analyzeTextDensity(nativeResult.text, nativeResult.pageCount);
+
+      if (analysis.needsOcr && OCR_FALLBACK_ENABLED) {
+        console.log(`🔄 ${analysis.reason} - attempting OCR extraction`);
+
+        const ocrResult = await extractWithTextract(buffer);
+
+        if (ocrResult.text && ocrResult.text.length > nativeResult.text.length) {
+          console.log(`✅ OCR provided better results (${ocrResult.text.length} vs ${nativeResult.text.length} chars)`);
+          return {
+            ...ocrResult,
+            pageCount: nativeResult.pageCount,
+            textDensity: analysis.density
+          };
+        } else {
+          console.log('⚠️ OCR did not provide better results, sticking with native extraction');
+        }
+      } else {
+        console.log(`✅ ${analysis.reason} - using native PDF extraction`);
+      }
+    }
+
+    // Return native result with metadata
+    return {
+      ...nativeResult,
+      extractionMethod: 'native',
+      textDensity: nativeResult.pageCount ? nativeResult.text.length / nativeResult.pageCount : undefined
+    };
   }
 
   // DOCX
@@ -175,10 +294,16 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
     return extractJson(buffer);
   }
 
-  // Images via Textract (optional)
+  // Images via Textract OCR
   if (type.startsWith('image/') || ['png', 'jpg', 'jpeg', 'tiff', 'bmp'].includes(ext)) {
-    const r = await extractWithTextractIfAvailable(buffer);
-    if (r.text) return r;
+    console.log('🖼️ Processing image file with OCR');
+    const r = await extractWithTextract(buffer);
+    if (r.text) {
+      console.log('✅ Image OCR successful:', r.text.length, 'characters extracted');
+      return r;
+    } else {
+      console.log('⚠️ Image OCR failed or returned no text');
+    }
   }
 
   // Fallback: best-effort UTF-8 decode

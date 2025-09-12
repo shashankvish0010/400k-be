@@ -88,7 +88,12 @@ MAX_SQS_MESSAGES=10
 ```env
 # Enable AWS Textract for advanced text extraction
 ENABLE_TEXTRACT=false
+
+# Textract region (defaults to AWS_REGION if not set)
+TEXTRACT_REGION=us-east-1
 ```
+
+**Note:** Hybrid extraction is always enabled with default thresholds (100 chars/page minimum for OCR trigger).
 
 ### Frontend Configuration
 ```env
@@ -140,7 +145,8 @@ NEXT_PUBLIC_API_URL=http://localhost:5000
 | `INGESTION_WORKER` | Enable worker in main process | No | false |
 | `MAX_CONCURRENT_PROCESSING` | Max concurrent processing | No | 5 |
 | `MAX_SQS_MESSAGES` | Max SQS messages per poll | No | 10 |
-| `ENABLE_TEXTRACT` | Enable AWS Textract | No | false |
+| `ENABLE_TEXTRACT` | Enable AWS Textract for OCR | No | false |
+| `TEXTRACT_REGION` | AWS region for Textract service | No | AWS_REGION |
 | `NEXT_PUBLIC_API_URL` | Frontend API URL | No | http://localhost:5000 |
 
 *At least one AI provider API key is required (OpenAI or Anthropic)
