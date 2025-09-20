@@ -5,7 +5,6 @@ import helmet from 'helmet';
 import dotenv from 'dotenv';
 import { AppDataSource } from './Database/config/database';
 import versionRouter from './routes/versionRouter';
-import { ingestionWorker } from './workers/ingestionWorker';
 
 
 // Load environment variables
@@ -46,9 +45,7 @@ app.use((req: Request, res: Response, next: any) => {
 AppDataSource.initialize()
   .then(() => {
     console.log('✅ Database connection established successfully');
-    if (process.env.INGESTION_WORKER === 'true') {
-      ingestionWorker.start().catch((e) => console.error('IngestionWorker start failed', e));
-    }
+    // Note: SQS worker runs on separate dyno via npm run dev:worker
   })
   .catch((error: any) => {
     console.error('❌ Error during database connection:', error);

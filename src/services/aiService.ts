@@ -34,6 +34,16 @@ export interface ChatResponse {
     outputTokens?: number;
     totalTokens?: number;
   };
+  sources?: Array<{
+    chunk_id: string;
+    doc_id: string;
+    text: string;
+    score: number;
+    page_number?: number;
+    section_title?: string;
+    clause_number?: string;
+    source_context?: string;
+  }>;
   // Raw provider response for debugging if needed
   raw?: unknown;
 }
@@ -409,6 +419,125 @@ class AIService implements AIProviderAdapter {
     return this.chatStream(messages, options);
   }
 
+
+  // Translation methods
+  async translateText(text: string, options: {
+    sourceLanguage?: string;
+    targetLanguage: string;
+    model?: string;
+    preserveFormatting?: boolean;
+  }): Promise<{
+    translatedText: string;
+    sourceLanguage?: string;
+    targetLanguage: string;
+    confidence?: number;
+  }> {
+    console.log('🌐 Starting text translation:', {
+      textLength: text.length,
+      sourceLanguage: options.sourceLanguage,
+      targetLanguage: options.targetLanguage,
+      adapterType: this.adapter.constructor.name
+    });
+
+    try {
+      const systemPrompt = `You are a professional translator. Translate the following text from ${options.sourceLanguage || 'auto-detect'} to ${options.targetLanguage}. 
+      
+      Requirements:
+      - Maintain the original meaning and context
+      - Preserve formatting and structure
+      - Use natural, fluent language in the target language
+      - If the text contains legal or technical terms, use appropriate terminology
+      - ${options.preserveFormatting ? 'Preserve all formatting, line breaks, and structure' : 'Maintain readability while translating'}
+      
+      Only return the translated text, nothing else.`;
+
+      const messages: ChatMessage[] = [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: text }
+      ];
+
+      const response = await this.chat(messages, {
+        model: options.model,
+        temperature: 0.1, // Low temperature for consistent translation
+        maxTokens: Math.max(1024, text.length * 2) // Ensure enough tokens for translation
+      });
+
+      console.log('✅ Text translation successful:', {
+        originalLength: text.length,
+        translatedLength: response.text.length,
+        targetLanguage: options.targetLanguage
+      });
+
+      return {
+        translatedText: response.text,
+        sourceLanguage: options.sourceLanguage,
+        targetLanguage: options.targetLanguage,
+        confidence: 0.95 // High confidence for AI translation
+      };
+    } catch (error) {
+      console.error('❌ Text translation failed:', error);
+      throw error;
+    }
+  }
+
+  async detectLanguage(text: string): Promise<{
+    language: string;
+    confidence: number;
+    alternatives?: Array<{ language: string; confidence: number }>;
+  }> {
+    console.log('🔍 Starting language detection:', {
+      textLength: text.length,
+      adapterType: this.adapter.constructor.name
+    });
+
+    try {
+      const systemPrompt = `You are a language detection expert. Analyze the following text and determine its language.
+
+      Return your response in JSON format with:
+      - language: the detected language code (e.g., 'en', 'es', 'fr', 'ko', 'zh')
+      - confidence: a number between 0 and 1 indicating your confidence
+      - alternatives: an array of other possible languages with their confidence scores
+
+      Example response:
+      {
+        "language": "en",
+        "confidence": 0.95,
+        "alternatives": [
+          {"language": "en", "confidence": 0.95},
+          {"language": "es", "confidence": 0.03},
+          {"language": "fr", "confidence": 0.02}
+        ]
+      }`;
+
+      const messages: ChatMessage[] = [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: text }
+      ];
+
+      const response = await this.chat(messages, {
+        temperature: 0.1,
+        maxTokens: 200
+      });
+
+      try {
+        const result = JSON.parse(response.text);
+        console.log('✅ Language detection successful:', result);
+        return result;
+      } catch (parseError) {
+        // Fallback if JSON parsing fails
+        console.warn('Failed to parse language detection response, using fallback');
+        return {
+          language: 'en',
+          confidence: 0.5,
+          alternatives: []
+        };
+      }
+    } catch (error) {
+      console.error('❌ Language detection failed:', error);
+      throw error;
+    }
+  }
+
   // RAG with automatic context retrieval from OpenSearch
   async chatWithSearch(
     userInput: string, 
@@ -431,6 +560,7 @@ class AIService implements AIProviderAdapter {
     const { searchChunksByVector, searchChunksByText, searchChunksHybrid } = await import('./searchService');
     
     let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
+    let searchResults: any[] = [];
 
     try {
       console.log('🧠 Generating embedding for user input...');
@@ -487,7 +617,7 @@ class AIService implements AIProviderAdapter {
         }))
       });
 
-      // Transform search results to RAG context format
+      // Transform search results to RAG context format with enhanced source information
       retrievedContexts = searchResults.map(result => ({
         id: result.chunk_id,
         text: result.text,
@@ -496,6 +626,12 @@ class AIService implements AIProviderAdapter {
           doc_id: result.doc_id,
           page_start: result.page_start,
           page_end: result.page_end,
+          page_number: result.page_number,
+          section_title: result.section_title,
+          clause_number: result.clause_number,
+          source_context: result.source_context,
+          start_index: result.start_index,
+          end_index: result.end_index,
           created_at: result.created_at
         }
       }));
@@ -526,7 +662,23 @@ class AIService implements AIProviderAdapter {
       responsePreview: response.text.substring(0, 200) + '...'
     });
 
-    return response;
+    // Add source information to response
+    const responseWithSources: ChatResponse = {
+      ...response,
+      sources: searchResults.map(result => ({
+        chunk_id: result.chunk_id,
+        doc_id: result.doc_id,
+        original_file_name: result.original_file_name,
+        text: result.text,
+        score: result.score,
+        page_number: result.page_number,
+        section_title: result.section_title,
+        clause_number: result.clause_number,
+        source_context: result.source_context
+      }))
+    };
+
+    return responseWithSources;
   }
 
   async streamWithSearch(
@@ -580,7 +732,7 @@ class AIService implements AIProviderAdapter {
           break;
       }
 
-      // Transform search results to RAG context format
+      // Transform search results to RAG context format with enhanced source information
       retrievedContexts = searchResults.map(result => ({
         id: result.chunk_id,
         text: result.text,
@@ -589,6 +741,12 @@ class AIService implements AIProviderAdapter {
           doc_id: result.doc_id,
           page_start: result.page_start,
           page_end: result.page_end,
+          page_number: result.page_number,
+          section_title: result.section_title,
+          clause_number: result.clause_number,
+          source_context: result.source_context,
+          start_index: result.start_index,
+          end_index: result.end_index,
           created_at: result.created_at
         }
       }));
@@ -606,6 +764,7 @@ class AIService implements AIProviderAdapter {
     // Generate streaming response with RAG
     return this.streamWithRag(userInput, ragContext, chatOptions);
   }
+
 }
 
 // Singleton export for global use

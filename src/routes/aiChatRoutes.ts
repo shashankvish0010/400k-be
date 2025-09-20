@@ -2,10 +2,14 @@ import { Router, Request, Response } from 'express';
 import { authenticateToken } from '../middleware/auth';
 import aiService from '../services/aiService';
 import { validateAndFixIndexMapping } from '../services/searchService';
+import { AppDataSource } from '../Database/config/database';
+import { ChatSession } from '../Database/models/ChatSession';
+import { ChatMessage } from '../Database/models/ChatMessage';
 
 // Extend Request type to include user
 interface AuthenticatedRequest extends Request {
   user?: {
+    id?: string;
     tenantId?: string;
     userId?: string;
   };
@@ -27,7 +31,7 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       timestamp: new Date().toISOString()
     });
 
-    const { message, searchOptions = {} } = req.body;
+    const { message, searchOptions = {}, sessionId } = req.body;
     
     if (!message) {
       console.log('❌ Missing message in request');
@@ -35,6 +39,46 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
         success: false, 
         message: 'Message is required' 
       });
+    }
+
+    const userId = req.user?.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'User not authenticated' });
+    }
+
+    // Get or create session
+    let session: ChatSession;
+    const sessionRepo = AppDataSource.getRepository(ChatSession);
+    const messageRepo = AppDataSource.getRepository(ChatMessage);
+    const userRepo = AppDataSource.getRepository('User');
+
+    if (sessionId) {
+      // Use existing session
+      const foundSession = await sessionRepo.findOne({
+        where: { 
+          id: sessionId,
+          user: { id: userId }
+        }
+      });
+
+      if (!foundSession) {
+        return res.status(404).json({ success: false, message: 'Chat session not found' });
+      }
+      session = foundSession;
+    } else {
+      // Create new session
+      const user = await userRepo.findOne({ where: { id: userId } });
+      if (!user) {
+        return res.status(404).json({ success: false, message: 'User not found' });
+      }
+
+      session = sessionRepo.create({
+        user,
+        title: message.substring(0, 50) + (message.length > 50 ? '...' : ''),
+        status: 'active',
+        messageCount: 0
+      });
+      session = await sessionRepo.save(session);
     }
 
     console.log('🎯 Starting chatWithSearch...');
@@ -47,6 +91,36 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       ...searchOptions
     });
 
+    // Save user message
+    const userMessage = messageRepo.create({
+      session,
+      user: { id: userId } as any,
+      type: 'user',
+      content: message,
+      metadata: { searchOptions }
+    });
+    await messageRepo.save(userMessage);
+
+    // Save AI response
+    const aiMessage = messageRepo.create({
+      session,
+      user: { id: userId } as any,
+      type: 'assistant',
+      content: response.text,
+      sources: response.sources,
+      metadata: {
+        model: response.model,
+        usage: response.usage,
+        searchOptions
+      }
+    });
+    await messageRepo.save(aiMessage);
+
+    // Update session
+    session.messageCount += 2;
+    session.lastMessageAt = new Date();
+    await sessionRepo.save(session);
+
     console.log('✅ Chat response ready, sending to client...');
     const apiResponse = {
       success: true,
@@ -54,7 +128,9 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       data: {
         response: response.text,
         model: response.model,
-        usage: response.usage
+        usage: response.usage,
+        sources: response.sources,
+        sessionId: session.id
       }
     };
 

@@ -180,9 +180,16 @@ async function ensureChunksIndex() {
         chunk_id: { type: 'keyword' },
         doc_id: { type: 'keyword' },
         tenant_id: { type: 'keyword' },
+        original_file_name: { type: 'keyword' },
         text: { type: 'text', analyzer: 'standard' },
         page_start: { type: 'integer' },
         page_end: { type: 'integer' },
+        page_number: { type: 'integer' },
+        section_title: { type: 'text', analyzer: 'standard' },
+        clause_number: { type: 'keyword' },
+        source_context: { type: 'text', analyzer: 'standard' },
+        start_index: { type: 'integer' },
+        end_index: { type: 'integer' },
         model_version: { type: 'keyword' },
         knn_vector: { type: 'knn_vector', dimension: EMBED_DIM },
         created_at: { type: 'date' },
@@ -238,9 +245,16 @@ export async function indexChunk(doc: {
   chunk_id: string;
   doc_id: string;
   tenant_id?: string;
+  original_file_name?: string;
   text: string;
   page_start?: number;
   page_end?: number;
+  page_number?: number;
+  section_title?: string;
+  clause_number?: string;
+  source_context?: string;
+  start_index?: number;
+  end_index?: number;
   knn_vector: number[];
   model_version?: string;
   created_at?: string;
@@ -292,9 +306,16 @@ export interface SearchResult {
   chunk_id: string;
   doc_id: string;
   tenant_id?: string;
+  original_file_name?: string;
   text: string;
   page_start?: number;
   page_end?: number;
+  page_number?: number;
+  section_title?: string;
+  clause_number?: string;
+  source_context?: string;
+  start_index?: number;
+  end_index?: number;
   model_version?: string;
   created_at?: string;
   score: number;
@@ -339,18 +360,25 @@ export async function searchChunksByVector(
       body: JSON.stringify(body)
     });
 
-    return response.hits.hits.map((hit: any) => ({
-      chunk_id: hit._source.chunk_id,
-      doc_id: hit._source.doc_id,
-      tenant_id: hit._source.tenant_id,
-      text: hit._source.text,
-      page_start: hit._source.page_start,
-      page_end: hit._source.page_end,
-      model_version: hit._source.model_version,
-      created_at: hit._source.created_at,
-      score: hit._score,
-      ...(options.includeMetadata && { metadata: hit._source })
-    }));
+  return response.hits.hits.map((hit: any) => ({
+    chunk_id: hit._source.chunk_id,
+    doc_id: hit._source.doc_id,
+    tenant_id: hit._source.tenant_id,
+    original_file_name: hit._source.original_file_name,
+    text: hit._source.text,
+    page_start: hit._source.page_start,
+    page_end: hit._source.page_end,
+    page_number: hit._source.page_number,
+    section_title: hit._source.section_title,
+    clause_number: hit._source.clause_number,
+    source_context: hit._source.source_context,
+    start_index: hit._source.start_index,
+    end_index: hit._source.end_index,
+    model_version: hit._source.model_version,
+    created_at: hit._source.created_at,
+    score: hit._score,
+    ...(options.includeMetadata && { metadata: hit._source })
+  }));
   } catch (error: any) {
     if (error.message?.includes('not knn_vector type')) {
       console.log('🔧 Vector field mapping issue detected, attempting to fix...');
@@ -398,9 +426,16 @@ export async function searchChunksByText(
     chunk_id: hit._source.chunk_id,
     doc_id: hit._source.doc_id,
     tenant_id: hit._source.tenant_id,
+    original_file_name: hit._source.original_file_name,
     text: hit._source.text,
     page_start: hit._source.page_start,
     page_end: hit._source.page_end,
+    page_number: hit._source.page_number,
+    section_title: hit._source.section_title,
+    clause_number: hit._source.clause_number,
+    source_context: hit._source.source_context,
+    start_index: hit._source.start_index,
+    end_index: hit._source.end_index,
     model_version: hit._source.model_version,
     created_at: hit._source.created_at,
     score: hit._score,
@@ -444,18 +479,25 @@ export async function searchChunksHybrid(
       body: JSON.stringify(body)
     });
 
-    return response.hits.hits.map((hit: any) => ({
-      chunk_id: hit._source.chunk_id,
-      doc_id: hit._source.doc_id,
-      tenant_id: hit._source.tenant_id,
-      text: hit._source.text,
-      page_start: hit._source.page_start,
-      page_end: hit._source.page_end,
-      model_version: hit._source.model_version,
-      created_at: hit._source.created_at,
-      score: hit._score,
-      ...(options.includeMetadata && { metadata: hit._source })
-    }));
+  return response.hits.hits.map((hit: any) => ({
+    chunk_id: hit._source.chunk_id,
+    doc_id: hit._source.doc_id,
+    tenant_id: hit._source.tenant_id,
+    original_file_name: hit._source.original_file_name,
+    text: hit._source.text,
+    page_start: hit._source.page_start,
+    page_end: hit._source.page_end,
+    page_number: hit._source.page_number,
+    section_title: hit._source.section_title,
+    clause_number: hit._source.clause_number,
+    source_context: hit._source.source_context,
+    start_index: hit._source.start_index,
+    end_index: hit._source.end_index,
+    model_version: hit._source.model_version,
+    created_at: hit._source.created_at,
+    score: hit._score,
+    ...(options.includeMetadata && { metadata: hit._source })
+  }));
   } catch (error: any) {
     if (error.message?.includes('not knn_vector type')) {
       console.log('🔧 Vector field mapping issue detected in hybrid search, falling back to text-only...');
@@ -544,6 +586,7 @@ export async function getDocumentChunks(
     chunk_id: hit._source.chunk_id,
     doc_id: hit._source.doc_id,
     tenant_id: hit._source.tenant_id,
+    original_file_name: hit._source.original_file_name,
     text: hit._source.text,
     page_start: hit._source.page_start,
     page_end: hit._source.page_end,

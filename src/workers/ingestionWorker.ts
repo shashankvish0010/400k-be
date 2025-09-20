@@ -4,7 +4,7 @@ import { HeadObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { AppDataSource } from '../Database/config/database';
 import { UploadItem } from '../Database/models/UploadItem';
 import { extractText } from '../services/textExtractors';
-import { simpleChunk } from '../services/chunkService';
+import { simpleChunk, chunkWithLegalStructure } from '../services/chunkService';
 import aiService from '../services/aiService';
 import { ensureIndices, indexChunk } from '../services/searchService';
 import { v4 as uuidv4 } from 'uuid';
@@ -292,24 +292,27 @@ export class IngestionWorker {
     
     console.log(`📄 Extracted ${extract.text.length} characters of text`);
 
-    // Chunk
-    console.log('✂️ Chunking text...');
-    const chunks = simpleChunk(extract.text, { chunkSize: 2000, overlap: 200 });
-    if (chunks.length === 0) {
+    // Chunk with legal structure awareness
+    console.log('✂️ Chunking text with legal structure analysis...');
+    const chunksWithMetadata = chunkWithLegalStructure(extract.text, { chunkSize: 2000, overlap: 200 });
+    if (chunksWithMetadata.length === 0) {
       console.log('⚠️ No chunks created');
       return;
     }
-    console.log(`📦 Created ${chunks.length} chunks:`, {
-      totalChunks: chunks.length,
-      chunkSizes: chunks.map(c => c.length),
-      totalTextLength: chunks.reduce((sum, c) => sum + c.length, 0),
-      averageChunkSize: Math.round(chunks.reduce((sum, c) => sum + c.length, 0) / chunks.length)
+    console.log(`📦 Created ${chunksWithMetadata.length} chunks with metadata:`, {
+      totalChunks: chunksWithMetadata.length,
+      chunkSizes: chunksWithMetadata.map(c => c.text.length),
+      totalTextLength: chunksWithMetadata.reduce((sum, c) => sum + c.text.length, 0),
+      averageChunkSize: Math.round(chunksWithMetadata.reduce((sum, c) => sum + c.text.length, 0) / chunksWithMetadata.length),
+      chunksWithSections: chunksWithMetadata.filter(c => c.sectionTitle).length,
+      chunksWithClauses: chunksWithMetadata.filter(c => c.clauseNumber).length
     });
 
     // Embeddings (batch)
     console.log('🧠 Generating embeddings...');
     try {
-      const embedRes = await aiService.embed(chunks);
+      const chunkTexts = chunksWithMetadata.map(c => c.text);
+      const embedRes = await aiService.embed(chunkTexts);
       const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
       const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
       
@@ -330,38 +333,66 @@ export class IngestionWorker {
         throw new Error(`Found ${invalidVectors.length} invalid vectors`);
       }
 
-      // Index in parallel
-      console.log('💾 Indexing chunks in OpenSearch...');
-      const now = new Date().toISOString();
-      
-      // Index chunks in parallel for better performance
-      const indexingPromises = chunks.map(async (chunk, i) => {
-        const chunk_id = uuidv4();
-        console.log(`🔄 Processing chunk ${i + 1}/${chunks.length}:`, {
-          chunk_id,
-          chunk_length: chunk.length,
-          vector_length: vectors[i].length,
-          doc_id: itemId || key
-        });
-        
-        try {
-          await indexChunk({
-            chunk_id,
-            doc_id: itemId || key,
-            text: chunk,
-            knn_vector: vectors[i],
-            model_version: String(modelVersion || ''),
-            created_at: now,
-          });
-          console.log(`✅ Successfully indexed chunk ${i + 1}/${chunks.length}`);
-        } catch (chunkError) {
-          console.error(`❌ Failed to index chunk ${i + 1}/${chunks.length}:`, {
-            chunk_id,
-            error: chunkError
-          });
-          throw chunkError;
+    // Get original file name from database if itemId is available
+    let originalFileName: string | undefined;
+    if (itemId) {
+      try {
+        const repo = AppDataSource.getRepository(UploadItem);
+        const item = await repo.findOne({ where: { id: itemId } });
+        if (item) {
+          originalFileName = item.originalFileName;
+          console.log('📄 Retrieved original file name:', originalFileName);
         }
+      } catch (error) {
+        console.warn('⚠️ Could not retrieve original file name from database:', error);
+      }
+    }
+
+    // Index in parallel
+    console.log('💾 Indexing chunks in OpenSearch...');
+    const now = new Date().toISOString();
+    
+    // Index chunks in parallel for better performance
+    const indexingPromises = chunksWithMetadata.map(async (chunkData, i) => {
+      const chunk_id = uuidv4();
+      console.log(`🔄 Processing chunk ${i + 1}/${chunksWithMetadata.length}:`, {
+        chunk_id,
+        chunk_length: chunkData.text.length,
+        vector_length: vectors[i].length,
+        doc_id: itemId || key,
+        original_file_name: originalFileName,
+        section_title: chunkData.sectionTitle,
+        clause_number: chunkData.clauseNumber,
+        page_number: chunkData.pageNumber
       });
+      
+      try {
+        await indexChunk({
+          chunk_id,
+          doc_id: itemId || key,
+          original_file_name: originalFileName,
+          text: chunkData.text,
+          page_start: chunkData.startIndex,
+          page_end: chunkData.endIndex,
+          page_number: chunkData.pageNumber,
+          section_title: chunkData.sectionTitle,
+          clause_number: chunkData.clauseNumber,
+          source_context: chunkData.sourceContext,
+          start_index: chunkData.startIndex,
+          end_index: chunkData.endIndex,
+          knn_vector: vectors[i],
+          model_version: String(modelVersion || ''),
+          created_at: now,
+        });
+        console.log(`✅ Successfully indexed chunk ${i + 1}/${chunksWithMetadata.length}`);
+      } catch (chunkError) {
+        console.error(`❌ Failed to index chunk ${i + 1}/${chunksWithMetadata.length}:`, {
+          chunk_id,
+          error: chunkError
+        });
+        throw chunkError;
+      }
+    });
       
       await Promise.all(indexingPromises);
       console.log('✅ All chunks indexed successfully');
@@ -369,14 +400,14 @@ export class IngestionWorker {
     } catch (embedError) {
       console.error('❌ Embedding generation failed:', {
         error: embedError,
-        chunkCount: chunks.length,
+        chunkCount: chunksWithMetadata.length,
         textLength: extract.text.length
       });
       throw embedError;
     }
     
     // Update stats
-    this.processingStats.totalChunks += chunks.length;
+    this.processingStats.totalChunks += chunksWithMetadata.length;
 
     // Mark item success (optional)
     if (itemId) {

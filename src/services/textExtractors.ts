@@ -5,6 +5,64 @@ export interface ExtractResult {
   textDensity?: number; // characters per page
 }
 
+// Standalone function to rasterize PDF using Poppler
+export async function rasterizeWithPoppler(inPdf: string, outDir: string) {
+  const { run } = require('../utils/cmd');
+  const { promises: fs } = require('node:fs');
+  const path = require('node:path');
+  
+  await fs.mkdir(outDir, { recursive: true });
+  // 300 DPI to balance speed/accuracy; adjust as needed
+  await run('pdftoppm', ['-png', '-r', '300', inPdf, path.join(outDir, 'page')]);
+  // pages will be page-1.png, page-2.png, ...
+}
+
+// Standalone OCR function using Node's execFile (can be used independently)
+export async function ocrPdf(inputPath: string): Promise<Buffer> {
+  const { promises: fs } = require('node:fs');
+  const path = require('node:path');
+  const os = require('node:os');
+  
+  // Import cmd utility
+  const { run } = require('../utils/cmd');
+
+  const outPath = path.join(os.tmpdir(), `ocr-${Date.now()}.pdf`);
+
+  // Avoid thread oversubscription: 1 thread per Tesseract, parallelized by pages.
+  const env = { ...process.env, OMP_THREAD_LIMIT: '1' };
+
+  try {
+    await run('ocrmypdf', [
+      '--skip-text',      // don't OCR pages that already have text
+      '--optimize', '1',  // light optimization (keeps it fast)
+      '--jobs', '4',      // parallel pages (tune to your CPU)
+      inputPath,
+      outPath
+    ], { 
+      env
+    });
+
+    const buf = await fs.readFile(outPath);
+    
+    // Cleanup output file
+    try {
+      await fs.unlink(outPath);
+    } catch (cleanupError) {
+      console.warn('⚠️ Could not cleanup OCR output file:', cleanupError);
+    }
+    
+    return buf;
+  } catch (error) {
+    // Cleanup output file on error
+    try {
+      await fs.unlink(outPath);
+    } catch (cleanupError) {
+      // Ignore cleanup errors
+    }
+    throw error;
+  }
+}
+
 // Configuration for hybrid text extraction
 const HYBRID_EXTRACTION_ENABLED = true; // Enable hybrid native text + OCR approach
 const MIN_TEXT_DENSITY_THRESHOLD = 100; // Min characters per page before triggering OCR
@@ -145,45 +203,328 @@ async function extractJson(buffer: Buffer): Promise<ExtractResult> {
   }
 }
 
-async function extractWithTextract(buffer: Buffer): Promise<ExtractResult> {
+// Fallback OCR method using Poppler + tesseract.js when ocrmypdf is not available
+async function extractPdfWithFallbackOcr(buffer: Buffer): Promise<ExtractResult> {
+  const { promises: fs } = require('node:fs');
+  const path = require('node:path');
+  const os = require('node:os');
+  let tempDir: string | null = null;
+  let worker: any = null;
+  
   try {
-    if (process.env.ENABLE_TEXTRACT !== 'true') {
-      console.log('⚠️ Textract not enabled via ENABLE_TEXTRACT environment variable');
-      return { text: '', extractionMethod: 'ocr' };
+    console.log('🤖 Starting fallback PDF OCR with Poppler + tesseract.js...');
+    
+    // Import cmd utility for Poppler commands
+    const { run } = require('../utils/cmd');
+    const { createWorker } = require('tesseract.js');
+
+    // Create a unique temporary directory
+    tempDir = path.join(os.tmpdir(), `pdf_fallback_ocr_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`);
+    console.log('📁 Creating temporary directory:', tempDir);
+    
+    await fs.mkdir(tempDir, { recursive: true });
+    console.log('✅ Temporary directory created successfully');
+
+    // Write PDF buffer to temporary file
+    const inputPdfPath = path.join(tempDir, 'input.pdf');
+    await fs.writeFile(inputPdfPath, buffer);
+    
+    console.log('📄 PDF buffer info:', {
+      size: buffer.length,
+      firstBytes: buffer.subarray(0, 10).toString('hex'),
+      isPdf: buffer.subarray(0, 4).toString() === '%PDF'
+    });
+
+    // Convert PDF to images using Poppler's pdftoppm
+    console.log('🖼️ Converting PDF to images with Poppler pdftoppm...');
+    const startTime = Date.now();
+    
+    try {
+      await run('pdftoppm', [
+        '-png',           // PNG format
+        '-r', '300',      // 300 DPI to balance speed/accuracy
+        inputPdfPath,
+        path.join(tempDir, 'page')
+      ]);
+      
+      const conversionTime = Date.now() - startTime;
+      console.log(`✅ PDF conversion completed with Poppler: ${conversionTime}ms`);
+
+      // Find all generated page images
+      const files = await fs.readdir(tempDir);
+      const pageImages = files
+        .filter((file: string) => file.startsWith('page-') && file.endsWith('.png'))
+        .sort((a: string, b: string) => {
+          const aNum = parseInt(a.match(/page-(\d+)\.png/)?.[1] || '0');
+          const bNum = parseInt(b.match(/page-(\d+)\.png/)?.[1] || '0');
+          return aNum - bNum;
+        });
+      
+      console.log(`📄 Found ${pageImages.length} page images:`, pageImages);
+
+      if (pageImages.length === 0) {
+        console.log('⚠️ No pages converted from PDF');
+        return { text: '', extractionMethod: 'ocr' };
+      }
+
+      // Initialize Tesseract worker
+      console.log('🤖 Initializing Tesseract.js worker (fallback)...');
+      worker = await createWorker('eng', 1, {
+        logger: (m: any) => {
+          if (m.status === 'recognizing text') {
+            console.log(`🔄 OCR Progress: ${Math.round(m.progress * 100)}%`);
+          }
+        }
+      });
+
+      // Process each page with OCR
+      let allText = '';
+      let successfulPages = 0;
+      
+      for (let i = 0; i < pageImages.length; i++) {
+        const imagePath = path.join(tempDir, pageImages[i]);
+        console.log(`🔄 Processing page ${i + 1}/${pageImages.length}: ${pageImages[i]}`);
+        
+        try {
+          const { data: { text } } = await worker.recognize(imagePath);
+          if (text && text.trim()) {
+            allText += `\n\n--- Page ${i + 1} ---\n${text.trim()}`;
+            successfulPages++;
+            console.log(`✅ Page ${i + 1} OCR successful: ${text.length} characters`);
+          }
+        } catch (pageError) {
+          console.error(`❌ Error processing page ${i + 1}:`, pageError);
+        }
+      }
+
+      await worker.terminate();
+      worker = null;
+
+      const processingTime = Date.now() - startTime;
+      console.log('✅ Fallback PDF OCR completed:', {
+        totalPages: pageImages.length,
+        successfulPages: successfulPages,
+        textLength: allText.length,
+        processingTimeMs: processingTime
+      });
+
+      return {
+        text: allText.trim(),
+        pageCount: pageImages.length,
+        extractionMethod: 'ocr'
+      };
+
+    } catch (conversionError) {
+      console.error('❌ Fallback PDF conversion failed:', conversionError);
+      throw conversionError;
     }
 
-    console.log('🤖 Starting Textract OCR extraction...');
+  } catch (error) {
+    const err = error as Error;
+    console.error('❌ Fallback PDF OCR failed:', err.message);
+    return { text: '', extractionMethod: 'ocr' };
+  } finally {
+    // Cleanup
+    if (worker) {
+      try {
+        await worker.terminate();
+      } catch (cleanupError) {
+        console.error('⚠️ Error terminating worker in cleanup:', cleanupError);
+      }
+    }
 
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { TextractClient, DetectDocumentTextCommand } = require('@aws-sdk/client-textract');
-    const textractRegion = process.env.TEXTRACT_REGION || process.env.AWS_REGION;
-    const client = new TextractClient({ region: textractRegion });
-    const command = new DetectDocumentTextCommand({ Document: { Bytes: buffer } });
+    if (tempDir) {
+      try {
+        await fs.rmdir(tempDir, { recursive: true });
+        console.log('🧹 Cleaned up fallback OCR files');
+      } catch (cleanupError) {
+        console.error('⚠️ Error cleaning up fallback files:', cleanupError);
+      }
+    }
+  }
+}
 
+async function extractPdfWithOcr(buffer: Buffer): Promise<ExtractResult> {
+  const { promises: fs } = require('node:fs');
+  const path = require('node:path');
+  const os = require('node:os');
+  
+  // Import cmd utility
+  const { run } = require('../utils/cmd');
+  
+  let inputPdfPath: string | null = null;
+  let outputPdfPath: string | null = null;
+  
+  try {
+    console.log('🤖 Starting PDF OCR extraction with ocrmypdf...');
+    console.log('📊 PDF Buffer info:', {
+      size: buffer.length,
+      firstBytes: buffer.subarray(0, 10).toString('hex'),
+      isPDF: buffer.subarray(0, 4).toString() === '%PDF'
+    });
+
+    // Validate PDF buffer
+    if (buffer.length === 0) {
+      throw new Error('PDF buffer is empty');
+    }
+
+    if (buffer.subarray(0, 4).toString() !== '%PDF') {
+      console.warn('⚠️ Buffer does not start with PDF signature, but proceeding anyway');
+    }
+
+    // Check if ocrmypdf is available
+    console.log('🔍 Checking if ocrmypdf is available...');
+    try {
+      await run('ocrmypdf', ['--version']);
+      console.log('✅ ocrmypdf is available');
+    } catch (versionError) {
+      console.error('❌ ocrmypdf not found. Please install it:');
+      console.error('   Windows: pip install ocrmypdf');
+      console.error('   Or use: conda install -c conda-forge ocrmypdf');
+      console.log('🔄 Falling back to Poppler + tesseract.js...');
+      return await extractPdfWithFallbackOcr(buffer);
+    }
+
+    // Create temporary files using os.tmpdir() for better cross-platform support
+    inputPdfPath = path.join(os.tmpdir(), `pdf-input-${Date.now()}-${Math.random().toString(36).substr(2, 9)}.pdf`);
+    outputPdfPath = path.join(os.tmpdir(), `pdf-output-${Date.now()}-${Math.random().toString(36).substr(2, 9)}.pdf`);
+    
+    console.log('💾 Writing PDF buffer to temporary file...');
+    await fs.writeFile(inputPdfPath, buffer);
+    console.log('✅ PDF written to:', inputPdfPath);
+
+    // Run ocrmypdf with execa - much cleaner than child_process
+    console.log('🔄 Running ocrmypdf with execa...');
+    
+    // Avoid thread oversubscription: 1 thread per Tesseract, parallelized by pages
+    const env = { ...process.env, OMP_THREAD_LIMIT: '1' };
+    
     const startTime = Date.now();
-    const res = await client.send(command);
+    const result = await run('ocrmypdf', [
+      '--skip-text',      // don't OCR pages that already have text
+      '--optimize', '1',  // light optimization (keeps it fast)
+      '--jobs', '4',      // parallel pages (tune to your CPU)
+      '--force-ocr',      // force OCR even on pages with text
+      '--deskew',         // correct skewed pages
+      '--clean',          // clean up the image before OCR
+      '--remove-background', // remove background noise
+      inputPdfPath!,
+      outputPdfPath!
+    ], { 
+      env
+    });
+    
     const processingTime = Date.now() - startTime;
+    
+    console.log('📄 ocrmypdf completed:', {
+      exitCode: result.code,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      processingTimeMs: processingTime
+    });
 
-    const lines = (res.Blocks || [])
-      .filter((b: any) => b.BlockType === 'LINE')
-      .map((b: any) => b.Text)
-      .filter(Boolean);
+    // Check if output file was created
+    try {
+      await fs.access(outputPdfPath);
+    } catch (accessError) {
+      throw new Error('ocrmypdf did not create output file');
+    }
 
-    const extractedText = lines.join('\n');
-
-    console.log('✅ Textract OCR completed:', {
-      linesExtracted: lines.length,
-      textLength: extractedText.length,
+    const outputStats = await fs.stat(outputPdfPath);
+    console.log('✅ OCR processing completed:', {
       processingTimeMs: processingTime,
-      textPreview: extractedText.substring(0, 100) + '...'
+      outputFileSize: outputStats.size,
+      outputPath: outputPdfPath
+    });
+
+    // Extract text from the OCR'd PDF using pdf-parse
+    console.log('📖 Extracting text from OCR\'d PDF...');
+    const ocrPdfBuffer = await fs.readFile(outputPdfPath);
+    const ocrResult = await extractPdf(ocrPdfBuffer);
+    
+    console.log('✅ OCR text extraction completed:', {
+      textLength: ocrResult.text.length,
+      pageCount: ocrResult.pageCount,
+      textPreview: ocrResult.text.substring(0, 200) + '...'
     });
 
     return {
-      text: extractedText,
+      text: ocrResult.text,
+      pageCount: ocrResult.pageCount,
+      extractionMethod: 'ocr'
+    };
+
+  } catch (error) {
+    const err = error as Error;
+    console.error('❌ PDF OCR failed:', {
+      error: err.message,
+      stack: err.stack,
+      inputPdfPath: inputPdfPath,
+      outputPdfPath: outputPdfPath,
+      isExecaError: err.name === 'ExecaError'
+    });
+    return { text: '', extractionMethod: 'ocr' };
+  } finally {
+    // Cleanup temporary files
+    const filesToCleanup = [inputPdfPath, outputPdfPath].filter(Boolean);
+    
+    for (const filePath of filesToCleanup) {
+      try {
+        await fs.unlink(filePath);
+        console.log(`🗑️ Deleted temporary file: ${path.basename(filePath)}`);
+      } catch (cleanupError) {
+        console.error(`⚠️ Error deleting file ${filePath}:`, cleanupError);
+      }
+    }
+  }
+}
+
+async function extractWithTesseract(buffer: Buffer, contentType?: string): Promise<ExtractResult> {
+  try {
+    console.log('🤖 Starting Tesseract.js OCR extraction...');
+
+    // Check if it's a PDF - use special PDF OCR function
+    if (contentType === 'application/pdf' || contentType?.includes('pdf')) {
+      console.log('📄 PDF detected, using pdf2pic + tesseract.js for OCR');
+      return await extractPdfWithOcr(buffer);
+    }
+    
+    // Check if it's an image format that Tesseract can handle
+    const supportedImageTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/bmp', 'image/tiff'];
+    if (contentType && !supportedImageTypes.includes(contentType.toLowerCase())) {
+      console.log('⚠️ Unsupported image type for Tesseract.js:', contentType);
+      return { text: '', extractionMethod: 'ocr' };
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { createWorker } = require('tesseract.js');
+    
+    const worker = await createWorker('eng', 1, {
+      logger: (m: any) => {
+        if (m.status === 'recognizing text') {
+          console.log(`🔄 OCR Progress: ${Math.round(m.progress * 100)}%`);
+        }
+      }
+    });
+
+    const startTime = Date.now();
+    const { data: { text } } = await worker.recognize(buffer);
+    const processingTime = Date.now() - startTime;
+
+    await worker.terminate();
+
+    console.log('✅ Tesseract.js OCR completed:', {
+      textLength: text.length,
+      processingTimeMs: processingTime,
+      textPreview: text.substring(0, 100) + '...'
+    });
+
+    return {
+      text: text.trim(),
       extractionMethod: 'ocr'
     };
   } catch (error) {
-    console.error('❌ Textract OCR failed:', error);
+    console.error('❌ Tesseract.js OCR failed:', error);
     return { text: '', extractionMethod: 'ocr' };
   }
 }
@@ -200,6 +541,11 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
     detectedType: type
   });
 
+  // Debug: Log the actual content type being used for PDF processing
+  if (type === 'application/pdf' || ext === 'pdf') {
+    console.log('📄 PDF processing - content type:', contentType, 'detected type:', type);
+  }
+
   // Plain text and calendars
   if (type.startsWith('text/') || ext === 'txt' || type === 'text/calendar' || ext === 'ics') {
     console.log('📝 Using plain text extraction');
@@ -207,7 +553,7 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
   }
 
   // PDF - Hybrid approach: try native text first, then OCR if needed
-  if (type === 'application/pdf' || ext === 'pdf') {
+  if (type === 'application/pdf' || ext === 'pdf' || contentType?.includes('pdf')) {
     console.log('📄 Starting PDF extraction with hybrid approach');
 
     // Step 1: Try native PDF text extraction first
@@ -219,7 +565,7 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
       // If no text at all, try OCR if enabled
       if (OCR_FALLBACK_ENABLED) {
         console.log('🔄 Falling back to OCR for empty PDF');
-        const ocrResult = await extractWithTextract(buffer);
+        const ocrResult = await extractPdfWithOcr(buffer);
         return {
           ...ocrResult,
           pageCount: nativeResult.pageCount // Preserve page count from native extraction
@@ -237,7 +583,7 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
       if (analysis.needsOcr && OCR_FALLBACK_ENABLED) {
         console.log(`🔄 ${analysis.reason} - attempting OCR extraction`);
 
-        const ocrResult = await extractWithTextract(buffer);
+        const ocrResult = await extractPdfWithOcr(buffer);
 
         if (ocrResult.text && ocrResult.text.length > nativeResult.text.length) {
           console.log(`✅ OCR provided better results (${ocrResult.text.length} vs ${nativeResult.text.length} chars)`);
@@ -294,10 +640,10 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
     return extractJson(buffer);
   }
 
-  // Images via Textract OCR
+  // Images via Tesseract.js OCR
   if (type.startsWith('image/') || ['png', 'jpg', 'jpeg', 'tiff', 'bmp'].includes(ext)) {
     console.log('🖼️ Processing image file with OCR');
-    const r = await extractWithTextract(buffer);
+    const r = await extractWithTesseract(buffer, contentType);
     if (r.text) {
       console.log('✅ Image OCR successful:', r.text.length, 'characters extracted');
       return r;
