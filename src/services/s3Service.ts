@@ -52,3 +52,13 @@ export const getPresignedPutUrl = async (
   const putCmd = new PutObjectCommand({ Bucket: BUCKET, Key: objectKey, ContentType: contentType });
   return getSignedUrl(s3Client, putCmd, { expiresIn: expiresInSeconds });
 };
+
+export const generateS3Url = (objectKey: string): string => {
+  return `https://${BUCKET}.s3.${REGION}.amazonaws.com/${objectKey}`;
+};
+
+export const getS3DownloadUrl = async (objectKey: string, expiresInSeconds = 3600): Promise<string> => {
+  const { GetObjectCommand } = await import('@aws-sdk/client-s3');
+  const getCmd = new GetObjectCommand({ Bucket: BUCKET, Key: objectKey });
+  return getSignedUrl(s3Client, getCmd, { expiresIn: expiresInSeconds });
+};

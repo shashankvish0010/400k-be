@@ -7,6 +7,7 @@ import { extractText } from '../services/textExtractors';
 import { simpleChunk, chunkWithLegalStructure } from '../services/chunkService';
 import aiService from '../services/aiService';
 import { ensureIndices, indexChunk } from '../services/searchService';
+import { generateS3Url } from '../services/s3Service';
 import { v4 as uuidv4 } from 'uuid';
 import pLimit from 'p-limit';
 
@@ -352,6 +353,10 @@ export class IngestionWorker {
     console.log('💾 Indexing chunks in OpenSearch...');
     const now = new Date().toISOString();
     
+    // Generate S3 URL for the document
+    const s3Url = generateS3Url(key);
+    console.log('🔗 Generated S3 URL:', s3Url);
+
     // Index chunks in parallel for better performance
     const indexingPromises = chunksWithMetadata.map(async (chunkData, i) => {
       const chunk_id = uuidv4();
@@ -361,6 +366,8 @@ export class IngestionWorker {
         vector_length: vectors[i].length,
         doc_id: itemId || key,
         original_file_name: originalFileName,
+        s3_url: s3Url,
+        s3_key: key,
         section_title: chunkData.sectionTitle,
         clause_number: chunkData.clauseNumber,
         page_number: chunkData.pageNumber
@@ -371,6 +378,8 @@ export class IngestionWorker {
           chunk_id,
           doc_id: itemId || key,
           original_file_name: originalFileName,
+          s3_url: s3Url,
+          s3_key: key,
           text: chunkData.text,
           page_start: chunkData.startIndex,
           page_end: chunkData.endIndex,

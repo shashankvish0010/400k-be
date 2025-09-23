@@ -181,6 +181,8 @@ async function ensureChunksIndex() {
         doc_id: { type: 'keyword' },
         tenant_id: { type: 'keyword' },
         original_file_name: { type: 'keyword' },
+        s3_url: { type: 'keyword' },
+        s3_key: { type: 'keyword' },
         text: { type: 'text', analyzer: 'standard' },
         page_start: { type: 'integer' },
         page_end: { type: 'integer' },
@@ -246,6 +248,8 @@ export async function indexChunk(doc: {
   doc_id: string;
   tenant_id?: string;
   original_file_name?: string;
+  s3_url?: string;
+  s3_key?: string;
   text: string;
   page_start?: number;
   page_end?: number;
@@ -255,7 +259,7 @@ export async function indexChunk(doc: {
   source_context?: string;
   start_index?: number;
   end_index?: number;
-  knn_vector: number[];
+  knn_vector?: number[];
   model_version?: string;
   created_at?: string;
 }) {
@@ -263,7 +267,7 @@ export async function indexChunk(doc: {
     chunk_id: doc.chunk_id,
     doc_id: doc.doc_id,
     text_length: doc.text.length,
-    vector_length: doc.knn_vector.length,
+    vector_length: doc.knn_vector?.length || 0,
     model_version: doc.model_version,
     page_start: doc.page_start,
     page_end: doc.page_end,
@@ -307,6 +311,8 @@ export interface SearchResult {
   doc_id: string;
   tenant_id?: string;
   original_file_name?: string;
+  s3_url?: string;
+  s3_key?: string;
   text: string;
   page_start?: number;
   page_end?: number;
@@ -365,6 +371,8 @@ export async function searchChunksByVector(
     doc_id: hit._source.doc_id,
     tenant_id: hit._source.tenant_id,
     original_file_name: hit._source.original_file_name,
+    s3_url: hit._source.s3_url,
+    s3_key: hit._source.s3_key,
     text: hit._source.text,
     page_start: hit._source.page_start,
     page_end: hit._source.page_end,
@@ -427,6 +435,8 @@ export async function searchChunksByText(
     doc_id: hit._source.doc_id,
     tenant_id: hit._source.tenant_id,
     original_file_name: hit._source.original_file_name,
+    s3_url: hit._source.s3_url,
+    s3_key: hit._source.s3_key,
     text: hit._source.text,
     page_start: hit._source.page_start,
     page_end: hit._source.page_end,
@@ -484,6 +494,8 @@ export async function searchChunksHybrid(
     doc_id: hit._source.doc_id,
     tenant_id: hit._source.tenant_id,
     original_file_name: hit._source.original_file_name,
+    s3_url: hit._source.s3_url,
+    s3_key: hit._source.s3_key,
     text: hit._source.text,
     page_start: hit._source.page_start,
     page_end: hit._source.page_end,
@@ -587,6 +599,8 @@ export async function getDocumentChunks(
     doc_id: hit._source.doc_id,
     tenant_id: hit._source.tenant_id,
     original_file_name: hit._source.original_file_name,
+    s3_url: hit._source.s3_url,
+    s3_key: hit._source.s3_key,
     text: hit._source.text,
     page_start: hit._source.page_start,
     page_end: hit._source.page_end,
@@ -635,4 +649,62 @@ export async function getSearchStats(): Promise<{
     totalDocuments: docsStats.count,
     indexHealth: health.status
   };
+}
+
+// Get all chunks for re-indexing (for adding S3 URLs to existing chunks)
+export async function getAllChunksForReindexing(size = 1000): Promise<SearchResult[]> {
+  const body = {
+    size,
+    query: {
+      match_all: {}
+    }
+  };
+
+  const response = await request(`/${CHUNKS_INDEX}/_search`, {
+    method: 'POST',
+    body: JSON.stringify(body)
+  });
+
+  return response.hits.hits.map((hit: any) => ({
+    chunk_id: hit._source.chunk_id,
+    doc_id: hit._source.doc_id,
+    tenant_id: hit._source.tenant_id,
+    original_file_name: hit._source.original_file_name,
+    s3_url: hit._source.s3_url,
+    s3_key: hit._source.s3_key,
+    text: hit._source.text,
+    page_start: hit._source.page_start,
+    page_end: hit._source.page_end,
+    page_number: hit._source.page_number,
+    section_title: hit._source.section_title,
+    clause_number: hit._source.clause_number,
+    source_context: hit._source.source_context,
+    start_index: hit._source.start_index,
+    end_index: hit._source.end_index,
+    model_version: hit._source.model_version,
+    created_at: hit._source.created_at,
+    score: hit._score || 1.0
+  }));
+}
+
+// Update chunk with S3 URL (for re-indexing without requiring knn_vector)
+export async function updateChunkS3Url(chunkId: string, s3Url: string, s3Key: string): Promise<void> {
+  try {
+    const updateBody = {
+      doc: {
+        s3_url: s3Url,
+        s3_key: s3Key
+      }
+    };
+
+    await request(`/${CHUNKS_INDEX}/_update/${encodeURIComponent(chunkId)}`, {
+      method: 'POST',
+      body: JSON.stringify(updateBody)
+    });
+
+    console.log(`✅ Updated chunk ${chunkId} with S3 URL`);
+  } catch (error) {
+    console.error(`❌ Failed to update chunk ${chunkId}:`, error);
+    throw error;
+  }
 }

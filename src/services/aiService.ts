@@ -37,6 +37,9 @@ export interface ChatResponse {
   sources?: Array<{
     chunk_id: string;
     doc_id: string;
+    original_file_name?: string;
+    s3_url?: string;
+    s3_key?: string;
     text: string;
     score: number;
     page_number?: number;
@@ -561,6 +564,7 @@ class AIService implements AIProviderAdapter {
     
     let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
     let searchResults: any[] = [];
+    let searchResultsForSources: any[] = [];
 
     try {
       console.log('🧠 Generating embedding for user input...');
@@ -576,34 +580,55 @@ class AIService implements AIProviderAdapter {
       console.log('🔍 Proceeding with OpenSearch search (indices should already exist)');
 
       console.log('🔍 Searching OpenSearch with type:', searchOptions.searchType || 'hybrid');
+      console.log('🔍 Search parameters:', {
+        userInput: userInput.substring(0, 100) + '...',
+        queryVectorLength: queryVector.length,
+        searchOptions: {
+          size: searchOptions.maxResults || 5,
+          tenantId: searchOptions.tenantId,
+          docId: searchOptions.docId,
+          minScore: searchOptions.minScore
+        }
+      });
+      
       // Search based on type
-      let searchResults;
-      switch (searchOptions.searchType || 'hybrid') {
-        case 'vector':
-          searchResults = await searchChunksByVector(queryVector, {
-            size: searchOptions.maxResults || 5,
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId,
-            minScore: searchOptions.minScore
-          });
-          break;
-        case 'text':
-          searchResults = await searchChunksByText(userInput, {
-            size: searchOptions.maxResults || 5,
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId,
-            minScore: searchOptions.minScore
-          });
-          break;
-        case 'hybrid':
-        default:
-          searchResults = await searchChunksHybrid(queryVector, userInput, {
-            size: searchOptions.maxResults || 5,
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId,
-            minScore: searchOptions.minScore
-          });
-          break;
+      try {
+        switch (searchOptions.searchType || 'hybrid') {
+          case 'vector':
+            console.log('🔍 Executing vector search...');
+            searchResults = await searchChunksByVector(queryVector, {
+              size: searchOptions.maxResults || 5,
+              tenantId: searchOptions.tenantId,
+              docId: searchOptions.docId,
+              minScore: searchOptions.minScore
+            });
+            console.log('✅ Vector search completed, results:', searchResults.length);
+            break;
+          case 'text':
+            console.log('🔍 Executing text search...');
+            searchResults = await searchChunksByText(userInput, {
+              size: searchOptions.maxResults || 5,
+              tenantId: searchOptions.tenantId,
+              docId: searchOptions.docId,
+              minScore: searchOptions.minScore
+            });
+            console.log('✅ Text search completed, results:', searchResults.length);
+            break;
+          case 'hybrid':
+          default:
+            console.log('🔍 Executing hybrid search...');
+            searchResults = await searchChunksHybrid(queryVector, userInput, {
+              size: searchOptions.maxResults || 5,
+              tenantId: searchOptions.tenantId,
+              docId: searchOptions.docId,
+              minScore: searchOptions.minScore
+            });
+            console.log('✅ Hybrid search completed, results:', searchResults.length);
+            break;
+        }
+      } catch (searchError) {
+        console.error('❌ Search execution failed:', searchError);
+        throw searchError;
       }
 
       console.log('📊 OpenSearch search results:', {
@@ -611,11 +636,63 @@ class AIService implements AIProviderAdapter {
         results: searchResults.map(r => ({
           chunk_id: r.chunk_id,
           doc_id: r.doc_id,
+          s3_url: r.s3_url,
+          s3_key: r.s3_key,
+          original_file_name: r.original_file_name,
           score: r.score,
           textLength: r.text.length,
           textPreview: r.text.substring(0, 100) + '...'
         }))
       });
+
+      // Store search results in a separate variable to ensure they're not lost
+      searchResultsForSources = [...searchResults];
+      console.log('🔍 Stored search results for sources:', {
+        storedCount: searchResultsForSources.length,
+        sampleStored: searchResultsForSources[0] ? {
+          chunk_id: searchResultsForSources[0].chunk_id,
+          s3_url: searchResultsForSources[0].s3_url,
+          s3_key: searchResultsForSources[0].s3_key
+        } : null
+      });
+
+      // Debug: Check if search results are empty
+      if (searchResults.length === 0) {
+        console.log('⚠️ No search results found! This explains empty sources.');
+        console.log('🔍 Search options used:', searchOptions);
+        console.log('🔍 This could be due to:');
+        console.log('  - No documents in OpenSearch');
+        console.log('  - Search query not matching any documents');
+        console.log('  - MinScore too high (current:', searchOptions.minScore || 'none', ')');
+        console.log('  - TenantId filter (current:', searchOptions.tenantId || 'none', ')');
+      } else {
+        console.log('✅ Search returned results, checking S3 fields...');
+      }
+
+      // Debug: Check if S3 fields are present
+      console.log('🔍 S3 fields debug:', {
+        hasS3Url: searchResults.some(r => r.s3_url),
+        hasS3Key: searchResults.some(r => r.s3_key),
+        s3FieldsCount: searchResults.filter(r => r.s3_url && r.s3_key).length,
+        sampleResult: searchResults[0] ? {
+          chunk_id: searchResults[0].chunk_id,
+          s3_url: searchResults[0].s3_url,
+          s3_key: searchResults[0].s3_key,
+          original_file_name: searchResults[0].original_file_name
+        } : null
+      });
+
+      // Debug: Check what fields are actually present in search results
+      if (searchResults.length > 0) {
+        console.log('🔍 Full sample search result:', {
+          chunk_id: searchResults[0].chunk_id,
+          doc_id: searchResults[0].doc_id,
+          s3_url: searchResults[0].s3_url,
+          s3_key: searchResults[0].s3_key,
+          original_file_name: searchResults[0].original_file_name,
+          allFields: Object.keys(searchResults[0])
+        });
+      }
 
       // Transform search results to RAG context format with enhanced source information
       retrievedContexts = searchResults.map(result => ({
@@ -643,6 +720,11 @@ class AIService implements AIProviderAdapter {
 
     } catch (error) {
       console.error('❌ Search failed, proceeding without context:', error);
+      console.log('🔍 Search error details:', {
+        errorMessage: (error as any)?.message,
+        errorStack: (error as any)?.stack,
+        searchOptions
+      });
     }
 
     // Build RAG context
@@ -662,21 +744,112 @@ class AIService implements AIProviderAdapter {
       responsePreview: response.text.substring(0, 200) + '...'
     });
 
+    // Debug: Check searchResults before sources construction
+    console.log('🔍 Debug before sources construction:', {
+      searchResultsLength: searchResults.length,
+      searchResultsType: typeof searchResults,
+      searchResultsIsArray: Array.isArray(searchResults),
+      sampleSearchResult: searchResults[0] ? {
+        chunk_id: searchResults[0].chunk_id,
+        s3_url: searchResults[0].s3_url,
+        s3_key: searchResults[0].s3_key,
+        original_file_name: searchResults[0].original_file_name
+      } : null
+    });
+
+    // Use the stored search results for sources construction
+    const sourcesToUse = searchResultsForSources || searchResults || [];
+    console.log('🔍 Using search results for sources:', {
+      sourcesToUseLength: sourcesToUse.length,
+      sampleSourceToUse: sourcesToUse[0] ? {
+        chunk_id: sourcesToUse[0].chunk_id,
+        s3_url: sourcesToUse[0].s3_url,
+        s3_key: sourcesToUse[0].s3_key,
+        original_file_name: sourcesToUse[0].original_file_name
+      } : null
+    });
+
     // Add source information to response
-    const responseWithSources: ChatResponse = {
-      ...response,
-      sources: searchResults.map(result => ({
+    const sources = sourcesToUse.map(result => {
+      // Log chunks that are missing S3 data
+      if (!result.s3_url || !result.s3_key) {
+        console.log(`⚠️ Chunk ${result.chunk_id} is missing S3 data:`, {
+          chunk_id: result.chunk_id,
+          doc_id: result.doc_id,
+          has_s3_url: !!result.s3_url,
+          has_s3_key: !!result.s3_key,
+          s3_url: result.s3_url,
+          s3_key: result.s3_key
+        });
+      }
+
+      // Generate S3 URL from doc_id if not present
+      let s3Url = result.s3_url;
+      let s3Key = result.s3_key;
+      
+      if (!s3Url && result.doc_id) {
+        // Only generate fallback S3 URL if doc_id looks like a proper S3 key (contains path separators)
+        // Don't generate URLs for plain UUIDs
+        if (result.doc_id.includes('/') || result.doc_id.includes('documents')) {
+          const bucket = process.env.AWS_S3_BUCKET;
+          const region = process.env.AWS_REGION;
+          if (bucket && region) {
+            s3Url = `https://${bucket}.s3.${region}.amazonaws.com/${result.doc_id}`;
+            s3Key = result.doc_id;
+            console.log(`🔧 Generated fallback S3 URL for chunk ${result.chunk_id}:`, s3Url);
+          }
+        } else {
+          console.log(`⚠️ Skipping fallback S3 URL generation for chunk ${result.chunk_id} - doc_id appears to be a UUID: ${result.doc_id}`);
+        }
+      }
+      
+      // Extract original file name from s3_key if original_file_name is undefined
+      let originalFileName = result.original_file_name;
+      if (!originalFileName && s3Key) {
+        // Extract filename from s3_key (e.g., "documents/uuid-filename.docx" -> "filename.docx")
+        const pathParts = s3Key.split('/');
+        const filename = pathParts[pathParts.length - 1];
+        // Remove UUID prefix if present (e.g., "uuid-filename.docx" -> "filename.docx")
+        originalFileName = filename.replace(/^[a-f0-9-]+-/, '');
+      }
+      
+      return {
         chunk_id: result.chunk_id,
         doc_id: result.doc_id,
-        original_file_name: result.original_file_name,
+        original_file_name: originalFileName,
+        s3_url: s3Url,
+        s3_key: s3Key,
         text: result.text,
         score: result.score,
         page_number: result.page_number,
         section_title: result.section_title,
         clause_number: result.clause_number,
         source_context: result.source_context
-      }))
+      };
+    });
+
+    console.log('🔍 Sources being added to response:', {
+      sourcesCount: sources.length,
+      sourcesWithS3Url: sources.filter(s => s.s3_url).length,
+      sourcesWithS3Key: sources.filter(s => s.s3_key).length,
+      sampleSource: sources[0] ? {
+        chunk_id: sources[0].chunk_id,
+        s3_url: sources[0].s3_url,
+        s3_key: sources[0].s3_key,
+        original_file_name: sources[0].original_file_name
+      } : null
+    });
+
+    const responseWithSources: ChatResponse = {
+      ...response,
+      sources
     };
+
+    console.log('🔍 Final response with sources:', {
+      hasSources: !!responseWithSources.sources,
+      sourcesLength: responseWithSources.sources?.length || 0,
+      responseKeys: Object.keys(responseWithSources)
+    });
 
     return responseWithSources;
   }

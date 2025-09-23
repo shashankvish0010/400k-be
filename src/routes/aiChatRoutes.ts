@@ -122,6 +122,18 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
     await sessionRepo.save(session);
 
     console.log('✅ Chat response ready, sending to client...');
+    console.log('🔍 Response sources debug:', {
+      hasSources: !!response.sources,
+      sourcesLength: response.sources?.length || 0,
+      sourcesType: typeof response.sources,
+      sampleSource: response.sources?.[0] ? {
+        chunk_id: response.sources[0].chunk_id,
+        s3_url: response.sources[0].s3_url,
+        s3_key: response.sources[0].s3_key,
+        original_file_name: response.sources[0].original_file_name
+      } : null
+    });
+    
     const apiResponse = {
       success: true,
       message: 'Message processed successfully',
@@ -140,6 +152,8 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       responseLength: response.text.length,
       model: response.model,
       hasUsage: !!response.usage,
+      hasSources: !!apiResponse.data.sources,
+      sourcesLength: apiResponse.data.sources?.length || 0,
       responsePreview: response.text.substring(0, 100) + '...'
     });
 
@@ -235,6 +249,49 @@ router.post('/simple', async (req: AuthenticatedRequest, res: Response): Promise
     return res.status(500).json({ 
       success: false, 
       message: 'Simple chat failed', 
+      error: error?.message 
+    });
+  }
+});
+
+// Test AI service directly (debug endpoint)
+router.post('/debug/test-ai-service', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { message = "Chung" } = req.body;
+    
+    console.log('🔍 Testing AI service directly with message:', message);
+    
+    const response = await aiService.chatWithSearch(message, {
+      tenantId: req.user?.tenantId,
+      maxResults: 3,
+      minScore: 0.7,
+      searchType: 'hybrid'
+    });
+    
+    console.log('🔍 AI service response:', {
+      hasSources: !!response.sources,
+      sourcesLength: response.sources?.length || 0,
+      sampleSource: response.sources?.[0] ? {
+        chunk_id: response.sources[0].chunk_id,
+        s3_url: response.sources[0].s3_url,
+        s3_key: response.sources[0].s3_key,
+        original_file_name: response.sources[0].original_file_name
+      } : null
+    });
+    
+    return res.json({
+      success: true,
+      data: {
+        response: response.text,
+        sources: response.sources,
+        sourcesCount: response.sources?.length || 0
+      }
+    });
+  } catch (error: any) {
+    console.error('Test AI service error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Test AI service failed', 
       error: error?.message 
     });
   }

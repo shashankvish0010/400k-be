@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
-import { uploadBufferToS3 } from '../services/s3Service';
+import { uploadBufferToS3, getS3DownloadUrl, generateS3Url } from '../services/s3Service';
 import { AppDataSource } from '../Database/config/database';
 import { UploadBatch } from '../Database/models/UploadBatch';
 import { UploadItem } from '../Database/models/UploadItem';
@@ -15,6 +15,8 @@ import {
   getDocumentChunks, 
   deleteDocumentChunks, 
   getSearchStats,
+  getAllChunksForReindexing,
+  updateChunkS3Url,
   SearchOptions 
 } from '../services/searchService';
 import aiService from '../services/aiService';
@@ -310,6 +312,193 @@ router.get('/search/stats', async (req: AuthenticatedRequest, res: Response): Pr
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to get search statistics', 
+      error: error?.message 
+    });
+  }
+});
+
+// Generate presigned download URL for a file
+router.post('/download-url', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { s3Key, expiresIn = 3600 } = req.body;
+    
+    if (!s3Key) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'S3 key is required' 
+      });
+    }
+
+    // Generate presigned download URL
+    const downloadUrl = await getS3DownloadUrl(s3Key, expiresIn);
+
+    return res.json({
+      success: true,
+      data: {
+        downloadUrl,
+        s3Key,
+        expiresIn
+      }
+    });
+  } catch (error: any) {
+    console.error('Generate download URL error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to generate download URL', 
+      error: error?.message 
+    });
+  }
+});
+
+// Check S3 fields in chunks (debug endpoint)
+router.get('/debug/s3-fields', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    // Get a few chunks to check S3 fields
+    const chunks = await getAllChunksForReindexing(5);
+    
+    const debugInfo = {
+      totalChunks: chunks.length,
+      chunksWithS3Url: chunks.filter(c => c.s3_url).length,
+      chunksWithS3Key: chunks.filter(c => c.s3_key).length,
+      sampleChunks: chunks.slice(0, 3).map(chunk => ({
+        chunk_id: chunk.chunk_id,
+        doc_id: chunk.doc_id,
+        s3_url: chunk.s3_url,
+        s3_key: chunk.s3_key,
+        original_file_name: chunk.original_file_name,
+        hasS3Fields: !!(chunk.s3_url && chunk.s3_key)
+      }))
+    };
+
+    return res.json({
+      success: true,
+      data: debugInfo
+    });
+  } catch (error: any) {
+    console.error('Debug S3 fields error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to check S3 fields', 
+      error: error?.message 
+    });
+  }
+});
+
+// Test search functionality (debug endpoint)
+router.post('/debug/test-search', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { query = "Chung" } = req.body;
+    
+    console.log('🔍 Testing search with query:', query);
+    
+    // First, check if there are any chunks at all
+    const allChunks = await getAllChunksForReindexing(10);
+    console.log('🔍 Total chunks in OpenSearch:', allChunks.length);
+    
+    if (allChunks.length === 0) {
+      return res.json({
+        success: true,
+        data: {
+          query,
+          resultCount: 0,
+          results: [],
+          hasS3Fields: false,
+          message: 'No chunks found in OpenSearch'
+        }
+      });
+    }
+    
+    // Test hybrid search
+    const embedding = await aiService.embed(query);
+    const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
+    
+    const searchResults = await searchChunksHybrid(queryVector, query, {
+      size: 5,
+      tenantId: req.user?.tenantId
+    });
+    
+    console.log('🔍 Test search results:', {
+      resultCount: searchResults.length,
+      results: searchResults.map(r => ({
+        chunk_id: r.chunk_id,
+        doc_id: r.doc_id,
+        s3_url: r.s3_url,
+        s3_key: r.s3_key,
+        original_file_name: r.original_file_name,
+        score: r.score,
+        textPreview: r.text.substring(0, 100) + '...'
+      }))
+    });
+    
+    return res.json({
+      success: true,
+      data: {
+        query,
+        totalChunks: allChunks.length,
+        resultCount: searchResults.length,
+        results: searchResults,
+        hasS3Fields: searchResults.some(r => r.s3_url && r.s3_key)
+      }
+    });
+  } catch (error: any) {
+    console.error('Test search error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Test search failed', 
+      error: error?.message 
+    });
+  }
+});
+
+// Re-index chunks to add S3 URLs (admin endpoint)
+router.post('/reindex-s3-urls', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    console.log('🔄 Starting S3 URL re-indexing process...');
+    
+    // Get all chunks
+    const chunks = await getAllChunksForReindexing(1000);
+    console.log(`📊 Found ${chunks.length} chunks to re-index`);
+    
+    let updatedCount = 0;
+    let skippedCount = 0;
+    
+    for (const chunk of chunks) {
+      try {
+        // Skip if already has S3 URL
+        if (chunk.s3_url && chunk.s3_key) {
+          skippedCount++;
+          continue;
+        }
+        
+        // Generate S3 URL from doc_id (assuming doc_id is the S3 key)
+        const s3Url = generateS3Url(chunk.doc_id);
+        
+        // Update the chunk with S3 URL (without requiring knn_vector)
+        await updateChunkS3Url(chunk.chunk_id, s3Url, chunk.doc_id);
+        
+        updatedCount++;
+        
+      } catch (error) {
+        console.error(`❌ Failed to update chunk ${chunk.chunk_id}:`, error);
+      }
+    }
+    
+    console.log(`🎉 Re-indexing completed: ${updatedCount} updated, ${skippedCount} skipped`);
+    
+    return res.json({
+      success: true,
+      message: 'S3 URL re-indexing completed',
+      data: {
+        totalChunks: chunks.length,
+        updated: updatedCount,
+        skipped: skippedCount
+      }
+    });
+  } catch (error: any) {
+    console.error('Re-indexing error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to re-index chunks', 
       error: error?.message 
     });
   }
