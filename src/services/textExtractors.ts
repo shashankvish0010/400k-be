@@ -5,8 +5,7 @@ export interface ExtractResult {
   wordCount?: number;
 }
 
-// New approach: Use pdftotext first, then OCR if word count < 100
-import { pdftotextBuffer } from '../utils/pdftotext';
+// New approach: Use pdf-parse first, then OCR if word count < 100
 import { ocrPdfBuffer } from '../utils/ocrmypdf';
 import fs from 'node:fs/promises';
 
@@ -23,32 +22,42 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
   });
   
   try {
-    // Step 1: Try pdftotext (Poppler) for "born-digital" text
-    console.log('🔍 Attempting pdftotext extraction...');
-    const popplerText = await pdftotextBuffer(buffer);
+    // Step 1: Try pdf-parse for "born-digital" text
+    console.log('🔍 Attempting pdf-parse extraction...');
+    let nativeText = '';
+    let wordCount = 0;
     
-    // Count words in extracted text
-    const words = popplerText.trim().split(/\s+/).filter((word: string) => word.length > 0);
-    const wordCount = words.length;
-    
-    console.log('📊 Pdftotext results:', {
-      textLength: popplerText.length,
-      wordCount,
-      textPreview: popplerText.substring(0, 200) + '...'
-    });
-    
-    // Step 2: If word count >= 100, use pdftotext result
-    if (wordCount >= 100) {
-      console.log('✅ Sufficient text found with pdftotext, using result');
-      return { 
-        text: popplerText, 
-        extractionMethod: 'pdftotext',
-        wordCount 
-      };
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const pdfParse = require('pdf-parse');
+      const res = await pdfParse(buffer);
+      nativeText = String(res.text || '');
+      const words = nativeText.trim().split(/\s+/).filter((word: string) => word.length > 0);
+      wordCount = words.length;
+      
+      console.log('📊 Pdf-parse results:', {
+        textLength: nativeText.length,
+        wordCount,
+        pageCount: res.numpages || 0,
+        textPreview: nativeText.substring(0, 200) + '...'
+      });
+      
+      // Step 2: If word count >= 100, use pdf-parse result
+      if (wordCount >= 100) {
+        console.log('✅ Sufficient text found with pdf-parse, using result');
+        return { 
+          text: nativeText, 
+          extractionMethod: 'native',
+          wordCount,
+          pageCount: res.numpages || 0
+        };
+      }
+    } catch (pdfParseError) {
+      console.warn('⚠️ pdf-parse failed, falling back to OCR:', pdfParseError);
     }
     
-    // Step 3: If word count < 100, perform OCR
-    console.log(`🤖 Low word count (${wordCount} < 100), performing OCR...`);
+    // Step 3: If word count < 100 or pdf-parse failed, perform OCR
+    console.log(`🤖 ${wordCount > 0 ? `Low word count (${wordCount} < 100)` : 'pdf-parse failed'}, performing OCR...`);
     const ocrResult = await ocrPdfBuffer(buffer);
     
     // Clean up OCR temp directory
