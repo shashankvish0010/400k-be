@@ -2,7 +2,10 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { run } from './cmd';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const run = promisify(execFile);
 
 async function resolveOCRM() {
   try { await run('ocrmypdf', ['--version']); return { cmd: 'ocrmypdf', base: [] }; } catch {}
@@ -20,16 +23,23 @@ export async function ocrPdfBuffer(pdf: Buffer, jobs = '2') {
     await fs.writeFile(inPdf, pdf);
 
     const { cmd, base } = await resolveOCRM();
-    const env = { ...process.env, OMP_THREAD_LIMIT: '1' };
+    
+    const env = {
+      ...process.env,
+      // falls back to the Heroku apt path if config var wasn't set for some reason
+      TESSDATA_PREFIX: process.env.TESSDATA_PREFIX || '/app/.apt/usr/share/tesseract-ocr/5/tessdata',
+      OMP_THREAD_LIMIT: process.env.OMP_THREAD_LIMIT || '1',
+    };
 
     await run(cmd, [
       ...base,
-      '--force-ocr',        // Force OCR on all pages since we already checked word count
-      '--optimize','1',     // keep it fast
-      '--jobs', jobs,       // 1–2 on small dynos
-      '--sidecar', sidecar, // capture plain text
+      '-l', process.env.OCR_LANG || 'eng',
+      '--skip-text',        // prefer this over --force-ocr
+      '--optimize', '1',
+      '--jobs', process.env.OCR_JOBS || jobs,
+      '--sidecar', sidecar,
       inPdf, outPdf
-    ], { env });
+    ], { env, maxBuffer: 64 * 1024 * 1024 });
 
     const text = await fs.readFile(sidecar, 'utf8');
     return { text, outPdfPath: outPdf, workdir: tmp };
