@@ -9,6 +9,7 @@ export type ExecOpts = {
   env?: NodeJS.ProcessEnv;
   timeout?: number;
   maxBuffer?: number;
+  input?: Buffer | string;
 };
 
 export async function run(cmd: string, args: string[] = [], opts: ExecOpts = {}) {
