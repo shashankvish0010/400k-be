@@ -24,7 +24,7 @@ export async function ocrPdfBuffer(pdf: Buffer, jobs = '2') {
 
     await run(cmd, [
       ...base,
-      '--skip-text',        // OCR only image-only pages
+      '--force-ocr',        // Force OCR on all pages since we already checked word count
       '--optimize','1',     // keep it fast
       '--jobs', jobs,       // 1–2 on small dynos
       '--sidecar', sidecar, // capture plain text
