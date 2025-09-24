@@ -34,7 +34,7 @@ export async function ocrPdfBuffer(pdf: Buffer, jobs = '2') {
     await run(cmd, [
       ...base,
       '-l', process.env.OCR_LANG || 'eng',
-      '--skip-text',        // prefer this over --force-ocr
+      '--force-ocr',        // Force OCR on all pages since we already checked word count
       '--optimize', '1',
       '--jobs', process.env.OCR_JOBS || jobs,
       '--sidecar', sidecar,
