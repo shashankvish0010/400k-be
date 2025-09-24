@@ -1,7 +1,5 @@
 tesseract-ocr
 tesseract-ocr-eng
-# Add more languages only if needed:
-# tesseract-ocr-hin
 ghostscript
 qpdf
-poppler-utils   # optional, only if you use pdftoppm/pdfimages fallback
+poppler-utils
