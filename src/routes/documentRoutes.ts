@@ -1,12 +1,13 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
-import { uploadBufferToS3, getS3DownloadUrl, generateS3Url } from '../services/s3Service';
+import { uploadBufferToS3, getS3DownloadUrl, generateS3Url, s3Client } from '../services/s3Service';
 import { AppDataSource } from '../Database/config/database';
 import { UploadBatch } from '../Database/models/UploadBatch';
 import { UploadItem } from '../Database/models/UploadItem';
 import { authenticateToken } from '../middleware/auth';
 import { v4 as uuidv4 } from 'uuid';
 import { enqueueIngest } from '../services/sqsService';
+import { GetObjectCommand } from '@aws-sdk/client-s3';
 import { 
   searchChunksByVector, 
   searchChunksByText, 
@@ -345,6 +346,100 @@ router.post('/download-url', async (req: AuthenticatedRequest, res: Response): P
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to generate download URL', 
+      error: error?.message 
+    });
+  }
+});
+
+// Summarize a document
+router.post('/summarize', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { s3Key, fileName } = req.body;
+    
+    if (!s3Key) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'S3 key is required' 
+      });
+    }
+
+    console.log(`📄 Starting document summarization for: ${fileName || s3Key}`);
+
+    // Get the file from S3
+    const getObjectCommand = new GetObjectCommand({
+      Bucket: process.env.AWS_S3_BUCKET as string,
+      Key: s3Key
+    });
+
+    const s3Response = await s3Client.send(getObjectCommand);
+    
+    if (!s3Response.Body) {
+      throw new Error('File not found in S3');
+    }
+
+    // Convert stream to buffer
+    const chunks: Buffer[] = [];
+    for await (const chunk of s3Response.Body as any) {
+      chunks.push(chunk);
+    }
+    const fileBuffer = Buffer.concat(chunks);
+
+    // Extract text from the document
+    const contentType = s3Response.ContentType || 'application/pdf';
+    console.log(`🔍 Extracting text from ${contentType} file...`);
+    
+    const { extractText } = await import('../services/textExtractors');
+    const extractResult = await extractText(fileBuffer, contentType, fileName);
+    
+    if (!extractResult.text || extractResult.text.trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Could not extract text from the document. The file might be corrupted or in an unsupported format.',
+        error: 'Text extraction failed'
+      });
+    }
+
+    console.log(`✅ Extracted ${extractResult.text.length} characters of text`);
+
+    // Generate summary using AI service
+    console.log(`🤖 Generating summary using AI...`);
+    const summaryPrompt = `Please provide a comprehensive summary of the following document "${fileName || 'Document'}". 
+
+Requirements:
+- Include key points and main topics
+- Highlight important details and findings
+- Identify any legal implications if applicable
+- Keep the summary concise but informative (2-3 paragraphs)
+- Use clear, professional language
+
+Document content:
+${extractResult.text}`;
+
+    const summaryResponse = await aiService.chat([
+      { role: 'user', content: summaryPrompt }
+    ], {
+      maxTokens: 1000,
+      temperature: 0.3
+    });
+
+    console.log(`✅ Summary generated successfully`);
+
+    return res.json({
+      success: true,
+      data: {
+        summary: summaryResponse.text,
+        fileName: fileName || s3Key.split('/').pop() || 'Document',
+        originalLength: extractResult.text.length,
+        summaryLength: summaryResponse.text.length,
+        model: summaryResponse.model,
+        usage: summaryResponse.usage
+      }
+    });
+  } catch (error: any) {
+    console.error('Document summarization error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to summarize document', 
       error: error?.message 
     });
   }

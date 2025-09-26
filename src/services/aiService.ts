@@ -318,18 +318,45 @@ function resolveAdapter(): AIProviderAdapter {
 // RAG helpers
 export interface RagContext {
   systemPrompt?: string;
-  retrievedContexts?: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }>;
+  retrievedContexts?: Array<{ 
+    id: string; 
+    text: string; 
+    score?: number; 
+    metadata?: Record<string, any>;
+    // Enhanced metadata for better context
+    s3_url?: string;
+    s3_key?: string;
+    original_file_name?: string;
+    page_number?: number;
+    section_title?: string;
+    doc_id?: string;
+  }>;
 }
 
 function buildRagMessages(userInput: string, ctx?: RagContext): ChatMessage[] {
   const system = ctx?.systemPrompt
-    || 'You are a helpful legal assistant. Cite sources when available.';
+    || 'You are a helpful legal assistant. Use the provided context and document references to answer questions accurately. Always cite the source document and page numbers when available. If you need more information, you can reference the full documents using the provided S3 URLs.';
+  
   const contextBlock = (ctx?.retrievedContexts || [])
-    .map((c, i) => `[#${i + 1} score=${c.score ?? ''} id=${c.id}]\n${c.text}`)
+    .map((c, i) => {
+      // Build enhanced context with document metadata
+      const docInfo = [];
+      if (c.original_file_name) docInfo.push(`Document: ${c.original_file_name}`);
+      if (c.page_number) docInfo.push(`Page: ${c.page_number}`);
+      if (c.section_title) docInfo.push(`Section: ${c.section_title}`);
+      if (c.doc_id) docInfo.push(`Doc ID: ${c.doc_id}`);
+      
+      const docInfoStr = docInfo.length > 0 ? ` (${docInfo.join(', ')})` : '';
+      const s3Info = c.s3_url ? `\n📄 Full Document: ${c.s3_url}` : '';
+      
+      return `[#${i + 1} score=${c.score ?? ''} id=${c.id}${docInfoStr}]\n${c.text}${s3Info}`;
+    })
     .join('\n\n');
+    
   const userWithContext = contextBlock
     ? `Context:\n${contextBlock}\n\nUser Question:\n${userInput}`
     : userInput;
+    
   return [
     { role: 'system', content: system },
     { role: 'user', content: userWithContext },
@@ -699,6 +726,13 @@ class AIService implements AIProviderAdapter {
         id: result.chunk_id,
         text: result.text,
         score: result.score,
+        // Enhanced metadata for better context
+        s3_url: result.s3_url,
+        s3_key: result.s3_key,
+        original_file_name: result.original_file_name,
+        page_number: result.page_number,
+        section_title: result.section_title,
+        doc_id: result.doc_id,
         metadata: {
           doc_id: result.doc_id,
           page_start: result.page_start,
@@ -910,6 +944,13 @@ class AIService implements AIProviderAdapter {
         id: result.chunk_id,
         text: result.text,
         score: result.score,
+        // Enhanced metadata for better context
+        s3_url: result.s3_url,
+        s3_key: result.s3_key,
+        original_file_name: result.original_file_name,
+        page_number: result.page_number,
+        section_title: result.section_title,
+        doc_id: result.doc_id,
         metadata: {
           doc_id: result.doc_id,
           page_start: result.page_start,
