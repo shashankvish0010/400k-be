@@ -33,7 +33,7 @@ interface AuthenticatedRequest extends Request {
 const router = Router();
 
 const upload = multer({
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+  limits: { fileSize: 250 * 1024 * 1024 }, // 200MB for large files
 });
 
 // Public upload endpoint: single file field name "document"

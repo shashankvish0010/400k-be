@@ -335,7 +335,7 @@ export interface RagContext {
 
 function buildRagMessages(userInput: string, ctx?: RagContext): ChatMessage[] {
   const system = ctx?.systemPrompt
-    || 'You are a helpful legal assistant. Use the provided context and document references to answer questions accurately. Always cite the source document and page numbers when available. If you need more information, you can reference the full documents using the provided S3 URLs.';
+    || 'You are a helpful legal assistant. Use the provided context and document references to answer questions accurately. Always cite the source document and page numbers when available. The provided S3 URLs are presigned download links that you can use to access the full documents if needed for additional context.';
   
   const contextBlock = (ctx?.retrievedContexts || [])
     .map((c, i) => {
@@ -763,7 +763,7 @@ class AIService implements AIProviderAdapter {
 
     // Build RAG context
     const ragContext: RagContext = {
-      systemPrompt: 'You are a helpful legal assistant. Use the provided context to answer questions accurately. Always cite the source document and page numbers when available. If the context doesn\'t contain enough information to answer the question, say so clearly.',
+      systemPrompt: 'You are a helpful legal assistant. Use the provided context to answer questions accurately. Always cite the source document and page numbers when available. The provided S3 URLs are presigned download links for accessing full documents. If the context doesn\'t contain enough information to answer the question, say so clearly.',
       retrievedContexts
     };
 
@@ -803,8 +803,8 @@ class AIService implements AIProviderAdapter {
       } : null
     });
 
-    // Add source information to response
-    const sources = sourcesToUse.map(result => {
+    // Add source information to response with presigned URLs
+    const sources = await Promise.all(sourcesToUse.map(async (result) => {
       // Log chunks that are missing S3 data
       if (!result.s3_url || !result.s3_key) {
         console.log(`⚠️ Chunk ${result.chunk_id} is missing S3 data:`, {
@@ -817,7 +817,7 @@ class AIService implements AIProviderAdapter {
         });
       }
 
-      // Generate S3 URL from doc_id if not present
+      // Generate presigned S3 URL from doc_id if not present
       let s3Url = result.s3_url;
       let s3Key = result.s3_key;
       
@@ -825,12 +825,13 @@ class AIService implements AIProviderAdapter {
         // Only generate fallback S3 URL if doc_id looks like a proper S3 key (contains path separators)
         // Don't generate URLs for plain UUIDs
         if (result.doc_id.includes('/') || result.doc_id.includes('documents')) {
-          const bucket = process.env.AWS_S3_BUCKET;
-          const region = process.env.AWS_REGION;
-          if (bucket && region) {
-            s3Url = `https://${bucket}.s3.${region}.amazonaws.com/${result.doc_id}`;
+          try {
+            const { getS3DownloadUrl } = await import('./s3Service');
+            s3Url = await getS3DownloadUrl(result.doc_id, 3600); // 1 hour expiry
             s3Key = result.doc_id;
-            console.log(`🔧 Generated fallback S3 URL for chunk ${result.chunk_id}:`, s3Url);
+            console.log(`🔧 Generated presigned S3 URL for chunk ${result.chunk_id}:`, s3Url);
+          } catch (error) {
+            console.warn(`⚠️ Failed to generate presigned URL for chunk ${result.chunk_id}:`, error);
           }
         } else {
           console.log(`⚠️ Skipping fallback S3 URL generation for chunk ${result.chunk_id} - doc_id appears to be a UUID: ${result.doc_id}`);
@@ -846,7 +847,7 @@ class AIService implements AIProviderAdapter {
         // Remove UUID prefix if present (e.g., "uuid-filename.docx" -> "filename.docx")
         originalFileName = filename.replace(/^[a-f0-9-]+-/, '');
       }
-      
+
       return {
         chunk_id: result.chunk_id,
         doc_id: result.doc_id,
@@ -860,7 +861,7 @@ class AIService implements AIProviderAdapter {
         clause_number: result.clause_number,
         source_context: result.source_context
       };
-    });
+    }));
 
     console.log('🔍 Sources being added to response:', {
       sourcesCount: sources.length,
@@ -971,7 +972,7 @@ class AIService implements AIProviderAdapter {
 
     // Build RAG context
     const ragContext: RagContext = {
-      systemPrompt: 'You are a helpful legal assistant. Use the provided context to answer questions accurately. Always cite the source document and page numbers when available. If the context doesn\'t contain enough information to answer the question, say so clearly.',
+      systemPrompt: 'You are a helpful legal assistant. Use the provided context to answer questions accurately. Always cite the source document and page numbers when available. The provided S3 URLs are presigned download links for accessing full documents. If the context doesn\'t contain enough information to answer the question, say so clearly.',
       retrievedContexts
     };
 

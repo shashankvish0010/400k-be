@@ -353,9 +353,10 @@ export class IngestionWorker {
     console.log('💾 Indexing chunks in OpenSearch...');
     const now = new Date().toISOString();
     
-    // Generate S3 URL for the document
-    const s3Url = generateS3Url(key);
-    console.log('🔗 Generated S3 URL:', s3Url);
+    // Generate presigned S3 URL for the document
+    const { getS3DownloadUrl } = await import('../services/s3Service');
+    const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
+    console.log('🔗 Generated presigned S3 URL:', s3Url);
 
     // Index chunks in parallel for better performance
     const indexingPromises = chunksWithMetadata.map(async (chunkData, i) => {
