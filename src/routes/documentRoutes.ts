@@ -39,38 +39,32 @@ const upload = multer({
 // Public upload endpoint: single file field name "document"
 router.post('/upload', upload.single('document'), async (req, res) => {
   try {
+    console.log('📤 Upload request received');
+    
     if (!req.file) {
+      console.log('❌ No file uploaded');
       return res.status(400).json({ success: false, message: 'No file uploaded. Use field name "document".' });
     }
+    
     if (!process.env.AWS_S3_BUCKET) {
+      console.log('❌ S3 bucket not configured');
       return res.status(503).json({ success: false, message: 'S3 is not configured' });
     }
+
+    console.log('📁 File details:', {
+      originalname: req.file.originalname,
+      mimetype: req.file.mimetype,
+      size: req.file.size
+    });
 
     const file = req.file;
     const objectKey = `documents/${uuidv4()}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 
+    console.log('☁️ Uploading to S3:', objectKey);
     await uploadBufferToS3(objectKey, file.buffer, file.mimetype);
+    console.log('✅ S3 upload successful');
 
-    // Record minimal batch/item for traceability
-    const batchRepo = AppDataSource.getRepository(UploadBatch);
-    const itemRepo = AppDataSource.getRepository(UploadItem);
-    const batch = batchRepo.create({ status: 'partial', totalItems: 1, processedItems: 1, failedItems: 0, createdByUserId: null });
-    await batchRepo.save(batch);
-    const item = itemRepo.create({
-      batch,
-      originalFileName: file.originalname,
-      objectKey,
-      contentType: file.mimetype,
-      contentLength: String(file.size),
-      status: 'uploaded',
-      errorMessage: null,
-      presignedUrl: null,
-    });
-    await itemRepo.save(item);
-
-    // Enqueue SQS for ingestion
-    await enqueueIngest({ type: 'INGEST_OBJECT', bucket: process.env.AWS_S3_BUCKET as string, key: objectKey, itemId: item.id, contentType: file.mimetype, createdByUserId: null });
-
+    console.log('🎉 Upload completed successfully');
     return res.status(201).json({
       success: true,
       message: 'File uploaded successfully',
@@ -78,13 +72,10 @@ router.post('/upload', upload.single('document'), async (req, res) => {
         objectKey,
         contentType: file.mimetype,
         size: file.size,
-        itemId: item.id,
-        batchId: batch.id,
       },
     });
   } catch (error: any) {
-    // eslint-disable-next-line no-console
-    console.error('upload /documents/upload error', error);
+    console.error('❌ Upload error:', error);
     return res.status(500).json({ success: false, message: 'Upload failed', error: error?.message });
   }
 });
@@ -346,6 +337,391 @@ router.post('/download-url', async (req: AuthenticatedRequest, res: Response): P
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to generate download URL', 
+      error: error?.message 
+    });
+  }
+});
+
+// Draft/Redraft a document based on S3 URLs and context
+router.post('/draft', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { 
+      s3Urls, 
+      context, 
+      documentType, 
+      instructions, 
+      outputFormat = 'markdown',
+      includeReferences = true 
+    } = req.body;
+    
+    if (!s3Urls || !Array.isArray(s3Urls) || s3Urls.length === 0) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'S3 URLs array is required' 
+      });
+    }
+
+    if (!context || !instructions) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Context and instructions are required' 
+      });
+    }
+
+    console.log(`📝 Starting document drafting with ${s3Urls.length} source documents`);
+
+    // Extract text from all source documents
+    const documentContents: string[] = [];
+    const documentMetadata: Array<{
+      s3Key: string;
+      fileName: string;
+      contentType: string;
+      length: number;
+      extractedAt: string;
+    }> = [];
+
+    for (let i = 0; i < s3Urls.length; i++) {
+      const s3Key = s3Urls[i];
+      try {
+        console.log(`📄 Processing document ${i + 1}/${s3Urls.length}: ${s3Key}`);
+        
+        // Get the file from S3
+        const getObjectCommand = new GetObjectCommand({
+          Bucket: process.env.AWS_S3_BUCKET as string,
+          Key: s3Key
+        });
+
+        const s3Response = await s3Client.send(getObjectCommand);
+        
+        if (!s3Response.Body) {
+          console.warn(`⚠️ File not found in S3: ${s3Key}`);
+          continue;
+        }
+
+        // Convert stream to buffer
+        const chunks: Buffer[] = [];
+        for await (const chunk of s3Response.Body as any) {
+          chunks.push(chunk);
+        }
+        const fileBuffer = Buffer.concat(chunks);
+
+        // Extract text from the document
+        const contentType = s3Response.ContentType || 'application/pdf';
+        const { extractText } = await import('../services/textExtractors');
+        const extractResult = await extractText(fileBuffer, contentType, s3Key.split('/').pop());
+        
+        if (extractResult.text && extractResult.text.trim().length > 0) {
+          documentContents.push(extractResult.text);
+          documentMetadata.push({
+            s3Key,
+            fileName: s3Key.split('/').pop() || 'Unknown',
+            contentType,
+            length: extractResult.text.length,
+            extractedAt: new Date().toISOString()
+          });
+          console.log(`✅ Extracted ${extractResult.text.length} characters from ${s3Key}`);
+        } else {
+          console.warn(`⚠️ Could not extract text from ${s3Key}`);
+        }
+      } catch (error) {
+        console.error(`❌ Error processing document ${s3Key}:`, error);
+        // Continue with other documents
+      }
+    }
+
+    if (documentContents.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Could not extract text from any of the provided documents',
+        error: 'Text extraction failed for all documents'
+      });
+    }
+
+    console.log(`✅ Successfully processed ${documentContents.length} documents`);
+
+    // Build the drafting prompt
+    const documentsText = documentContents
+      .map((content, index) => {
+        const metadata = documentMetadata[index];
+        return `--- Document ${index + 1}: ${metadata.fileName} ---\n${content}\n`;
+      })
+      .join('\n');
+
+    const draftingPrompt = `You are an expert legal document drafter. Based on the provided source documents and context, create a new document according to the specifications.
+
+CONTEXT:
+${context}
+
+INSTRUCTIONS:
+${instructions}
+
+DOCUMENT TYPE: ${documentType || 'General Document'}
+
+SOURCE DOCUMENTS:
+${documentsText}
+
+REQUIREMENTS:
+1. Create a well-structured document that addresses the specified requirements
+2. Use information from the source documents as reference material
+3. Maintain professional legal writing standards
+4. Ensure the document is coherent and logically organized
+5. ${includeReferences ? 'Include references to source documents where applicable' : 'Do not include references to source documents'}
+6. Output format: ${outputFormat}
+
+Please draft the document now:`;
+
+    // Generate the drafted document using AI
+    console.log(`🤖 Generating drafted document using AI...`);
+    const draftResponse = await aiService.chat([
+      { role: 'user', content: draftingPrompt }
+    ], {
+      maxTokens: 4000,
+      temperature: 0.3
+    });
+
+    console.log(`✅ Document drafted successfully`);
+
+    return res.json({
+      success: true,
+      data: {
+        draftedDocument: draftResponse.text,
+        documentType: documentType || 'General Document',
+        outputFormat,
+        sourceDocuments: documentMetadata,
+        totalSourceDocuments: documentContents.length,
+        model: draftResponse.model,
+        usage: draftResponse.usage,
+        context,
+        instructions
+      }
+    });
+  } catch (error: any) {
+    console.error('Document drafting error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to draft document', 
+      error: error?.message 
+    });
+  }
+});
+
+// Redraft an existing document based on S3 URLs and context
+router.post('/redraft', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { 
+      originalDocumentS3Key,
+      referenceS3Urls = [], 
+      context, 
+      instructions, 
+      documentType, 
+      outputFormat = 'markdown',
+      includeReferences = true,
+      preserveStructure = false
+    } = req.body;
+    
+    if (!originalDocumentS3Key) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Original document S3 key is required' 
+      });
+    }
+
+    if (!context || !instructions) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Context and instructions are required' 
+      });
+    }
+
+    console.log(`📝 Starting document redrafting for: ${originalDocumentS3Key}`);
+
+    // Extract text from the original document
+    let originalDocumentText = '';
+    let originalDocumentMetadata: {
+      s3Key: string;
+      fileName: string;
+      contentType: string;
+      length: number;
+      extractedAt: string;
+    } = {
+      s3Key: '',
+      fileName: '',
+      contentType: '',
+      length: 0,
+      extractedAt: ''
+    };
+
+    try {
+      const getObjectCommand = new GetObjectCommand({
+        Bucket: process.env.AWS_S3_BUCKET as string,
+        Key: originalDocumentS3Key
+      });
+
+      const s3Response = await s3Client.send(getObjectCommand);
+      
+      if (!s3Response.Body) {
+        throw new Error('Original document not found in S3');
+      }
+
+      // Convert stream to buffer
+      const chunks: Buffer[] = [];
+      for await (const chunk of s3Response.Body as any) {
+        chunks.push(chunk);
+      }
+      const fileBuffer = Buffer.concat(chunks);
+
+      // Extract text from the original document
+      const contentType = s3Response.ContentType || 'application/pdf';
+      const { extractText } = await import('../services/textExtractors');
+      const extractResult = await extractText(fileBuffer, contentType, originalDocumentS3Key.split('/').pop());
+      
+      if (!extractResult.text || extractResult.text.trim().length === 0) {
+        throw new Error('Could not extract text from original document');
+      }
+
+      originalDocumentText = extractResult.text;
+      originalDocumentMetadata = {
+        s3Key: originalDocumentS3Key,
+        fileName: originalDocumentS3Key.split('/').pop() || 'Unknown',
+        contentType,
+        length: extractResult.text.length,
+        extractedAt: new Date().toISOString()
+      };
+
+      console.log(`✅ Extracted ${extractResult.text.length} characters from original document`);
+    } catch (error: any) {
+      console.error('Error processing original document:', error);
+      return res.status(400).json({
+        success: false,
+        message: 'Could not extract text from the original document',
+        error: error?.message
+      });
+    }
+
+    // Extract text from reference documents (if provided)
+    const referenceContents: string[] = [];
+    const referenceMetadata: Array<{
+      s3Key: string;
+      fileName: string;
+      contentType: string;
+      length: number;
+      extractedAt: string;
+    }> = [];
+
+    for (let i = 0; i < referenceS3Urls.length; i++) {
+      const s3Key = referenceS3Urls[i];
+      try {
+        console.log(`📄 Processing reference document ${i + 1}/${referenceS3Urls.length}: ${s3Key}`);
+        
+        const getObjectCommand = new GetObjectCommand({
+          Bucket: process.env.AWS_S3_BUCKET as string,
+          Key: s3Key
+        });
+
+        const s3Response = await s3Client.send(getObjectCommand);
+        
+        if (!s3Response.Body) {
+          console.warn(`⚠️ Reference document not found in S3: ${s3Key}`);
+          continue;
+        }
+
+        // Convert stream to buffer
+        const chunks: Buffer[] = [];
+        for await (const chunk of s3Response.Body as any) {
+          chunks.push(chunk);
+        }
+        const fileBuffer = Buffer.concat(chunks);
+
+        // Extract text from the reference document
+        const contentType = s3Response.ContentType || 'application/pdf';
+        const { extractText } = await import('../services/textExtractors');
+        const extractResult = await extractText(fileBuffer, contentType, s3Key.split('/').pop());
+        
+        if (extractResult.text && extractResult.text.trim().length > 0) {
+          referenceContents.push(extractResult.text);
+          referenceMetadata.push({
+            s3Key,
+            fileName: s3Key.split('/').pop() || 'Unknown',
+            contentType,
+            length: extractResult.text.length,
+            extractedAt: new Date().toISOString()
+          });
+          console.log(`✅ Extracted ${extractResult.text.length} characters from reference document`);
+        }
+      } catch (error) {
+        console.error(`❌ Error processing reference document ${s3Key}:`, error);
+        // Continue with other documents
+      }
+    }
+
+    // Build the redrafting prompt
+    const referenceDocumentsText = referenceContents
+      .map((content, index) => {
+        const metadata = referenceMetadata[index];
+        return `--- Reference Document ${index + 1}: ${metadata.fileName} ---\n${content}\n`;
+      })
+      .join('\n');
+
+    const redraftingPrompt = `You are an expert legal document redrafter. Based on the original document and the provided context, redraft the document according to the specifications.
+
+CONTEXT:
+${context}
+
+INSTRUCTIONS:
+${instructions}
+
+DOCUMENT TYPE: ${documentType || 'General Document'}
+
+ORIGINAL DOCUMENT:
+--- ${originalDocumentMetadata.fileName} ---
+${originalDocumentText}
+
+${referenceContents.length > 0 ? `REFERENCE DOCUMENTS:
+${referenceDocumentsText}` : ''}
+
+REQUIREMENTS:
+1. ${preserveStructure ? 'Maintain the original document structure and format' : 'Create a well-structured document that addresses the specified requirements'}
+2. Use information from the reference documents as additional context
+3. Maintain professional legal writing standards
+4. Ensure the document is coherent and logically organized
+5. ${includeReferences ? 'Include references to source documents where applicable' : 'Do not include references to source documents'}
+6. Output format: ${outputFormat}
+7. Clearly indicate what changes were made from the original document
+
+Please redraft the document now:`;
+
+    // Generate the redrafted document using AI
+    console.log(`🤖 Generating redrafted document using AI...`);
+    const redraftResponse = await aiService.chat([
+      { role: 'user', content: redraftingPrompt }
+    ], {
+      maxTokens: 4000,
+      temperature: 0.3
+    });
+
+    console.log(`✅ Document redrafted successfully`);
+
+    return res.json({
+      success: true,
+      data: {
+        redraftedDocument: redraftResponse.text,
+        originalDocument: originalDocumentMetadata,
+        referenceDocuments: referenceMetadata,
+        documentType: documentType || 'General Document',
+        outputFormat,
+        totalReferenceDocuments: referenceContents.length,
+        model: redraftResponse.model,
+        usage: redraftResponse.usage,
+        context,
+        instructions,
+        preserveStructure
+      }
+    });
+  } catch (error: any) {
+    console.error('Document redrafting error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to redraft document', 
       error: error?.message 
     });
   }
