@@ -779,7 +779,7 @@ router.post('/summarize', async (req: AuthenticatedRequest, res: Response): Prom
 
     // Generate summary using AI service
     console.log(`🤖 Generating summary using AI...`);
-    const summaryPrompt = `Please provide a comprehensive summary of the following document "${fileName || 'Document'}". 
+    const summaryPrompt = `Please provide a comprehensive summary of the following document "${fileName || 'Document'}".
 
 Requirements:
 - Include key points and main topics
