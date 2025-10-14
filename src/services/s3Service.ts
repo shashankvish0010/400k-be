@@ -1,5 +1,7 @@
 import { S3Client, PutObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { Upload } from '@aws-sdk/lib-storage';
+import { Readable } from 'stream';
 
 const REGION = process.env.AWS_REGION as string;
 const BUCKET = process.env.AWS_S3_BUCKET as string;
@@ -61,4 +63,23 @@ export const getS3DownloadUrl = async (objectKey: string, expiresInSeconds = 360
   const { GetObjectCommand } = await import('@aws-sdk/client-s3');
   const getCmd = new GetObjectCommand({ Bucket: BUCKET, Key: objectKey });
   return getSignedUrl(s3Client, getCmd, { expiresIn: expiresInSeconds });
+};
+
+// Streaming upload function to avoid loading entire file into memory
+export const uploadStreamToS3 = async (
+  objectKey: string,
+  stream: Readable,
+  contentType: string
+): Promise<void> => {
+  const upload = new Upload({
+    client: s3Client,
+    params: {
+      Bucket: BUCKET,
+      Key: objectKey,
+      Body: stream,
+      ContentType: contentType,
+    },
+  });
+
+  await upload.done();
 };

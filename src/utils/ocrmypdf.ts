@@ -36,10 +36,11 @@ export async function ocrPdfBuffer(pdf: Buffer, jobs = '2') {
       '-l', process.env.OCR_LANG || 'eng',
       '--force-ocr',        // Force OCR on all pages since we already checked word count
       '--optimize', '1',
+      '--deskew',           // Add deskew to reduce processing overhead
       '--jobs', process.env.OCR_JOBS || jobs,
       '--sidecar', sidecar,
       inPdf, outPdf
-    ], { env, maxBuffer: 64 * 1024 * 1024 });
+    ], { env, maxBuffer: 32 * 1024 * 1024 }); // Reduced from 64MB to 32MB
 
     const text = await fs.readFile(sidecar, 'utf8');
     return { text, outPdfPath: outPdf, workdir: tmp };

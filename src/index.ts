@@ -20,7 +20,7 @@ app.use(cors()); // Enable CORS
 
 // Body parsing middleware
 app.use(express.json({ limit: '100mb' })); // Parse JSON bodies
-app.use(express.urlencoded({ extended: true })); // Parse URL-encoded bodies
+app.use(express.urlencoded({ extended: true, limit: '100mb' })); // Parse URL-encoded bodies
 
 // Request logging middleware
 app.use((req: Request, res: Response, next: any) => {
@@ -79,6 +79,17 @@ app.get('/health', (req: Request, res: Response) => {
     database: AppDataSource.isInitialized ? 'connected' : 'disconnected',
     environment: process.env.NODE_ENV || 'development',
     version: process.env.API_VERSION || 'v1'
+  });
+});
+
+// Memory monitoring endpoint
+app.get('/health/memory', (req: Request, res: Response) => {
+  const usage = process.memoryUsage();
+  res.json({
+    heapUsed: `${Math.round(usage.heapUsed / 1024 / 1024)}MB`,
+    heapTotal: `${Math.round(usage.heapTotal / 1024 / 1024)}MB`,
+    external: `${Math.round(usage.external / 1024 / 1024)}MB`,
+    rss: `${Math.round(usage.rss / 1024 / 1024)}MB`
   });
 });
 

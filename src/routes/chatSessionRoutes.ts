@@ -91,11 +91,12 @@ router.post('/sessions', async (req: AuthenticatedRequest, res: Response) => {
   }
 });
 
-// Get messages for a specific chat session
+// Get messages for a specific chat session with pagination
 router.get('/sessions/:sessionId/messages', async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.userId || req.user?.id;
     const { sessionId } = req.params;
+    const { limit = '50', offset = '0' } = req.query;
     
     if (!userId) {
       return res.status(401).json({ success: false, message: 'User not authenticated' });
@@ -116,14 +117,30 @@ router.get('/sessions/:sessionId/messages', async (req: AuthenticatedRequest, re
       return res.status(404).json({ success: false, message: 'Chat session not found' });
     }
 
-    const messages = await messageRepo.find({
+    const limitNum = Math.min(parseInt(limit as string) || 50, 100); // Cap at 100 messages
+    const offsetNum = parseInt(offset as string) || 0;
+
+    const [messages, total] = await messageRepo.findAndCount({
       where: { session: { id: sessionId } },
-      order: { createdAt: 'ASC' }
+      order: { createdAt: 'DESC' }, // Get most recent first
+      take: limitNum,
+      skip: offsetNum
     });
+
+    // Reverse to get chronological order
+    messages.reverse();
 
     return res.json({
       success: true,
-      data: messages
+      data: {
+        messages,
+        pagination: {
+          total,
+          limit: limitNum,
+          offset: offsetNum,
+          hasMore: offsetNum + limitNum < total
+        }
+      }
     });
   } catch (error: any) {
     console.error('Error fetching chat messages:', error);

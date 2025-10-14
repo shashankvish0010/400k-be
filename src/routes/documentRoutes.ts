@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
-import { uploadBufferToS3, getS3DownloadUrl, generateS3Url, s3Client } from '../services/s3Service';
+import { uploadBufferToS3, uploadStreamToS3, getS3DownloadUrl, generateS3Url, s3Client } from '../services/s3Service';
 import { AppDataSource } from '../Database/config/database';
 import { UploadBatch } from '../Database/models/UploadBatch';
 import { UploadItem } from '../Database/models/UploadItem';
@@ -33,7 +33,7 @@ interface AuthenticatedRequest extends Request {
 const router = Router();
 
 const upload = multer({
-  limits: { fileSize: 250 * 1024 * 1024 }, // 200MB for large files
+  limits: { fileSize: 100 * 1024 * 1024 }, // 100MB limit for large files
 });
 
 // Public upload endpoint: single file field name "document"

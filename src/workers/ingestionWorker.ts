@@ -25,12 +25,37 @@ const RESET_POLL_COUNT = parseInt(process.env.RESET_POLL_COUNT || '10000');
 // Create concurrency limiter
 const limit = pLimit(MAX_CONCURRENT_PROCESSING);
 
-async function streamToBuffer(stream: any): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  return new Promise((resolve, reject) => {
-    stream.on('data', (d: Buffer) => chunks.push(d));
-    stream.on('error', reject);
-    stream.on('end', () => resolve(Buffer.concat(chunks)));
+// Memory-efficient streaming text extraction
+async function streamToText(stream: any, contentType: string, fileName?: string): Promise<string> {
+  return new Promise(async (resolve, reject) => {
+    try {
+      // For PDFs, we need to use the existing extractText function but with streaming
+      if (contentType === 'application/pdf' || (fileName && fileName.toLowerCase().endsWith('.pdf'))) {
+        // Convert stream to buffer for PDF processing (pdf-parse requires buffer)
+        const chunks: Buffer[] = [];
+        stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+        stream.on('error', reject);
+        stream.on('end', async () => {
+          try {
+            const buffer = Buffer.concat(chunks);
+            const { extractText } = await import('../services/textExtractors');
+            const result = await extractText(buffer, contentType, fileName);
+            resolve(result.text);
+          } catch (error) {
+            reject(error);
+          }
+        });
+      } else {
+        // For other file types, read as text directly
+        let text = '';
+        stream.setEncoding('utf8');
+        stream.on('data', (chunk: string) => text += chunk);
+        stream.on('error', reject);
+        stream.on('end', () => resolve(text));
+      }
+    } catch (error) {
+      reject(error);
+    }
   });
 }
 
@@ -267,16 +292,22 @@ export class IngestionWorker {
       throw e;
     }
 
-    // Download
+    // Download and extract text in streaming fashion
     console.log('⬇️ Downloading object from S3...');
     const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket || BUCKET, Key: key }));
     const bodyStream: any = (getRes as any).Body;
-    const buf = await streamToBuffer(bodyStream);
-    console.log(`📦 Downloaded ${buf.length} bytes`);
-
-    // Extract text
+    
+    // Extract text using streaming approach
     console.log('📝 Extracting text from document...');
-    const extract = await extractText(buf, contentType || (getRes.ContentType || 'application/octet-stream'), key.split('/').pop());
+    const text = await streamToText(bodyStream, contentType || (getRes.ContentType || 'application/octet-stream'), key.split('/').pop());
+    
+    // Create extract result object to match expected interface
+    const extract = {
+      text,
+      pageCount: 0, // Will be updated if available
+      extractionMethod: 'streaming' as const,
+      wordCount: text.trim().split(/\s+/).filter(word => word.length > 0).length
+    };
     
     if (!extract.text || extract.text.trim().length === 0) {
       console.log('⚠️ No text extracted from document');
@@ -347,6 +378,11 @@ export class IngestionWorker {
       } catch (error) {
         console.warn('⚠️ Could not retrieve original file name from database:', error);
       }
+    }
+
+    // Force garbage collection after text extraction
+    if (global.gc) {
+      global.gc();
     }
 
     // Index in parallel
@@ -429,6 +465,11 @@ export class IngestionWorker {
         await repo.save(item);
         console.log('✅ Upload item marked as processed');
       }
+    }
+
+    // Force garbage collection after processing
+    if (global.gc) {
+      global.gc();
     }
     
     console.log('🎉 Document processing completed successfully');

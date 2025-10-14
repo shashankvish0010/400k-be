@@ -66,6 +66,11 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
     } catch (cleanupError) {
       console.warn('⚠️ Could not cleanup OCR temp directory:', cleanupError);
     }
+
+    // Force garbage collection after OCR processing
+    if (global.gc) {
+      global.gc();
+    }
     
     const ocrWords = ocrResult.text.trim().split(/\s+/).filter((word: string) => word.length > 0);
     
@@ -177,6 +182,11 @@ async function extractWithTesseract(buffer: Buffer, contentType?: string): Promi
     const processingTime = Date.now() - startTime;
 
     await worker.terminate();
+
+    // Force garbage collection after Tesseract processing
+    if (global.gc) {
+      global.gc();
+    }
 
     const words = text.trim().split(/\s+/).filter((word: string) => word.length > 0);
     
