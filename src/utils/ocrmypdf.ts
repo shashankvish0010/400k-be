@@ -54,3 +54,76 @@ export async function ocrPdfBuffer(pdf: Buffer, jobs = '2') {
     throw error;
   }
 }
+
+// Page-by-page OCR processing to prevent memory overflow
+export async function ocrPdfBufferPageByPage(pdf: Buffer, maxPages = 20) {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ocr-'));
+  const inPdf = path.join(tmp, 'in.pdf');
+  
+  try {
+    await fs.writeFile(inPdf, pdf);
+    const { cmd, base } = await resolveOCRM();
+    
+    let combinedText = '';
+    console.log(`📄 Processing up to ${maxPages} pages with OCR...`);
+    
+    for (let page = 1; page <= maxPages; page++) {
+      // Memory check before each page
+      const memUsage = process.memoryUsage();
+      const rssMB = Math.round(memUsage.rss / 1024 / 1024);
+      
+      if (rssMB > 400) {
+        console.warn(`⚠️ Memory ${rssMB}MB, stopping at page ${page - 1}`);
+        break;
+      }
+      
+      console.log(`🔄 Page ${page}/${maxPages} (Memory: ${rssMB}MB)`);
+      
+      const pageTmp = path.join(tmp, `p${page}`);
+      await fs.mkdir(pageTmp, { recursive: true });
+      const sidecar = path.join(pageTmp, 'out.txt');
+      
+      const env = {
+        ...process.env,
+        TESSDATA_PREFIX: process.env.TESSDATA_PREFIX || '/app/.apt/usr/share/tesseract-ocr/5/tessdata',
+        OMP_THREAD_LIMIT: '1'
+      };
+      
+      try {
+        await run(cmd, [
+          ...base,
+          '-l', 'eng',
+          '--force-ocr',
+          '--optimize', '1',
+          '--deskew',
+          '--jobs', '1',
+          '--pages', String(page),
+          '--sidecar', sidecar,
+          inPdf,
+          path.join(pageTmp, 'out.pdf')
+        ], { env, maxBuffer: 16 * 1024 * 1024 });
+        
+        const pageText = await fs.readFile(sidecar, 'utf8');
+        combinedText += pageText + '\n\n';
+        
+        // Cleanup page temp files immediately
+        await fs.rm(pageTmp, { recursive: true, force: true });
+      } catch (err) {
+        console.warn(`⚠️ Page ${page} OCR failed, skipping:`, err);
+        // Cleanup on error
+        try {
+          await fs.rm(pageTmp, { recursive: true, force: true });
+        } catch (cleanupError) {
+          console.warn('⚠️ Could not cleanup page temp directory:', cleanupError);
+        }
+        continue;
+      }
+    }
+    
+    console.log(`✅ Page-by-page OCR completed: ${combinedText.length} characters extracted`);
+    return { text: combinedText, outPdfPath: '', workdir: tmp };
+  } catch (error) {
+    await fs.rm(tmp, { recursive: true, force: true });
+    throw error;
+  }
+}

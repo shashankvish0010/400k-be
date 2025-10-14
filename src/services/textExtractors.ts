@@ -57,9 +57,23 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
       console.warn('⚠️ pdf-parse failed, falling back to OCR:', pdfParseError);
     }
     
-    // Step 3: If word count < 100 or pdf-parse failed, perform OCR
-    console.log(`🤖 ${wordCount > 0 ? `Low word count (${wordCount} < 100)` : 'pdf-parse failed'}, performing OCR...`);
-    const ocrResult = await ocrPdfBuffer(buffer);
+    // Step 3: Check file size before OCR
+    const MAX_OCR_FILE_SIZE = 10 * 1024 * 1024; // 10MB limit
+    
+    if (buffer.length > MAX_OCR_FILE_SIZE) {
+      const fileSizeMB = Math.round(buffer.length / 1024 / 1024);
+      console.log(`⚠️ File too large for OCR (${fileSizeMB}MB > 10MB), returning native text`);
+      return {
+        text: nativeText || `Document too large for OCR processing (${fileSizeMB}MB). Please use a text-based PDF or smaller file.`,
+        extractionMethod: 'native',
+        wordCount,
+        pageCount: 0
+      };
+    }
+    
+    // Step 4: If word count < 100 and file <= 10MB, perform page-by-page OCR
+    console.log(`🤖 ${wordCount > 0 ? `Low word count (${wordCount} < 100)` : 'pdf-parse failed'}, performing page-by-page OCR...`);
+    const ocrResult = await import('../utils/ocrmypdf').then(m => m.ocrPdfBufferPageByPage(buffer));
     
     // Clean up OCR temp directory
     try {

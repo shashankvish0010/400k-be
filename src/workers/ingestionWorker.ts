@@ -262,6 +262,16 @@ export class IngestionWorker {
   private async processObject(body: any): Promise<void> {
     const { bucket, key, itemId, contentType } = body as { bucket: string; key: string; itemId?: string; contentType?: string };
     
+    // Memory check before processing
+    const memUsage = process.memoryUsage();
+    const rssMB = Math.round(memUsage.rss / 1024 / 1024);
+    
+    if (rssMB > 400) {
+      console.warn(`⚠️ Memory ${rssMB}MB, deferring processing`);
+      throw new Error('Memory threshold exceeded');
+    }
+    
+    console.log(`📊 Starting processing with ${rssMB}MB memory used`);
     console.log('📄 Processing document:', {
       bucket: bucket || BUCKET,
       key,
