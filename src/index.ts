@@ -85,11 +85,26 @@ app.get('/health', (req: Request, res: Response) => {
 // Memory monitoring endpoint
 app.get('/health/memory', (req: Request, res: Response) => {
   const usage = process.memoryUsage();
+  const uptime = process.uptime();
+  
   res.json({
-    heapUsed: `${Math.round(usage.heapUsed / 1024 / 1024)}MB`,
-    heapTotal: `${Math.round(usage.heapTotal / 1024 / 1024)}MB`,
-    external: `${Math.round(usage.external / 1024 / 1024)}MB`,
-    rss: `${Math.round(usage.rss / 1024 / 1024)}MB`
+    memory: {
+      heapUsed: `${Math.round(usage.heapUsed / 1024 / 1024)}MB`,
+      heapTotal: `${Math.round(usage.heapTotal / 1024 / 1024)}MB`,
+      external: `${Math.round(usage.external / 1024 / 1024)}MB`,
+      rss: `${Math.round(usage.rss / 1024 / 1024)}MB`
+    },
+    process: {
+      uptime: `${Math.round(uptime)}s`,
+      pid: process.pid,
+      platform: process.platform,
+      nodeVersion: process.version
+    },
+    environment: {
+      nodeEnv: process.env.NODE_ENV || 'development',
+      maxOldSpaceSize: process.env.NODE_OPTIONS?.includes('--max-old-space-size') ? 
+        process.env.NODE_OPTIONS.match(/--max-old-space-size=(\d+)/)?.[1] + 'MB' : 'default'
+    }
   });
 });
 

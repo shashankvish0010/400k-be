@@ -10,6 +10,7 @@ import { ensureIndices, indexChunk } from '../services/searchService';
 import { generateS3Url } from '../services/s3Service';
 import { v4 as uuidv4 } from 'uuid';
 import pLimit from 'p-limit';
+import { optimizeMemory } from '../utils/memoryUtils';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
@@ -380,10 +381,8 @@ export class IngestionWorker {
       }
     }
 
-    // Force garbage collection after text extraction
-    if (global.gc) {
-      global.gc();
-    }
+    // Optimize memory after text extraction
+    optimizeMemory();
 
     // Index in parallel
     console.log('💾 Indexing chunks in OpenSearch...');
@@ -467,10 +466,8 @@ export class IngestionWorker {
       }
     }
 
-    // Force garbage collection after processing
-    if (global.gc) {
-      global.gc();
-    }
+    // Optimize memory after processing
+    optimizeMemory();
     
     console.log('🎉 Document processing completed successfully');
   }

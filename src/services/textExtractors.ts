@@ -8,6 +8,7 @@ export interface ExtractResult {
 // New approach: Use pdf-parse first, then OCR if word count < 100
 import { ocrPdfBuffer } from '../utils/ocrmypdf';
 import fs from 'node:fs/promises';
+import { optimizeMemory } from '../utils/memoryUtils';
 
 function getExt(fileName?: string) {
   const n = (fileName || '').toLowerCase();
@@ -67,10 +68,8 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
       console.warn('⚠️ Could not cleanup OCR temp directory:', cleanupError);
     }
 
-    // Force garbage collection after OCR processing
-    if (global.gc) {
-      global.gc();
-    }
+    // Optimize memory after OCR processing
+    optimizeMemory();
     
     const ocrWords = ocrResult.text.trim().split(/\s+/).filter((word: string) => word.length > 0);
     
@@ -183,10 +182,8 @@ async function extractWithTesseract(buffer: Buffer, contentType?: string): Promi
 
     await worker.terminate();
 
-    // Force garbage collection after Tesseract processing
-    if (global.gc) {
-      global.gc();
-    }
+    // Optimize memory after Tesseract processing
+    optimizeMemory();
 
     const words = text.trim().split(/\s+/).filter((word: string) => word.length > 0);
     
