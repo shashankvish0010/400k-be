@@ -147,7 +147,8 @@ router.post('/translate', async (req: AuthenticatedRequest, res: Response) => {
       const translationResult = await aiService.translateText(text, {
         sourceLanguage,
         targetLanguage,
-        preserveFormatting: options.preserveFormatting || false
+        preserveFormatting: options.preserveFormatting || false,
+        model: 'gpt-3.5-turbo' // Use faster model for translation
       });
 
       const processingTime = '1.2s'; // You could calculate actual processing time
@@ -167,6 +168,7 @@ router.post('/translate', async (req: AuthenticatedRequest, res: Response) => {
           characterCount: text.length,
           options: {
             preserveFormatting: options.preserveFormatting || false,
+        model: 'gpt-3.5-turbo', // Use faster model for translation
             includeConfidence: options.includeConfidence || false,
             includeAlternatives: options.includeAlternatives || false
           }
@@ -203,6 +205,7 @@ Please check your AI service configuration and try again.
           error: translationError instanceof Error ? translationError.message : 'Unknown error',
           options: {
             preserveFormatting: options.preserveFormatting || false,
+        model: 'gpt-3.5-turbo', // Use faster model for translation
             includeConfidence: options.includeConfidence || false,
             includeAlternatives: options.includeAlternatives || false
           }
@@ -259,7 +262,8 @@ router.post('/batch', async (req: AuthenticatedRequest, res: Response) => {
           const translationResult = await aiService.translateText(text, {
             sourceLanguage,
             targetLanguage,
-            preserveFormatting: options.preserveFormatting || false
+            preserveFormatting: options.preserveFormatting || false,
+        model: 'gpt-3.5-turbo' // Use faster model for translation
           });
 
           return {
@@ -449,7 +453,8 @@ router.post('/translate-text', authenticateToken, async (req: AuthenticatedReque
       const translationResult = await aiService.translateText(text, {
         sourceLanguage,
         targetLanguage,
-        preserveFormatting: options.preserveFormatting || false
+        preserveFormatting: options.preserveFormatting || false,
+        model: 'gpt-3.5-turbo' // Use faster model for translation
       });
       translatedText = translationResult.translatedText;
     } else {
@@ -462,7 +467,15 @@ router.post('/translate-text', authenticateToken, async (req: AuthenticatedReque
         chunks.push(chunk);
       }
       
-      console.log(`📊 Created ${chunks.length} chunks for translation`);
+      console.log(`📊 Translation chunking details:`, {
+        textLength: text.length,
+        chunkSize: CHUNK_SIZE,
+        overlap: OVERLAP,
+        stepSize: CHUNK_SIZE - OVERLAP,
+        calculatedChunks: Math.ceil(text.length / (CHUNK_SIZE - OVERLAP)),
+        actualChunks: chunks.length,
+        chunkSizes: chunks.map(c => c.length)
+      });
       
       // Translate each chunk
       const translatedChunks = [];
@@ -472,7 +485,8 @@ router.post('/translate-text', authenticateToken, async (req: AuthenticatedReque
         const translationResult = await aiService.translateText(chunks[i], {
           sourceLanguage,
           targetLanguage,
-          preserveFormatting: options.preserveFormatting || false
+          preserveFormatting: options.preserveFormatting || false,
+        model: 'gpt-3.5-turbo' // Use faster model for translation
         });
         
         translatedChunks.push(translationResult.translatedText);
@@ -497,7 +511,8 @@ router.post('/translate-text', authenticateToken, async (req: AuthenticatedReque
         translatedLength: translatedText.length,
         chunksProcessed: text.length > CHUNK_SIZE ? Math.ceil(text.length / (CHUNK_SIZE - OVERLAP)) : 1,
         options: {
-          preserveFormatting: options.preserveFormatting || false
+          preserveFormatting: options.preserveFormatting || false,
+        model: 'gpt-3.5-turbo' // Use faster model for translation
         }
       }
     });
@@ -597,7 +612,8 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
       const translationResult = await aiService.translateText(text, {
         sourceLanguage,
         targetLanguage,
-        preserveFormatting: options.preserveFormatting || false
+        preserveFormatting: options.preserveFormatting || false,
+        model: 'gpt-3.5-turbo' // Use faster model for translation
       });
       translatedText = translationResult.translatedText;
     } else {
@@ -610,7 +626,15 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
         chunks.push(chunk);
       }
       
-      console.log(`📊 Created ${chunks.length} chunks for translation`);
+      console.log(`📊 Translation chunking details:`, {
+        textLength: text.length,
+        chunkSize: CHUNK_SIZE,
+        overlap: OVERLAP,
+        stepSize: CHUNK_SIZE - OVERLAP,
+        calculatedChunks: Math.ceil(text.length / (CHUNK_SIZE - OVERLAP)),
+        actualChunks: chunks.length,
+        chunkSizes: chunks.map(c => c.length)
+      });
       
       // Translate each chunk
       const translatedChunks = [];
@@ -620,7 +644,8 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
         const translationResult = await aiService.translateText(chunks[i], {
           sourceLanguage,
           targetLanguage,
-          preserveFormatting: options.preserveFormatting || false
+          preserveFormatting: options.preserveFormatting || false,
+        model: 'gpt-3.5-turbo' // Use faster model for translation
         });
         
         translatedChunks.push(translationResult.translatedText);
@@ -645,7 +670,8 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
         translatedLength: translatedText.length,
         chunksProcessed: text.length > CHUNK_SIZE ? Math.ceil(text.length / (CHUNK_SIZE - OVERLAP)) : 1,
         options: {
-          preserveFormatting: options.preserveFormatting || false
+          preserveFormatting: options.preserveFormatting || false,
+        model: 'gpt-3.5-turbo' // Use faster model for translation
         }
       }
     });

@@ -486,10 +486,23 @@ class AIService implements AIProviderAdapter {
         { role: 'user', content: text }
       ];
 
+      // Calculate max tokens based on model limits
+      const modelMaxTokens = options.model === 'gpt-3.5-turbo' ? 4096 : 8192;
+      const calculatedTokens = Math.max(1024, text.length * 2);
+      const maxTokens = Math.min(calculatedTokens, modelMaxTokens);
+      
+      console.log('🔢 Token calculation:', {
+        textLength: text.length,
+        calculatedTokens,
+        modelMaxTokens,
+        finalMaxTokens: maxTokens,
+        model: options.model
+      });
+
       const response = await this.chat(messages, {
         model: options.model,
         temperature: 0.1, // Low temperature for consistent translation
-        maxTokens: Math.max(1024, text.length * 2) // Ensure enough tokens for translation
+        maxTokens: maxTokens
       });
 
       console.log('✅ Text translation successful:', {

@@ -476,7 +476,8 @@ Please draft the document now:`;
     const draftResponse = await aiService.chat([
       { role: 'user', content: draftingPrompt }
     ], {
-      maxTokens: 4000,
+      model: 'gpt-3.5-turbo', // Use faster model for document drafting
+      maxTokens: 3500, // Reduced for GPT-3.5-turbo 4096 token limit
       temperature: 0.3
     });
 
@@ -696,7 +697,8 @@ Please redraft the document now:`;
     const redraftResponse = await aiService.chat([
       { role: 'user', content: redraftingPrompt }
     ], {
-      maxTokens: 4000,
+      model: 'gpt-3.5-turbo', // Use faster model for document redrafting
+      maxTokens: 3500, // Reduced for GPT-3.5-turbo 4096 token limit
       temperature: 0.3
     });
 
@@ -807,6 +809,7 @@ ${extractResult.text}`;
     const summaryResponse = await aiService.chat([
       { role: 'user', content: summaryPrompt }
     ], {
+      model: 'gpt-3.5-turbo', // Use faster model for summarization
       maxTokens: 1000,
       temperature: 0.3
     });
@@ -957,6 +960,7 @@ ${text}`;
       const summaryResponse = await aiService.chat([
         { role: 'user', content: summaryPrompt }
       ], {
+        model: 'gpt-3.5-turbo', // Use faster model for summarization
         maxTokens: 1000,
         temperature: 0.3
       });
@@ -972,7 +976,15 @@ ${text}`;
         chunks.push(chunk);
       }
       
-      console.log(`📊 Created ${chunks.length} chunks for processing`);
+      console.log(`📊 Chunking details:`, {
+        textLength: text.length,
+        chunkSize: CHUNK_SIZE,
+        overlap: OVERLAP,
+        stepSize: CHUNK_SIZE - OVERLAP,
+        calculatedChunks: Math.ceil(text.length / (CHUNK_SIZE - OVERLAP)),
+        actualChunks: chunks.length,
+        chunkSizes: chunks.map(c => c.length)
+      });
       
       // Summarize each chunk
       const chunkSummaries = [];
@@ -992,6 +1004,7 @@ ${chunks[i]}`;
         const chunkResponse = await aiService.chat([
           { role: 'user', content: chunkPrompt }
         ], {
+          model: 'gpt-3.5-turbo', // Use faster model for chunk processing
           maxTokens: 500,
           temperature: 0.3
         });
@@ -1016,6 +1029,7 @@ ${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).jo
       const combinedResponse = await aiService.chat([
         { role: 'user', content: combinedPrompt }
       ], {
+        model: 'gpt-3.5-turbo', // Use faster model for combined summary
         maxTokens: 1000,
         temperature: 0.3
       });
@@ -1133,6 +1147,7 @@ ${text}`;
       const summaryResponse = await aiService.chat([
         { role: 'user', content: summaryPrompt }
       ], {
+        model: 'gpt-3.5-turbo', // Use faster model for summarization
         maxTokens: 1000,
         temperature: 0.3
       });
@@ -1148,7 +1163,15 @@ ${text}`;
         chunks.push(chunk);
       }
       
-      console.log(`📊 Created ${chunks.length} chunks for processing`);
+      console.log(`📊 Chunking details:`, {
+        textLength: text.length,
+        chunkSize: CHUNK_SIZE,
+        overlap: OVERLAP,
+        stepSize: CHUNK_SIZE - OVERLAP,
+        calculatedChunks: Math.ceil(text.length / (CHUNK_SIZE - OVERLAP)),
+        actualChunks: chunks.length,
+        chunkSizes: chunks.map(c => c.length)
+      });
       
       // Summarize each chunk
       const chunkSummaries = [];
@@ -1168,6 +1191,7 @@ ${chunks[i]}`;
         const chunkResponse = await aiService.chat([
           { role: 'user', content: chunkPrompt }
         ], {
+          model: 'gpt-3.5-turbo', // Use faster model for chunk processing
           maxTokens: 500,
           temperature: 0.3
         });
@@ -1192,6 +1216,7 @@ ${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).jo
       const combinedResponse = await aiService.chat([
         { role: 'user', content: combinedPrompt }
       ], {
+        model: 'gpt-3.5-turbo', // Use faster model for combined summary
         maxTokens: 1000,
         temperature: 0.3
       });
