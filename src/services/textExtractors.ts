@@ -80,7 +80,7 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
       setTimeout(() => reject(new Error('OCR processing timeout after 25 seconds')), 25000)
     );
     
-    const ocrResult = await Promise.race([ocrPromise, timeoutPromise]);
+    const ocrResult = await Promise.race([ocrPromise, timeoutPromise]) as any;
     
     // Clean up OCR temp directory
     try {
