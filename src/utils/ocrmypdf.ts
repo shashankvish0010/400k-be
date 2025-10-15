@@ -56,7 +56,7 @@ export async function ocrPdfBuffer(pdf: Buffer, jobs = '2') {
 }
 
 // Page-by-page OCR processing to prevent memory overflow
-export async function ocrPdfBufferPageByPage(pdf: Buffer, maxPages = 20) {
+export async function ocrPdfBufferPageByPage(pdf: Buffer, maxPages = 5) {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ocr-'));
   const inPdf = path.join(tmp, 'in.pdf');
   
@@ -67,7 +67,17 @@ export async function ocrPdfBufferPageByPage(pdf: Buffer, maxPages = 20) {
     let combinedText = '';
     console.log(`📄 Processing up to ${maxPages} pages with OCR...`);
     
+    const startTime = Date.now();
+    const MAX_PROCESSING_TIME = 25000; // 25 seconds to stay under 30s Heroku limit
+    
     for (let page = 1; page <= maxPages; page++) {
+      // Timeout check
+      const elapsed = Date.now() - startTime;
+      if (elapsed > MAX_PROCESSING_TIME) {
+        console.warn(`⚠️ Timeout approaching (${elapsed}ms), stopping at page ${page - 1}`);
+        break;
+      }
+      
       // Memory check before each page
       const memUsage = process.memoryUsage();
       const rssMB = Math.round(memUsage.rss / 1024 / 1024);
@@ -77,7 +87,7 @@ export async function ocrPdfBufferPageByPage(pdf: Buffer, maxPages = 20) {
         break;
       }
       
-      console.log(`🔄 Page ${page}/${maxPages} (Memory: ${rssMB}MB)`);
+      console.log(`🔄 Page ${page}/${maxPages} (Memory: ${rssMB}MB, Elapsed: ${elapsed}ms)`);
       
       const pageTmp = path.join(tmp, `p${page}`);
       await fs.mkdir(pageTmp, { recursive: true });
@@ -94,14 +104,18 @@ export async function ocrPdfBufferPageByPage(pdf: Buffer, maxPages = 20) {
           ...base,
           '-l', 'eng',
           '--force-ocr',
-          '--optimize', '1',
-          '--deskew',
+          '--optimize', '0', // Disable optimization for speed
+          '--deskew', // Keep deskew for quality
           '--jobs', '1',
           '--pages', String(page),
           '--sidecar', sidecar,
           inPdf,
           path.join(pageTmp, 'out.pdf')
-        ], { env, maxBuffer: 16 * 1024 * 1024 });
+        ], { 
+          env, 
+          maxBuffer: 16 * 1024 * 1024,
+          timeout: 10000 // 10 second timeout per page
+        });
         
         const pageText = await fs.readFile(sidecar, 'utf8');
         combinedText += pageText + '\n\n';
@@ -120,8 +134,15 @@ export async function ocrPdfBufferPageByPage(pdf: Buffer, maxPages = 20) {
       }
     }
     
-    console.log(`✅ Page-by-page OCR completed: ${combinedText.length} characters extracted`);
-    return { text: combinedText, outPdfPath: '', workdir: tmp };
+    const finalElapsed = Date.now() - startTime;
+    console.log(`✅ Page-by-page OCR completed: ${combinedText.length} characters extracted in ${finalElapsed}ms`);
+    
+    // If we have some text, return it even if we didn't process all pages
+    if (combinedText.length > 0) {
+      return { text: combinedText, outPdfPath: '', workdir: tmp };
+    } else {
+      throw new Error('OCR processing failed - no text extracted from any pages');
+    }
   } catch (error) {
     await fs.rm(tmp, { recursive: true, force: true });
     throw error;

@@ -355,10 +355,11 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
       includeReferences = true 
     } = req.body;
     
-    if (!s3Urls || !Array.isArray(s3Urls) || s3Urls.length === 0) {
+    // Allow empty S3 URLs if context contains extracted text
+    if (!s3Urls || !Array.isArray(s3Urls)) {
       return res.status(400).json({ 
         success: false, 
-        message: 'S3 URLs array is required' 
+        message: 'S3 URLs must be an array' 
       });
     }
 
@@ -371,82 +372,99 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
 
     console.log(`📝 Starting document drafting with ${s3Urls.length} source documents`);
 
-    // Extract text from all source documents
-    const documentContents: string[] = [];
-    const documentMetadata: Array<{
-      s3Key: string;
-      fileName: string;
-      contentType: string;
-      length: number;
-      extractedAt: string;
-    }> = [];
+    // Check if we have extracted text in context (from frontend text extraction)
+    const hasExtractedText = context.includes('Extracted text from uploaded file:');
+    
+    let documentsText = '';
+    
+    if (hasExtractedText) {
+      // Use the extracted text from context instead of processing S3 URLs
+      console.log('📄 Using extracted text from context (no S3 processing needed)');
+      documentsText = context; // The context already contains the extracted text
+    } else if (s3Urls.length > 0) {
+      // Extract text from S3 documents (legacy flow)
+      const documentContents: string[] = [];
+      const documentMetadata: Array<{
+        s3Key: string;
+        fileName: string;
+        contentType: string;
+        length: number;
+        extractedAt: string;
+      }> = [];
 
-    for (let i = 0; i < s3Urls.length; i++) {
-      const s3Key = s3Urls[i];
-      try {
-        console.log(`📄 Processing document ${i + 1}/${s3Urls.length}: ${s3Key}`);
-        
-        // Get the file from S3
-        const getObjectCommand = new GetObjectCommand({
-          Bucket: process.env.AWS_S3_BUCKET as string,
-          Key: s3Key
-        });
-
-        const s3Response = await s3Client.send(getObjectCommand);
-        
-        if (!s3Response.Body) {
-          console.warn(`⚠️ File not found in S3: ${s3Key}`);
-          continue;
-        }
-
-        // Convert stream to buffer
-        const chunks: Buffer[] = [];
-        for await (const chunk of s3Response.Body as any) {
-          chunks.push(chunk);
-        }
-        const fileBuffer = Buffer.concat(chunks);
-
-        // Extract text from the document
-        const contentType = s3Response.ContentType || 'application/pdf';
-        const { extractText } = await import('../services/textExtractors');
-        const extractResult = await extractText(fileBuffer, contentType, s3Key.split('/').pop());
-        
-        if (extractResult.text && extractResult.text.trim().length > 0) {
-          documentContents.push(extractResult.text);
-          documentMetadata.push({
-            s3Key,
-            fileName: s3Key.split('/').pop() || 'Unknown',
-            contentType,
-            length: extractResult.text.length,
-            extractedAt: new Date().toISOString()
+      for (let i = 0; i < s3Urls.length; i++) {
+        const s3Key = s3Urls[i];
+        try {
+          console.log(`📄 Processing document ${i + 1}/${s3Urls.length}: ${s3Key}`);
+          
+          // Get the file from S3
+          const getObjectCommand = new GetObjectCommand({
+            Bucket: process.env.AWS_S3_BUCKET as string,
+            Key: s3Key
           });
-          console.log(`✅ Extracted ${extractResult.text.length} characters from ${s3Key}`);
-        } else {
-          console.warn(`⚠️ Could not extract text from ${s3Key}`);
-        }
-      } catch (error) {
-        console.error(`❌ Error processing document ${s3Key}:`, error);
-        // Continue with other documents
-      }
-    }
 
-    if (documentContents.length === 0) {
+          const s3Response = await s3Client.send(getObjectCommand);
+          
+          if (!s3Response.Body) {
+            console.warn(`⚠️ File not found in S3: ${s3Key}`);
+            continue;
+          }
+
+          // Convert stream to buffer
+          const chunks: Buffer[] = [];
+          for await (const chunk of s3Response.Body as any) {
+            chunks.push(chunk);
+          }
+          const fileBuffer = Buffer.concat(chunks);
+
+          // Extract text from the document
+          const contentType = s3Response.ContentType || 'application/pdf';
+          const { extractText } = await import('../services/textExtractors');
+          const extractResult = await extractText(fileBuffer, contentType, s3Key.split('/').pop());
+          
+          if (extractResult.text && extractResult.text.trim().length > 0) {
+            documentContents.push(extractResult.text);
+            documentMetadata.push({
+              s3Key,
+              fileName: s3Key.split('/').pop() || 'Unknown',
+              contentType,
+              length: extractResult.text.length,
+              extractedAt: new Date().toISOString()
+            });
+            console.log(`✅ Extracted ${extractResult.text.length} characters from ${s3Key}`);
+          } else {
+            console.warn(`⚠️ Could not extract text from ${s3Key}`);
+          }
+        } catch (error) {
+          console.error(`❌ Error processing document ${s3Key}:`, error);
+          // Continue with other documents
+        }
+      }
+
+      if (documentContents.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Could not extract text from any of the provided documents',
+          error: 'Text extraction failed for all documents'
+        });
+      }
+
+      console.log(`✅ Successfully processed ${documentContents.length} documents`);
+
+      // Build the drafting prompt
+      documentsText = documentContents
+        .map((content, index) => {
+          const metadata = documentMetadata[index];
+          return `--- Document ${index + 1}: ${metadata.fileName} ---\n${content}\n`;
+        })
+        .join('\n');
+    } else {
       return res.status(400).json({
         success: false,
-        message: 'Could not extract text from any of the provided documents',
-        error: 'Text extraction failed for all documents'
+        message: 'Either S3 URLs or extracted text in context is required',
+        error: 'No source documents provided'
       });
     }
-
-    console.log(`✅ Successfully processed ${documentContents.length} documents`);
-
-    // Build the drafting prompt
-    const documentsText = documentContents
-      .map((content, index) => {
-        const metadata = documentMetadata[index];
-        return `--- Document ${index + 1}: ${metadata.fileName} ---\n${content}\n`;
-      })
-      .join('\n');
 
     const draftingPrompt = `You are an expert legal document drafter. Based on the provided source documents and context, create a new document according to the specifications.
 
@@ -476,8 +494,7 @@ Please draft the document now:`;
     const draftResponse = await aiService.chat([
       { role: 'user', content: draftingPrompt }
     ], {
-      model: 'gpt-3.5-turbo', // Use faster model for document drafting
-      maxTokens: 3500, // Reduced for GPT-3.5-turbo 4096 token limit
+      maxTokens: 4000, // Use default GPT-4o-mini
       temperature: 0.3
     });
 
@@ -489,8 +506,14 @@ Please draft the document now:`;
         draftedDocument: draftResponse.text,
         documentType: documentType || 'General Document',
         outputFormat,
-        sourceDocuments: documentMetadata,
-        totalSourceDocuments: documentContents.length,
+        sourceDocuments: hasExtractedText ? [{
+          s3Key: 'extracted-text',
+          fileName: 'Uploaded Document',
+          contentType: 'text/plain',
+          length: documentsText.length,
+          extractedAt: new Date().toISOString()
+        }] : [],
+        totalSourceDocuments: hasExtractedText ? 1 : 0,
         model: draftResponse.model,
         usage: draftResponse.usage,
         context,
@@ -521,10 +544,13 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
       preserveStructure = false
     } = req.body;
     
-    if (!originalDocumentS3Key) {
+    // Allow empty originalDocumentS3Key if context contains extracted text
+    const hasExtractedText = context.includes('Extracted text from uploaded file:');
+    
+    if (!originalDocumentS3Key && !hasExtractedText) {
       return res.status(400).json({ 
         success: false, 
-        message: 'Original document S3 key is required' 
+        message: 'Either original document S3 key or extracted text in context is required' 
       });
     }
 
@@ -535,9 +561,9 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
       });
     }
 
-    console.log(`📝 Starting document redrafting for: ${originalDocumentS3Key}`);
+    console.log(`📝 Starting document redrafting for: ${originalDocumentS3Key || 'extracted text'}`);
 
-    // Extract text from the original document
+    // Extract text from the original document or use extracted text from context
     let originalDocumentText = '';
     let originalDocumentMetadata: {
       s3Key: string;
@@ -553,7 +579,20 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
       extractedAt: ''
     };
 
-    try {
+    if (hasExtractedText) {
+      // Use extracted text from context
+      console.log('📄 Using extracted text from context for original document');
+      originalDocumentText = context; // The context already contains the extracted text
+      originalDocumentMetadata = {
+        s3Key: 'extracted-text',
+        fileName: 'Uploaded Document',
+        contentType: 'text/plain',
+        length: context.length,
+        extractedAt: new Date().toISOString()
+      };
+    } else if (originalDocumentS3Key) {
+      // Extract text from S3 document (legacy flow)
+      try {
       const getObjectCommand = new GetObjectCommand({
         Bucket: process.env.AWS_S3_BUCKET as string,
         Key: originalDocumentS3Key
@@ -591,13 +630,14 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
       };
 
       console.log(`✅ Extracted ${extractResult.text.length} characters from original document`);
-    } catch (error: any) {
-      console.error('Error processing original document:', error);
-      return res.status(400).json({
-        success: false,
-        message: 'Could not extract text from the original document',
-        error: error?.message
-      });
+      } catch (error: any) {
+        console.error('Error processing original document:', error);
+        return res.status(400).json({
+          success: false,
+          message: 'Could not extract text from the original document',
+          error: error?.message
+        });
+      }
     }
 
     // Extract text from reference documents (if provided)
@@ -697,8 +737,7 @@ Please redraft the document now:`;
     const redraftResponse = await aiService.chat([
       { role: 'user', content: redraftingPrompt }
     ], {
-      model: 'gpt-3.5-turbo', // Use faster model for document redrafting
-      maxTokens: 3500, // Reduced for GPT-3.5-turbo 4096 token limit
+      maxTokens: 4000, // Use default GPT-4o-mini
       temperature: 0.3
     });
 
@@ -809,7 +848,6 @@ ${extractResult.text}`;
     const summaryResponse = await aiService.chat([
       { role: 'user', content: summaryPrompt }
     ], {
-      model: 'gpt-3.5-turbo', // Use faster model for summarization
       maxTokens: 1000,
       temperature: 0.3
     });
@@ -960,7 +998,6 @@ ${text}`;
       const summaryResponse = await aiService.chat([
         { role: 'user', content: summaryPrompt }
       ], {
-        model: 'gpt-3.5-turbo', // Use faster model for summarization
         maxTokens: 1000,
         temperature: 0.3
       });
@@ -1004,7 +1041,6 @@ ${chunks[i]}`;
         const chunkResponse = await aiService.chat([
           { role: 'user', content: chunkPrompt }
         ], {
-          model: 'gpt-3.5-turbo', // Use faster model for chunk processing
           maxTokens: 500,
           temperature: 0.3
         });
@@ -1029,7 +1065,6 @@ ${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).jo
       const combinedResponse = await aiService.chat([
         { role: 'user', content: combinedPrompt }
       ], {
-        model: 'gpt-3.5-turbo', // Use faster model for combined summary
         maxTokens: 1000,
         temperature: 0.3
       });
@@ -1147,7 +1182,6 @@ ${text}`;
       const summaryResponse = await aiService.chat([
         { role: 'user', content: summaryPrompt }
       ], {
-        model: 'gpt-3.5-turbo', // Use faster model for summarization
         maxTokens: 1000,
         temperature: 0.3
       });
@@ -1191,7 +1225,6 @@ ${chunks[i]}`;
         const chunkResponse = await aiService.chat([
           { role: 'user', content: chunkPrompt }
         ], {
-          model: 'gpt-3.5-turbo', // Use faster model for chunk processing
           maxTokens: 500,
           temperature: 0.3
         });
@@ -1216,7 +1249,6 @@ ${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).jo
       const combinedResponse = await aiService.chat([
         { role: 'user', content: combinedPrompt }
       ], {
-        model: 'gpt-3.5-turbo', // Use faster model for combined summary
         maxTokens: 1000,
         temperature: 0.3
       });

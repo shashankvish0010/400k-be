@@ -73,7 +73,14 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
     
     // Step 4: If word count < 100 and file <= 10MB, perform page-by-page OCR
     console.log(`🤖 ${wordCount > 0 ? `Low word count (${wordCount} < 100)` : 'pdf-parse failed'}, performing page-by-page OCR...`);
-    const ocrResult = await import('../utils/ocrmypdf').then(m => m.ocrPdfBufferPageByPage(buffer));
+    
+    // Add timeout wrapper for OCR processing
+    const ocrPromise = import('../utils/ocrmypdf').then(m => m.ocrPdfBufferPageByPage(buffer));
+    const timeoutPromise = new Promise((_, reject) => 
+      setTimeout(() => reject(new Error('OCR processing timeout after 25 seconds')), 25000)
+    );
+    
+    const ocrResult = await Promise.race([ocrPromise, timeoutPromise]);
     
     // Clean up OCR temp directory
     try {
