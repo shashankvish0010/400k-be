@@ -402,7 +402,116 @@ router.post('/detect', async (req: AuthenticatedRequest, res: Response) => {
   }
 });
 
-// Translate uploaded document
+// Translate extracted text (Step 2 of two-step translation)
+router.post('/translate-text', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { text, sourceLanguage, targetLanguage, fileName, options = {} } = req.body;
+    
+    if (!text || text.trim().length === 0) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Text content is required' 
+      });
+    }
+
+    if (!sourceLanguage || !targetLanguage) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Source language and target language are required' 
+      });
+    }
+
+    const userId = req.user?.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'User not authenticated' });
+    }
+
+    console.log(`🌐 Starting text translation for: ${fileName || 'Document'}`);
+
+    // Check text length limits
+    const MAX_TEXT_LENGTH = 200000;
+    if (text.length > MAX_TEXT_LENGTH) {
+      return res.status(400).json({
+        success: false,
+        message: `Text is too long (${text.length} characters). Maximum allowed is ${MAX_TEXT_LENGTH} characters.`,
+        error: 'Text too long'
+      });
+    }
+
+    // Translation logic with chunking for large texts
+    const CHUNK_SIZE = 8000;
+    const OVERLAP = 200;
+    let translatedText = '';
+    
+    if (text.length <= CHUNK_SIZE) {
+      // Small text - translate directly
+      console.log(`🌐 Translating small text (${text.length} chars)...`);
+      const translationResult = await aiService.translateText(text, {
+        sourceLanguage,
+        targetLanguage,
+        preserveFormatting: options.preserveFormatting || false
+      });
+      translatedText = translationResult.translatedText;
+    } else {
+      // Large text - chunk and translate
+      console.log(`📦 Text is large (${text.length} chars), chunking for translation...`);
+      
+      const chunks = [];
+      for (let i = 0; i < text.length; i += CHUNK_SIZE - OVERLAP) {
+        const chunk = text.slice(i, i + CHUNK_SIZE);
+        chunks.push(chunk);
+      }
+      
+      console.log(`📊 Created ${chunks.length} chunks for translation`);
+      
+      // Translate each chunk
+      const translatedChunks = [];
+      for (let i = 0; i < chunks.length; i++) {
+        console.log(`🔄 Translating chunk ${i + 1}/${chunks.length}...`);
+        
+        const translationResult = await aiService.translateText(chunks[i], {
+          sourceLanguage,
+          targetLanguage,
+          preserveFormatting: options.preserveFormatting || false
+        });
+        
+        translatedChunks.push(translationResult.translatedText);
+      }
+      
+      // Combine translated chunks
+      translatedText = translatedChunks.join('\n\n');
+    }
+
+    console.log(`✅ Translation completed successfully (${translatedText.length} characters)`);
+
+    return res.json({
+      success: true,
+      message: 'Text translated successfully',
+      data: {
+        originalText: text,
+        translatedText,
+        sourceLanguage,
+        targetLanguage,
+        fileName: fileName || 'Document',
+        originalLength: text.length,
+        translatedLength: translatedText.length,
+        chunksProcessed: text.length > CHUNK_SIZE ? Math.ceil(text.length / (CHUNK_SIZE - OVERLAP)) : 1,
+        options: {
+          preserveFormatting: options.preserveFormatting || false
+        }
+      }
+    });
+  } catch (error: any) {
+    console.error('Text translation error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to translate text', 
+      error: error?.message 
+    });
+  }
+});
+
+// Translate uploaded document (DEPRECATED: Use two-step process instead)
 router.post('/translate-document', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const file = req.file;
