@@ -33,6 +33,7 @@ interface AuthenticatedRequest extends Request {
 const router = Router();
 
 const upload = multer({
+  storage: multer.memoryStorage(),
   limits: { fileSize: 100 * 1024 * 1024 }, // 100MB limit for large files
 });
 
@@ -91,7 +92,7 @@ router.get('/', (req, res) => {
 });
 
 // Search endpoints
-router.post('/search/vector', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+router.post('/search/vector', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
     
@@ -130,7 +131,7 @@ router.post('/search/vector', async (req: AuthenticatedRequest, res: Response): 
   }
 });
 
-router.post('/search/text', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+router.post('/search/text', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
     
@@ -165,7 +166,7 @@ router.post('/search/text', async (req: AuthenticatedRequest, res: Response): Pr
   }
 });
 
-router.post('/search/hybrid', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+router.post('/search/hybrid', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
     
@@ -204,7 +205,7 @@ router.post('/search/hybrid', async (req: AuthenticatedRequest, res: Response): 
   }
 });
 
-router.post('/search/documents', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+router.post('/search/documents', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
     
@@ -239,7 +240,7 @@ router.post('/search/documents', async (req: AuthenticatedRequest, res: Response
   }
 });
 
-router.get('/search/document/:docId/chunks', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+router.get('/search/document/:docId/chunks', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { docId } = req.params;
     const { size = 100, includeMetadata = false } = req.query;
@@ -269,7 +270,7 @@ router.get('/search/document/:docId/chunks', async (req: AuthenticatedRequest, r
   }
 });
 
-router.delete('/search/document/:docId/chunks', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+router.delete('/search/document/:docId/chunks', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { docId } = req.params;
 
@@ -290,7 +291,7 @@ router.delete('/search/document/:docId/chunks', async (req: AuthenticatedRequest
   }
 });
 
-router.get('/search/stats', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+router.get('/search/stats', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     // Get search statistics
     const stats = await getSearchStats();
@@ -310,7 +311,7 @@ router.get('/search/stats', async (req: AuthenticatedRequest, res: Response): Pr
 });
 
 // Generate presigned download URL for a file
-router.post('/download-url', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { s3Key, expiresIn = 3600 } = req.body;
     
@@ -343,7 +344,7 @@ router.post('/download-url', async (req: AuthenticatedRequest, res: Response): P
 });
 
 // Draft/Redraft a document based on S3 URLs and context
-router.post('/draft', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { 
       s3Urls, 
@@ -506,7 +507,7 @@ Please draft the document now:`;
 });
 
 // Redraft an existing document based on S3 URLs and context
-router.post('/redraft', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { 
       originalDocumentS3Key,
@@ -728,7 +729,7 @@ Please redraft the document now:`;
 });
 
 // Summarize a document
-router.post('/summarize', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+router.post('/summarize', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { s3Key, fileName } = req.body;
     
@@ -747,7 +748,19 @@ router.post('/summarize', async (req: AuthenticatedRequest, res: Response): Prom
       Key: s3Key
     });
 
-    const s3Response = await s3Client.send(getObjectCommand);
+    let s3Response;
+    try {
+      s3Response = await s3Client.send(getObjectCommand);
+    } catch (s3Error: any) {
+      if (s3Error.name === 'NoSuchKey') {
+        return res.status(404).json({
+          success: false,
+          message: `File not found in S3: ${s3Key}. The document may have been deleted or the S3 key is incorrect.`,
+          error: 'File not found'
+        });
+      }
+      throw s3Error;
+    }
     
     if (!s3Response.Body) {
       throw new Error('File not found in S3');
@@ -813,6 +826,182 @@ ${extractResult.text}`;
     });
   } catch (error: any) {
     console.error('Document summarization error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to summarize document', 
+      error: error?.message 
+    });
+  }
+});
+
+// Summarize uploaded document directly (without S3 storage)
+router.post('/summarize-upload', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    console.log('📄 Summarize upload request received');
+    console.log('📁 Request body keys:', Object.keys(req.body || {}));
+    console.log('📁 Request file:', req.file ? 'Present' : 'Not present');
+    console.log('📁 Request headers:', req.headers['content-type']);
+    console.log('📁 Multer error:', (req as any).multerError);
+    
+    const file = req.file;
+    
+    if (!file) {
+      console.log('❌ No file uploaded');
+      return res.status(400).json({ 
+        success: false, 
+        message: 'No file uploaded' 
+      });
+    }
+    
+    console.log('📁 File details:', {
+      originalname: file.originalname,
+      mimetype: file.mimetype,
+      size: file.size
+    });
+
+    // File size limit: 10MB
+    const MAX_FILE_SIZE = 10 * 1024 * 1024;
+    if (file.size > MAX_FILE_SIZE) {
+      return res.status(400).json({
+        success: false,
+        message: `File size must be less than ${MAX_FILE_SIZE / (1024 * 1024)}MB`
+      });
+    }
+
+    console.log(`📄 Starting direct document summarization for: ${file.originalname}`);
+
+    // Extract text from the document
+    const contentType = file.mimetype || 'application/pdf';
+    console.log(`🔍 Extracting text from ${contentType} file...`);
+    
+    const { extractText } = await import('../services/textExtractors');
+    const extractResult = await extractText(file.buffer, contentType, file.originalname);
+    
+    if (!extractResult.text || extractResult.text.trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Could not extract text from the document. The file might be corrupted or in an unsupported format.',
+        error: 'Text extraction failed'
+      });
+    }
+
+    // Check if the extracted text is just an error message
+    if (extractResult.text.includes('Unable to extract text from this PDF') || 
+        extractResult.text.includes('Document too large for OCR processing')) {
+      return res.status(400).json({
+        success: false,
+        message: extractResult.text,
+        error: 'Text extraction limitation'
+      });
+    }
+
+    console.log(`✅ Extracted ${extractResult.text.length} characters of text`);
+
+    // For large documents, chunk and summarize progressively
+    const text = extractResult.text;
+    const CHUNK_SIZE = 4000; // Characters per chunk
+    const OVERLAP = 200; // Overlap between chunks
+    
+    let summary = '';
+    
+    if (text.length <= CHUNK_SIZE) {
+      // Small document - summarize directly
+      console.log(`🤖 Generating summary for small document...`);
+      const summaryPrompt = `Please provide a comprehensive summary of the following document:
+
+Requirements:
+- Include key points and main topics
+- Highlight important details and findings
+- Identify any legal implications if applicable
+- Keep the summary concise but informative (2-3 paragraphs)
+- Use clear, professional language
+
+Document content:
+${text}`;
+
+      const summaryResponse = await aiService.chat([
+        { role: 'user', content: summaryPrompt }
+      ], {
+        maxTokens: 1000,
+        temperature: 0.3
+      });
+
+      summary = summaryResponse.text;
+    } else {
+      // Large document - chunk and summarize
+      console.log(`📦 Document is large (${text.length} chars), chunking for processing...`);
+      
+      const chunks = [];
+      for (let i = 0; i < text.length; i += CHUNK_SIZE - OVERLAP) {
+        const chunk = text.slice(i, i + CHUNK_SIZE);
+        chunks.push(chunk);
+      }
+      
+      console.log(`📊 Created ${chunks.length} chunks for processing`);
+      
+      // Summarize each chunk
+      const chunkSummaries = [];
+      for (let i = 0; i < chunks.length; i++) {
+        console.log(`🔄 Processing chunk ${i + 1}/${chunks.length}...`);
+        
+        const chunkPrompt = `Please provide a concise summary of this section of a document:
+
+Requirements:
+- Focus on key points and important details
+- Keep it brief (1-2 paragraphs)
+- Maintain professional tone
+
+Document section:
+${chunks[i]}`;
+
+        const chunkResponse = await aiService.chat([
+          { role: 'user', content: chunkPrompt }
+        ], {
+          maxTokens: 500,
+          temperature: 0.3
+        });
+
+        chunkSummaries.push(chunkResponse.text);
+      }
+      
+      // Combine chunk summaries into final summary
+      console.log(`🔗 Combining ${chunkSummaries.length} chunk summaries...`);
+      const combinedPrompt = `Please create a comprehensive summary by combining these section summaries of a document:
+
+Requirements:
+- Create a cohesive, well-structured summary
+- Include all key points from each section
+- Remove redundancy and overlap
+- Maintain 2-3 paragraphs maximum
+- Use clear, professional language
+
+Section summaries:
+${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).join('\n\n')}`;
+
+      const combinedResponse = await aiService.chat([
+        { role: 'user', content: combinedPrompt }
+      ], {
+        maxTokens: 1000,
+        temperature: 0.3
+      });
+
+      summary = combinedResponse.text;
+    }
+
+    console.log(`✅ Summary generated successfully (${summary.length} characters)`);
+
+    return res.json({
+      success: true,
+      data: {
+        summary,
+        fileName: file.originalname,
+        originalLength: text.length,
+        summaryLength: summary.length,
+        chunksProcessed: text.length > CHUNK_SIZE ? Math.ceil(text.length / (CHUNK_SIZE - OVERLAP)) : 1
+      }
+    });
+  } catch (error: any) {
+    console.error('Direct document summarization error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to summarize document', 

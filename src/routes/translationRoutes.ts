@@ -1,6 +1,8 @@
 import { Router, Request, Response } from 'express';
+import multer from 'multer';
 import { authenticateToken } from '../middleware/auth';
 import { aiService } from '../services/aiService';
+import { extractText } from '../services/textExtractors';
 
 interface AuthenticatedRequest extends Request {
   user?: {
@@ -13,6 +15,12 @@ interface AuthenticatedRequest extends Request {
 }
 
 const router = Router();
+
+// Configure multer for file uploads
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB limit
+});
 
 // Get supported languages (public endpoint - no auth required)
 router.get('/languages', async (req: Request, res: Response) => {
@@ -107,6 +115,16 @@ router.post('/translate', async (req: AuthenticatedRequest, res: Response) => {
       return res.status(400).json({ 
         success: false, 
         message: 'Text, source language, and target language are required' 
+      });
+    }
+
+    // Check text length limits
+    const MAX_TEXT_LENGTH = 100000; // 100k characters
+    if (text.length > MAX_TEXT_LENGTH) {
+      console.log('❌ Text too long:', { textLength: text.length, maxLength: MAX_TEXT_LENGTH });
+      return res.status(400).json({ 
+        success: false, 
+        message: `Text is too long. Maximum ${MAX_TEXT_LENGTH.toLocaleString()} characters allowed. Your text has ${text.length.toLocaleString()} characters.` 
       });
     }
 
@@ -379,6 +397,154 @@ router.post('/detect', async (req: AuthenticatedRequest, res: Response) => {
     return res.status(500).json({ 
       success: false, 
       message: 'Language detection failed', 
+      error: error?.message 
+    });
+  }
+});
+
+// Translate uploaded document
+router.post('/translate-document', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const file = req.file;
+    const { sourceLanguage, targetLanguage, options = {} } = req.body;
+    
+    if (!file) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'No file uploaded' 
+      });
+    }
+
+    if (!sourceLanguage || !targetLanguage) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Source language and target language are required' 
+      });
+    }
+
+    const userId = req.user?.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'User not authenticated' });
+    }
+
+    console.log('📄 Document translation request:', {
+      fileName: file.originalname,
+      fileSize: file.size,
+      sourceLanguage,
+      targetLanguage,
+      userId
+    });
+
+    // Extract text from the document
+    const contentType = file.mimetype || 'application/pdf';
+    console.log(`🔍 Extracting text from ${contentType} file...`);
+    
+    const extractResult = await extractText(file.buffer, contentType, file.originalname);
+    
+    if (!extractResult.text || extractResult.text.trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Could not extract text from the document. The file might be corrupted or in an unsupported format.',
+        error: 'Text extraction failed'
+      });
+    }
+
+    console.log(`✅ Extracted ${extractResult.text.length} characters of text`);
+
+    // Check if the extracted text is just an error message
+    if (extractResult.text.includes('Unable to extract text from this PDF') || 
+        extractResult.text.includes('Document too large for OCR processing')) {
+      return res.status(400).json({
+        success: false,
+        message: extractResult.text,
+        error: 'Text extraction limitation'
+      });
+    }
+
+    // Check extracted text length limits
+    const MAX_DOCUMENT_TEXT_LENGTH = 200000; // 200k characters for documents
+    if (extractResult.text.length > MAX_DOCUMENT_TEXT_LENGTH) {
+      console.log('❌ Document text too long:', { 
+        textLength: extractResult.text.length, 
+        maxLength: MAX_DOCUMENT_TEXT_LENGTH 
+      });
+      return res.status(400).json({
+        success: false,
+        message: `Document is too large to translate. Maximum ${MAX_DOCUMENT_TEXT_LENGTH.toLocaleString()} characters allowed. This document has ${extractResult.text.length.toLocaleString()} characters. Please use a smaller document or split it into parts.`,
+        error: 'Document too large'
+      });
+    }
+
+    // For large documents, chunk and translate progressively
+    const text = extractResult.text;
+    const CHUNK_SIZE = 2000; // Characters per chunk for translation
+    const OVERLAP = 100; // Overlap between chunks
+    
+    let translatedText = '';
+    
+    if (text.length <= CHUNK_SIZE) {
+      // Small document - translate directly
+      console.log(`🌐 Translating small document...`);
+      const translationResult = await aiService.translateText(text, {
+        sourceLanguage,
+        targetLanguage,
+        preserveFormatting: options.preserveFormatting || false
+      });
+      translatedText = translationResult.translatedText;
+    } else {
+      // Large document - chunk and translate
+      console.log(`📦 Document is large (${text.length} chars), chunking for translation...`);
+      
+      const chunks = [];
+      for (let i = 0; i < text.length; i += CHUNK_SIZE - OVERLAP) {
+        const chunk = text.slice(i, i + CHUNK_SIZE);
+        chunks.push(chunk);
+      }
+      
+      console.log(`📊 Created ${chunks.length} chunks for translation`);
+      
+      // Translate each chunk
+      const translatedChunks = [];
+      for (let i = 0; i < chunks.length; i++) {
+        console.log(`🔄 Translating chunk ${i + 1}/${chunks.length}...`);
+        
+        const translationResult = await aiService.translateText(chunks[i], {
+          sourceLanguage,
+          targetLanguage,
+          preserveFormatting: options.preserveFormatting || false
+        });
+        
+        translatedChunks.push(translationResult.translatedText);
+      }
+      
+      // Combine translated chunks
+      translatedText = translatedChunks.join(' ');
+    }
+
+    console.log(`✅ Translation completed successfully (${translatedText.length} characters)`);
+
+    return res.json({
+      success: true,
+      message: 'Document translated successfully',
+      data: {
+        originalText: text,
+        translatedText,
+        sourceLanguage,
+        targetLanguage,
+        fileName: file.originalname,
+        originalLength: text.length,
+        translatedLength: translatedText.length,
+        chunksProcessed: text.length > CHUNK_SIZE ? Math.ceil(text.length / (CHUNK_SIZE - OVERLAP)) : 1,
+        options: {
+          preserveFormatting: options.preserveFormatting || false
+        }
+      }
+    });
+  } catch (error: any) {
+    console.error('Document translation error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to translate document', 
       error: error?.message 
     });
   }
