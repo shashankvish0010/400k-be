@@ -834,7 +834,218 @@ ${extractResult.text}`;
   }
 });
 
-// Summarize uploaded document directly (without S3 storage)
+// Extract text from uploaded document (Step 1 of two-step summarization)
+router.post('/extract-text', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    console.log('📄 Text extraction request received');
+    
+    const file = req.file;
+    
+    if (!file) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'No file uploaded' 
+      });
+    }
+    
+    // File size limit: 10MB
+    const MAX_FILE_SIZE = 10 * 1024 * 1024;
+    if (file.size > MAX_FILE_SIZE) {
+      return res.status(400).json({
+        success: false,
+        message: `File size must be less than ${MAX_FILE_SIZE / (1024 * 1024)}MB`
+      });
+    }
+
+    console.log(`📄 Starting text extraction for: ${file.originalname}`);
+
+    // Extract text from the document
+    const contentType = file.mimetype || 'application/pdf';
+    console.log(`🔍 Extracting text from ${contentType} file...`);
+    
+    const { extractText } = await import('../services/textExtractors');
+    const extractResult = await extractText(file.buffer, contentType, file.originalname);
+    
+    if (!extractResult.text || extractResult.text.trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Could not extract text from the document. The file might be corrupted or in an unsupported format.',
+        error: 'Text extraction failed'
+      });
+    }
+
+    // Check if the extracted text is just an error message
+    if (extractResult.text.includes('Unable to extract text from this PDF') || 
+        extractResult.text.includes('Document too large for OCR processing')) {
+      return res.status(400).json({
+        success: false,
+        message: extractResult.text,
+        error: 'Text extraction limitation'
+      });
+    }
+
+    console.log(`✅ Text extraction successful (${extractResult.text.length} characters)`);
+
+    return res.json({
+      success: true,
+      data: {
+        text: extractResult.text,
+        fileName: file.originalname,
+        textLength: extractResult.text.length,
+        wordCount: extractResult.text.trim().split(/\s+/).filter(word => word.length > 0).length,
+        extractionMethod: extractResult.extractionMethod,
+        pageCount: extractResult.pageCount || 0
+      }
+    });
+  } catch (error: any) {
+    console.error('Text extraction error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to extract text from document', 
+      error: error?.message 
+    });
+  }
+});
+
+// Summarize text directly (Step 2 of two-step summarization)
+router.post('/summarize-text', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { text, fileName } = req.body;
+    
+    if (!text || text.trim().length === 0) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Text content is required' 
+      });
+    }
+
+    console.log(`📄 Starting text summarization for: ${fileName || 'Document'}`);
+
+    // Check text length limits
+    const MAX_TEXT_LENGTH = 200000;
+    if (text.length > MAX_TEXT_LENGTH) {
+      return res.status(400).json({
+        success: false,
+        message: `Text is too long (${text.length} characters). Maximum allowed is ${MAX_TEXT_LENGTH} characters.`,
+        error: 'Text too long'
+      });
+    }
+
+    // Generate summary using AI service
+    console.log(`🤖 Generating summary using AI...`);
+    
+    const CHUNK_SIZE = 8000;
+    const OVERLAP = 200;
+    let summary: string;
+
+    if (text.length <= CHUNK_SIZE) {
+      // Small text - summarize directly
+      console.log(`📝 Document is small (${text.length} chars), summarizing directly...`);
+      
+      const summaryPrompt = `Please provide a comprehensive summary of the following document "${fileName || 'Document'}".
+
+Requirements:
+- Include key points and main topics
+- Highlight important details and findings
+- Identify any legal implications if applicable
+- Keep the summary concise but informative (2-3 paragraphs)
+- Use clear, professional language
+
+Document content:
+${text}`;
+
+      const summaryResponse = await aiService.chat([
+        { role: 'user', content: summaryPrompt }
+      ], {
+        maxTokens: 1000,
+        temperature: 0.3
+      });
+
+      summary = summaryResponse.text;
+    } else {
+      // Large text - chunk and summarize
+      console.log(`📦 Document is large (${text.length} chars), chunking for processing...`);
+      
+      const chunks = [];
+      for (let i = 0; i < text.length; i += CHUNK_SIZE - OVERLAP) {
+        const chunk = text.slice(i, i + CHUNK_SIZE);
+        chunks.push(chunk);
+      }
+      
+      console.log(`📊 Created ${chunks.length} chunks for processing`);
+      
+      // Summarize each chunk
+      const chunkSummaries = [];
+      for (let i = 0; i < chunks.length; i++) {
+        console.log(`🔄 Processing chunk ${i + 1}/${chunks.length}...`);
+        
+        const chunkPrompt = `Please provide a concise summary of this section of a document:
+
+Requirements:
+- Focus on key points and important details
+- Keep it brief (1-2 paragraphs)
+- Maintain professional tone
+
+Document section:
+${chunks[i]}`;
+
+        const chunkResponse = await aiService.chat([
+          { role: 'user', content: chunkPrompt }
+        ], {
+          maxTokens: 500,
+          temperature: 0.3
+        });
+
+        chunkSummaries.push(chunkResponse.text);
+      }
+      
+      // Combine chunk summaries into final summary
+      console.log(`🔗 Combining ${chunkSummaries.length} chunk summaries...`);
+      const combinedPrompt = `Please create a comprehensive summary by combining these section summaries of a document:
+
+Requirements:
+- Create a cohesive, well-structured summary
+- Include all key points from each section
+- Remove redundancy and overlap
+- Maintain 2-3 paragraphs maximum
+- Use clear, professional language
+
+Section summaries:
+${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).join('\n\n')}`;
+
+      const combinedResponse = await aiService.chat([
+        { role: 'user', content: combinedPrompt }
+      ], {
+        maxTokens: 1000,
+        temperature: 0.3
+      });
+
+      summary = combinedResponse.text;
+    }
+
+    console.log(`✅ Summary generated successfully (${summary.length} characters)`);
+
+    return res.json({
+      success: true,
+      data: {
+        summary,
+        fileName: fileName || 'Document',
+        originalLength: text.length,
+        summaryLength: summary.length,
+        chunksProcessed: text.length > CHUNK_SIZE ? Math.ceil(text.length / (CHUNK_SIZE - OVERLAP)) : 1
+      }
+    });
+  } catch (error: any) {
+    console.error('Text summarization error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to summarize text', 
+      error: error?.message 
+    });
+  }
+});
+
+// Summarize uploaded document directly (without S3 storage) - DEPRECATED: Use two-step process instead
 router.post('/summarize-upload', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     console.log('📄 Summarize upload request received');
