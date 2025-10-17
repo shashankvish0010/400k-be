@@ -277,4 +277,276 @@ router.post('/sessions/:sessionId/archive', async (req: AuthenticatedRequest, re
   }
 });
 
+// Attach a document to a chat session
+router.post('/sessions/:sessionId/attach-document', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.user?.userId || req.user?.id;
+    const { sessionId } = req.params;
+    const { docId, docName, s3Key } = req.body;
+    
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'User not authenticated' });
+    }
+
+    if (!docId || !s3Key) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Document ID and S3 key are required' 
+      });
+    }
+
+    const sessionRepo = AppDataSource.getRepository(ChatSession);
+    
+    const session = await sessionRepo.findOne({
+      where: { 
+        id: sessionId,
+        user: { id: userId }
+      }
+    });
+
+    if (!session) {
+      return res.status(404).json({ success: false, message: 'Chat session not found' });
+    }
+
+    // Initialize attachedDocuments array if it doesn't exist
+    if (!session.attachedDocuments) {
+      session.attachedDocuments = [];
+    }
+
+    // Check if document is already attached
+    const existingDoc = session.attachedDocuments.find(doc => doc.docId === docId);
+    if (existingDoc) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Document is already attached to this session' 
+      });
+    }
+
+    // Add document to the array
+    session.attachedDocuments.push({
+      docId,
+      docName: docName || 'Unknown Document',
+      s3Key,
+      uploadedAt: new Date().toISOString()
+    });
+
+    const updatedSession = await sessionRepo.save(session);
+
+    console.log(`✅ Document attached to session ${sessionId}:`, {
+      docId,
+      docName,
+      s3Key,
+      totalDocuments: session.attachedDocuments.length
+    });
+
+    return res.json({
+      success: true,
+      message: 'Document attached to chat session successfully',
+      data: updatedSession
+    });
+  } catch (error: any) {
+    console.error('Error attaching document to chat session:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to attach document to chat session',
+      error: error?.message 
+    });
+  }
+});
+
+// Attach multiple documents to a chat session
+router.post('/sessions/:sessionId/attach-documents', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.user?.userId || req.user?.id;
+    const { sessionId } = req.params;
+    const { documents } = req.body; // Array of { docId, docName, s3Key }
+    
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'User not authenticated' });
+    }
+
+    if (!documents || !Array.isArray(documents) || documents.length === 0) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Documents array is required and must not be empty' 
+      });
+    }
+
+    const sessionRepo = AppDataSource.getRepository(ChatSession);
+    
+    const session = await sessionRepo.findOne({
+      where: { 
+        id: sessionId,
+        user: { id: userId }
+      }
+    });
+
+    if (!session) {
+      return res.status(404).json({ success: false, message: 'Chat session not found' });
+    }
+
+    // Initialize attachedDocuments array if it doesn't exist
+    if (!session.attachedDocuments) {
+      session.attachedDocuments = [];
+    }
+
+    const now = new Date().toISOString();
+    let addedCount = 0;
+    const errors: string[] = [];
+
+    // Add each document
+    for (const doc of documents) {
+      if (!doc.docId || !doc.s3Key) {
+        errors.push(`Document missing required fields: ${doc.docName || 'Unknown'}`);
+        continue;
+      }
+
+      // Check if document is already attached
+      const existingDoc = session.attachedDocuments.find(existing => existing.docId === doc.docId);
+      if (existingDoc) {
+        errors.push(`Document already attached: ${doc.docName || doc.docId}`);
+        continue;
+      }
+
+      session.attachedDocuments.push({
+        docId: doc.docId,
+        docName: doc.docName || 'Unknown Document',
+        s3Key: doc.s3Key,
+        uploadedAt: now
+      });
+      addedCount++;
+    }
+
+    const updatedSession = await sessionRepo.save(session);
+
+    console.log(`✅ ${addedCount} documents attached to session ${sessionId}:`, {
+      addedCount,
+      totalDocuments: session.attachedDocuments.length,
+      errors: errors.length
+    });
+
+    return res.json({
+      success: true,
+      message: `${addedCount} documents attached successfully`,
+      data: {
+        session: updatedSession,
+        addedCount,
+        errors: errors.length > 0 ? errors : undefined
+      }
+    });
+  } catch (error: any) {
+    console.error('Error attaching documents to chat session:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to attach documents to chat session',
+      error: error?.message 
+    });
+  }
+});
+
+// Detach a specific document from a chat session
+router.delete('/sessions/:sessionId/detach-document/:docId', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.user?.userId || req.user?.id;
+    const { sessionId, docId } = req.params;
+    
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'User not authenticated' });
+    }
+
+    const sessionRepo = AppDataSource.getRepository(ChatSession);
+    
+    const session = await sessionRepo.findOne({
+      where: { 
+        id: sessionId,
+        user: { id: userId }
+      }
+    });
+
+    if (!session) {
+      return res.status(404).json({ success: false, message: 'Chat session not found' });
+    }
+
+    if (!session.attachedDocuments || session.attachedDocuments.length === 0) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'No documents attached to this session' 
+      });
+    }
+
+    // Find and remove the specific document
+    const initialLength = session.attachedDocuments.length;
+    session.attachedDocuments = session.attachedDocuments.filter(doc => doc.docId !== docId);
+    
+    if (session.attachedDocuments.length === initialLength) {
+      return res.status(404).json({ 
+        success: false, 
+        message: 'Document not found in this session' 
+      });
+    }
+
+    const updatedSession = await sessionRepo.save(session);
+
+    console.log(`✅ Document ${docId} detached from session ${sessionId}. Remaining: ${session.attachedDocuments.length}`);
+
+    return res.json({
+      success: true,
+      message: 'Document detached from chat session successfully',
+      data: updatedSession
+    });
+  } catch (error: any) {
+    console.error('Error detaching document from chat session:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to detach document from chat session',
+      error: error?.message 
+    });
+  }
+});
+
+// Detach all documents from a chat session
+router.delete('/sessions/:sessionId/detach-all-documents', async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const userId = req.user?.userId || req.user?.id;
+    const { sessionId } = req.params;
+    
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'User not authenticated' });
+    }
+
+    const sessionRepo = AppDataSource.getRepository(ChatSession);
+    
+    const session = await sessionRepo.findOne({
+      where: { 
+        id: sessionId,
+        user: { id: userId }
+      }
+    });
+
+    if (!session) {
+      return res.status(404).json({ success: false, message: 'Chat session not found' });
+    }
+
+    const documentCount = session.attachedDocuments?.length || 0;
+    session.attachedDocuments = [];
+
+    const updatedSession = await sessionRepo.save(session);
+
+    console.log(`✅ All ${documentCount} documents detached from session ${sessionId}`);
+
+    return res.json({
+      success: true,
+      message: `All ${documentCount} documents detached from chat session successfully`,
+      data: updatedSession
+    });
+  } catch (error: any) {
+    console.error('Error detaching all documents from chat session:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to detach all documents from chat session',
+      error: error?.message 
+    });
+  }
+});
+
 export default router;

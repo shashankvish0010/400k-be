@@ -81,6 +81,176 @@ router.post('/upload', upload.single('document'), async (req, res) => {
   }
 });
 
+// Upload and process document for chat attachment
+router.post('/upload-and-process', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    console.log('📤 Upload and process request received');
+    
+    if (!req.file) {
+      console.log('❌ No file uploaded');
+      return res.status(400).json({ success: false, message: 'No file uploaded. Use field name "document".' });
+    }
+    
+    if (!process.env.AWS_S3_BUCKET) {
+      console.log('❌ S3 bucket not configured');
+      return res.status(503).json({ success: false, message: 'S3 is not configured' });
+    }
+
+    console.log('📁 File details:', {
+      originalname: req.file.originalname,
+      mimetype: req.file.mimetype,
+      size: req.file.size
+    });
+
+    const file = req.file;
+    
+    // Validate file size (100MB limit)
+    if (file.size > 100 * 1024 * 1024) {
+      return res.status(413).json({
+        success: false,
+        message: 'File is too large. Maximum size is 100MB.',
+        error: 'File size exceeded',
+        fileName: file.originalname
+      });
+    }
+    
+    // Validate file type
+    const allowedTypes = [
+      'application/pdf',
+      'application/msword',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'text/plain'
+    ];
+    
+    if (!allowedTypes.includes(file.mimetype)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Unsupported file format. Please upload PDF, DOC, DOCX, or TXT files.',
+        error: 'Invalid file type',
+        fileName: file.originalname,
+        receivedType: file.mimetype
+      });
+    }
+    
+    // Validate file name
+    if (!file.originalname || file.originalname.trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid file name.',
+        error: 'Empty file name'
+      });
+    }
+    
+    const docId = uuidv4();
+    const objectKey = `documents/${docId}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+
+    console.log('☁️ Uploading to S3:', objectKey);
+    await uploadBufferToS3(objectKey, file.buffer, file.mimetype);
+    console.log('✅ S3 upload successful');
+
+    // Extract text from the document
+    const contentType = file.mimetype || 'application/pdf';
+    console.log(`🔍 Extracting text from ${contentType} file...`);
+    
+    const { extractText } = await import('../services/textExtractors');
+    const extractResult = await extractText(file.buffer, contentType, file.originalname);
+    
+    if (!extractResult.text || extractResult.text.trim().length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Could not extract text from the document. The file might be corrupted or in an unsupported format.',
+        error: 'Text extraction failed'
+      });
+    }
+
+    console.log(`✅ Extracted ${extractResult.text.length} characters of text`);
+
+    // Generate embedding for the text
+    console.log('🧠 Generating embedding...');
+    const embedding = await aiService.embed(extractResult.text);
+    const vector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
+
+    // Create a single chunk for the entire document
+    const chunkId = uuidv4();
+    const now = new Date().toISOString();
+    
+    // Generate S3 URL
+    const s3Url = await getS3DownloadUrl(objectKey, 86400); // 24 hour expiry
+
+    // Index the chunk
+    const { indexChunk } = await import('../services/searchService');
+    await indexChunk({
+      chunk_id: chunkId,
+      doc_id: docId,
+      tenant_id: req.user?.tenantId || 'default',
+      original_file_name: file.originalname,
+      s3_url: s3Url,
+      s3_key: objectKey,
+      text: extractResult.text,
+      page_start: 0,
+      page_end: 0,
+      page_number: 1,
+      section_title: 'Document',
+      clause_number: '',
+      source_context: '',
+      start_index: 0,
+      end_index: extractResult.text.length,
+      knn_vector: vector,
+      model_version: 'text-embedding-3-small',
+      created_at: now,
+    });
+
+    console.log('✅ Document processed and indexed successfully');
+
+    return res.status(201).json({
+      success: true,
+      message: 'File uploaded and processed successfully',
+      data: {
+        docId,
+        objectKey,
+        s3Key: objectKey,
+        fileName: file.originalname,
+        contentType: file.mimetype,
+        size: file.size,
+        textLength: extractResult.text.length,
+      },
+    });
+  } catch (error: any) {
+    console.error('❌ Upload and process error:', error);
+    
+    // Provide more specific error messages based on the error type
+    let errorMessage = 'Upload and process failed';
+    let statusCode = 500;
+    
+    if (error.message?.includes('S3')) {
+      errorMessage = 'Failed to upload file to storage. Please try again.';
+      statusCode = 503;
+    } else if (error.message?.includes('extract') || error.message?.includes('text')) {
+      errorMessage = 'Failed to extract text from document. The file might be corrupted or in an unsupported format.';
+      statusCode = 400;
+    } else if (error.message?.includes('embedding') || error.message?.includes('AI')) {
+      errorMessage = 'Failed to process document with AI. Please try again.';
+      statusCode = 503;
+    } else if (error.message?.includes('index') || error.message?.includes('OpenSearch')) {
+      errorMessage = 'Failed to index document for search. Please try again.';
+      statusCode = 503;
+    } else if (error.message?.includes('size') || error.message?.includes('too large')) {
+      errorMessage = 'File is too large. Maximum size is 100MB.';
+      statusCode = 413;
+    } else if (error.message?.includes('format') || error.message?.includes('type')) {
+      errorMessage = 'Unsupported file format. Please upload PDF, DOC, DOCX, or TXT files.';
+      statusCode = 400;
+    }
+    
+    return res.status(statusCode).json({ 
+      success: false, 
+      message: errorMessage, 
+      error: error?.message,
+      fileName: req.file?.originalname || 'Unknown'
+    });
+  }
+});
+
 // Protected routes (example placeholder)
 router.use(authenticateToken);
 
@@ -1427,6 +1597,38 @@ router.post('/reindex-s3-urls', async (req: AuthenticatedRequest, res: Response)
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to re-index chunks', 
+      error: error?.message 
+    });
+  }
+});
+
+// Generate download URL for a document
+router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { s3Key } = req.body;
+    
+    if (!s3Key) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'S3 key is required' 
+      });
+    }
+
+    // Generate a presigned URL for download (valid for 1 hour)
+    const downloadUrl = await getS3DownloadUrl(s3Key, 3600);
+    
+    console.log(`✅ Generated download URL for: ${s3Key}`);
+    
+    return res.json({
+      success: true,
+      message: 'Download URL generated successfully',
+      data: { downloadUrl }
+    });
+  } catch (error: any) {
+    console.error('Error generating download URL:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to generate download URL',
       error: error?.message 
     });
   }

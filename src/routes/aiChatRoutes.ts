@@ -31,7 +31,7 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       timestamp: new Date().toISOString()
     });
 
-    const { message, searchOptions = {}, sessionId } = req.body;
+    const { message, searchOptions = {}, sessionId, searchMode = 'all' } = req.body;
     
     if (!message) {
       console.log('❌ Missing message in request');
@@ -82,9 +82,26 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
     }
 
     console.log('🎯 Starting chatWithSearch...');
+    
+    // Determine if we should search in specific documents
+    let docIdFilter: string | undefined;
+    if (searchMode === 'document' && session.attachedDocuments && session.attachedDocuments.length > 0) {
+      // For now, we'll search in the first attached document
+      // TODO: Implement multi-document search in OpenSearch
+      docIdFilter = session.attachedDocuments[0].docId;
+      console.log(`📄 Searching within attached documents:`, {
+        totalDocuments: session.attachedDocuments.length,
+        searchingIn: session.attachedDocuments[0].docName,
+        docId: docIdFilter
+      });
+    } else {
+      console.log('🌐 Searching across all documents');
+    }
+
     // Use RAG with search for context
     const response = await aiService.chatWithSearch(message, {
       tenantId: req.user?.tenantId,
+      docId: docIdFilter,
       maxResults: searchOptions.maxResults || 5,
       minScore: searchOptions.minScore || 0.7,
       searchType: searchOptions.searchType || 'hybrid',
@@ -97,7 +114,8 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       user: { id: userId } as any,
       type: 'user',
       content: message,
-      metadata: { searchOptions }
+      metadata: { searchOptions },
+      activeDocuments: session.attachedDocuments || []
     });
     await messageRepo.save(userMessage);
 
@@ -112,7 +130,8 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
         model: response.model,
         usage: response.usage,
         searchOptions
-      }
+      },
+      activeDocuments: session.attachedDocuments || []
     });
     await messageRepo.save(aiMessage);
 

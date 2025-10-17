@@ -26,6 +26,15 @@ export class ChatSession {
   @Column({ type: 'timestamp', nullable: true })
   lastMessageAt?: Date;
 
+  // Attached documents for chat-specific document Q&A
+  @Column({ type: 'jsonb', nullable: true })
+  attachedDocuments?: Array<{
+    docId: string;
+    docName: string;
+    s3Key: string;
+    uploadedAt: string;
+  }>;
+
   @CreateDateColumn()
   createdAt!: Date;
 

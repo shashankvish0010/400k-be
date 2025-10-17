@@ -53,6 +53,15 @@ export class ChatMessage {
     };
   };
 
+  // Track which documents were active when this message was sent
+  @Column({ type: 'jsonb', nullable: true })
+  activeDocuments?: Array<{
+    docId: string;
+    docName: string;
+    s3Key: string;
+    uploadedAt: string;
+  }>;
+
   @CreateDateColumn()
   createdAt!: Date;
 }
