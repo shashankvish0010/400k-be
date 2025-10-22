@@ -34,6 +34,19 @@ export class UploadItem {
   @Column({ type: 'text', nullable: true })
   presignedUrl!: string | null;
 
+  // Document summary fields
+  @Column({ type: 'text', nullable: true })
+  summary!: string | null;
+
+  @Column({ type: 'varchar', length: 20, default: 'pending' })
+  summaryStatus!: 'pending' | 'processing' | 'completed' | 'failed';
+
+  @Column({ type: 'text', nullable: true })
+  summaryError!: string | null;
+
+  @Column({ type: 'timestamp', nullable: true })
+  summaryUpdatedAt!: Date | null;
+
   @CreateDateColumn()
   createdAt!: Date;
 

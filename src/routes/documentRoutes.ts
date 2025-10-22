@@ -939,107 +939,87 @@ Please redraft the document now:`;
   }
 });
 
-// Summarize a document
-router.post('/summarize', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+// Upload and start document summarization (dedicated endpoint for summarizer)
+router.post('/summarize-file', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    const { s3Key, fileName } = req.body;
+    console.log('📄 Document summarization request received');
     
-    if (!s3Key) {
+    const file = req.file;
+    if (!file) {
       return res.status(400).json({ 
         success: false, 
-        message: 'S3 key is required' 
+        message: 'No file provided' 
       });
     }
 
-    console.log(`📄 Starting document summarization for: ${fileName || s3Key}`);
-
-    // Get the file from S3
-    const getObjectCommand = new GetObjectCommand({
-      Bucket: process.env.AWS_S3_BUCKET as string,
-      Key: s3Key
+    console.log('📁 File details:', {
+      originalname: file.originalname,
+      mimetype: file.mimetype,
+      size: file.size
     });
 
-    let s3Response;
-    try {
-      s3Response = await s3Client.send(getObjectCommand);
-    } catch (s3Error: any) {
-      if (s3Error.name === 'NoSuchKey') {
-        return res.status(404).json({
-          success: false,
-          message: `File not found in S3: ${s3Key}. The document may have been deleted or the S3 key is incorrect.`,
-          error: 'File not found'
-        });
-      }
-      throw s3Error;
-    }
-    
-    if (!s3Response.Body) {
-      throw new Error('File not found in S3');
-    }
-
-    // Convert stream to buffer
-    const chunks: Buffer[] = [];
-    for await (const chunk of s3Response.Body as any) {
-      chunks.push(chunk);
-    }
-    const fileBuffer = Buffer.concat(chunks);
-
-    // Extract text from the document
-    const contentType = s3Response.ContentType || 'application/pdf';
-    console.log(`🔍 Extracting text from ${contentType} file...`);
-    
-    const { extractText } = await import('../services/textExtractors');
-    const extractResult = await extractText(fileBuffer, contentType, fileName);
-    
-    if (!extractResult.text || extractResult.text.trim().length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: 'Could not extract text from the document. The file might be corrupted or in an unsupported format.',
-        error: 'Text extraction failed'
+    const userId = (req.user as any)?.id;
+    if (!userId) {
+      return res.status(401).json({ 
+        success: false, 
+        message: 'User not authenticated' 
       });
     }
 
-    console.log(`✅ Extracted ${extractResult.text.length} characters of text`);
+    // Create a temporary upload item in the database
+    const { UploadItem } = await import('../Database/models/UploadItem');
+    const { UploadBatch } = await import('../Database/models/UploadBatch');
+    const uploadItemRepository = AppDataSource.getRepository(UploadItem);
+    const uploadBatchRepository = AppDataSource.getRepository(UploadBatch);
 
-    // Generate summary using AI service
-    console.log(`🤖 Generating summary using AI...`);
-    const summaryPrompt = `Please provide a comprehensive summary of the following document "${fileName || 'Document'}".
-
-Requirements:
-- Include key points and main topics
-- Highlight important details and findings
-- Identify any legal implications if applicable
-- Keep the summary concise but informative (2-3 paragraphs)
-- Use clear, professional language
-
-Document content:
-${extractResult.text}`;
-
-    const summaryResponse = await aiService.chat([
-      { role: 'user', content: summaryPrompt }
-    ], {
-      maxTokens: 1000,
-      temperature: 0.3
+    // Create a batch for this summarization
+    const batch = uploadBatchRepository.create({
+      createdByUserId: userId,
+      status: 'processing',
+      totalItems: 1,
+      processedItems: 0,
+      failedItems: 0
     });
+    await uploadBatchRepository.save(batch);
 
-    console.log(`✅ Summary generated successfully`);
+    // Create upload item
+    const uploadItem = uploadItemRepository.create({
+      batch: batch,
+      originalFileName: file.originalname,
+      objectKey: `summaries/${userId}/${Date.now()}-${file.originalname}`,
+      contentType: file.mimetype,
+      contentLength: file.size.toString(),
+      status: 'uploaded',
+      summaryStatus: 'processing',
+      summaryUpdatedAt: new Date()
+    });
+    await uploadItemRepository.save(uploadItem);
+
+    console.log(`✅ Upload item created with ID: ${uploadItem.id}`);
+
+    // Import the summary service
+    const { SummaryService } = await import('../services/summaryService');
+    
+    // Start the summarization process asynchronously (don't await)
+    SummaryService.processDocumentFromBuffer(uploadItem.id, file.buffer, file.mimetype, file.originalname)
+      .catch((error) => {
+        console.error('Background summarization error:', error);
+      });
 
     return res.json({
       success: true,
+      message: 'Document received. Summarization started.',
       data: {
-        summary: summaryResponse.text,
-        fileName: fileName || s3Key.split('/').pop() || 'Document',
-        originalLength: extractResult.text.length,
-        summaryLength: summaryResponse.text.length,
-        model: summaryResponse.model,
-        usage: summaryResponse.usage
+        uploadItemId: uploadItem.id,
+        fileName: file.originalname,
+        status: 'processing'
       }
     });
   } catch (error: any) {
     console.error('Document summarization error:', error);
     return res.status(500).json({ 
       success: false, 
-      message: 'Failed to summarize document', 
+      message: 'Failed to start document summarization', 
       error: error?.message 
     });
   }
@@ -1443,6 +1423,75 @@ ${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).jo
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to summarize document', 
+      error: error?.message 
+    });
+  }
+});
+
+// Get summary status for a specific upload item
+router.get('/summary/:uploadItemId', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { uploadItemId } = req.params;
+    
+    if (!uploadItemId) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Upload item ID is required' 
+      });
+    }
+
+    // Import the summary service
+    const { SummaryService } = await import('../services/summaryService');
+    
+    const summaryData = await SummaryService.getSummary(uploadItemId);
+    
+    if (!summaryData) {
+      return res.status(404).json({
+        success: false,
+        message: 'Upload item not found'
+      });
+    }
+
+    return res.json({
+      success: true,
+      data: summaryData
+    });
+  } catch (error: any) {
+    console.error('Get summary error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to get summary', 
+      error: error?.message 
+    });
+  }
+});
+
+// Get all summaries for the current user
+router.get('/summaries', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const userId = (req.user as any)?.id;
+    
+    if (!userId) {
+      return res.status(401).json({ 
+        success: false, 
+        message: 'User not authenticated' 
+      });
+    }
+
+    // Import the summary service
+    const { SummaryService } = await import('../services/summaryService');
+    
+    const summaries = await SummaryService.getUserSummaries(userId);
+
+    return res.json({
+      success: true,
+      data: summaries
+    });
+  } catch (error: any) {
+    console.error('Get summaries error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to get summaries', 
       error: error?.message 
     });
   }
