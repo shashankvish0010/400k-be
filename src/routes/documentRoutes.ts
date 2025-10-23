@@ -119,13 +119,14 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
       'application/pdf',
       'application/msword',
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      'text/plain'
+      'text/plain',
+      'text/csv'
     ];
     
     if (!allowedTypes.includes(file.mimetype)) {
       return res.status(400).json({
         success: false,
-        message: 'Unsupported file format. Please upload PDF, DOC, DOCX, or TXT files.',
+        message: 'Unsupported file format. Please upload PDF, DOC, DOCX, TXT, or CSV files.',
         error: 'Invalid file type',
         fileName: file.originalname,
         receivedType: file.mimetype
@@ -238,7 +239,7 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
       errorMessage = 'File is too large. Maximum size is 100MB.';
       statusCode = 413;
     } else if (error.message?.includes('format') || error.message?.includes('type')) {
-      errorMessage = 'Unsupported file format. Please upload PDF, DOC, DOCX, or TXT files.';
+      errorMessage = 'Unsupported file format. Please upload PDF, DOC, DOCX, TXT, or CSV files.';
       statusCode = 400;
     }
     

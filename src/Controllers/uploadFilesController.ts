@@ -16,6 +16,7 @@ const ALLOWED_CONTENT_TYPES = new Set([
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   'text/calendar',
   'text/plain',
+  'text/csv',
 ]);
 
 const sanitizeFileName = (name: string): string => name.replace(/[^a-zA-Z0-9._-]/g, '_');
