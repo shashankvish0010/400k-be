@@ -35,10 +35,11 @@ export async function ocrPdfBuffer(pdf: Buffer, jobs = '2') {
       ...base,
       '-l', process.env.OCR_LANG || 'eng',
       '--force-ocr',        // Force OCR on all pages since we already checked word count
-      '--optimize', '1',
-      '--deskew',           // Add deskew to reduce processing overhead
+      '--optimize', '0',    // Disable optimization to avoid Ghostscript issues
       '--jobs', process.env.OCR_JOBS || jobs,
       '--sidecar', sidecar,
+      '--skip-text',        // Skip pages that already have text (faster)
+      '--tesseract-config', '--psm 6', // Use PSM 6 for uniform text blocks
       inPdf, outPdf
     ], { env, maxBuffer: 32 * 1024 * 1024 }); // Reduced from 64MB to 32MB
 

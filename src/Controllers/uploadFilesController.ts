@@ -17,6 +17,10 @@ const ALLOWED_CONTENT_TYPES = new Set([
   'text/calendar',
   'text/plain',
   'text/csv',
+  // Image file types
+  'image/tiff',
+  'image/jpeg',
+  'image/png',
 ]);
 
 const sanitizeFileName = (name: string): string => name.replace(/[^a-zA-Z0-9._-]/g, '_');
