@@ -77,12 +77,13 @@ export async function splitPdfIntoChunks(
       console.log(`✂️ Creating chunk ${chunkIndex + 1}/${numChunks}: pages ${startPage}-${endPage}`);
       
       // Use qpdf to extract pages (very low memory usage)
-      // qpdf --pages input.pdf startPage-endPage output.pdf
+      // qpdf --pages input.pdf startPage-endPage -- output.pdf
       await run(cmd, [
         ...base,
         '--pages',
         inputPath,
         `${startPage}-${endPage}`,
+        '--',
         outputPath
       ], {
         maxBuffer: 10 * 1024 * 1024 // 10MB buffer (small since qpdf is memory-efficient)
@@ -157,12 +158,13 @@ export async function mergePdfs(
     const { cmd, base } = await resolveQPDF();
     
     // Build qpdf merge command
-    // qpdf --empty --pages input1.pdf input2.pdf ... output.pdf
+    // qpdf --empty --pages input1.pdf input2.pdf ... -- output.pdf
     const args = [
       ...base,
       '--empty',
       '--pages',
       ...inputPaths,
+      '--',
       outputPath
     ];
     
