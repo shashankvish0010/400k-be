@@ -17,7 +17,7 @@ export const sqsClient = new SQSClient({
 });
 
 export interface IngestMessageBody {
-  type: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF';
+  type: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF' | 'PROCESS_MANY_PAGES_PDF';
   bucket: string;
   key: string;
   itemId?: string;
@@ -28,6 +28,8 @@ export interface IngestMessageBody {
   requiresOCR?: boolean;
   pagesPerChunk?: number;
   ocrJobs?: string;
+  // For page-based processing
+  pageCount?: number;
   // Retry mechanism
   retryCount?: number;
   maxRetries?: number;

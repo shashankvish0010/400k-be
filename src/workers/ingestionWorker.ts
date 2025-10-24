@@ -207,6 +207,11 @@ export class IngestionWorker {
         console.log('🔄 Processing large PDF message...');
         await this.processLargePdf(body);
       }
+      // Handle many pages PDF processing
+      else if (body.type === 'PROCESS_MANY_PAGES_PDF') {
+        console.log('🔄 Processing many pages PDF message...');
+        await this.processManyPagesPdf(body);
+      }
       else {
         console.log('⚠️ Skipping unknown message type:', body.type || 'unknown');
         await deleteMessage(receipt);
@@ -345,6 +350,98 @@ export class IngestionWorker {
           const item = await repo.findOne({ where: { id: itemId } });
           if (item) {
             item.errorMessage = `Large PDF processing failed after ${maxRetries} attempts: ${error.message}`;
+            await repo.save(item);
+          }
+        }
+        
+        // Don't throw error to avoid infinite retries
+        console.log(`🗑️ File ${key} removed from processing after ${maxRetries} failed attempts`);
+        return;
+      }
+    }
+  }
+
+  private async processManyPagesPdf(body: any): Promise<void> {
+    const { bucket, key, itemId, tenantId, createdByUserId, pagesPerChunk, ocrJobs, retryCount = 0, maxRetries = 3 } = body;
+    
+    console.log('🚀 Starting many pages PDF processing:', {
+      bucket,
+      key,
+      itemId,
+      pagesPerChunk,
+      ocrJobs,
+      retryCount,
+      maxRetries
+    });
+    
+    try {
+      const { processPdfWithManyPages } = await import('../services/pageBasedProcessor');
+      
+      const result = await processPdfWithManyPages({
+        bucket: bucket || BUCKET,
+        key,
+        itemId,
+        tenantId,
+        userId: createdByUserId,
+        pagesPerChunk: pagesPerChunk || 50,
+        ocrJobs: ocrJobs || '1'
+      });
+      
+      if (result.success) {
+        console.log(`✅ Many pages PDF processed successfully: ${result.totalChunks} chunks indexed`);
+        this.processingStats.totalChunks += result.totalChunks;
+        
+        // Update item status if itemId is provided
+        if (itemId) {
+          const repo = AppDataSource.getRepository(UploadItem);
+          const item = await repo.findOne({ where: { id: itemId } });
+          if (item) {
+            item.errorMessage = null;
+            await repo.save(item);
+          }
+        }
+      } else {
+        throw new Error(result.error || 'Many pages PDF processing failed');
+      }
+      
+    } catch (error: any) {
+      console.error('❌ Many pages PDF processing error:', error);
+      
+      // Check if we should retry
+      if (retryCount < maxRetries) {
+        const newRetryCount = retryCount + 1;
+        console.log(`🔄 Retrying many pages PDF processing (attempt ${newRetryCount}/${maxRetries}):`, {
+          key,
+          error: error.message
+        });
+        
+        // Re-queue the message with incremented retry count
+        const { enqueueIngest } = await import('../services/sqsService');
+        await enqueueIngest({
+          type: 'PROCESS_MANY_PAGES_PDF',
+          bucket,
+          key,
+          itemId,
+          tenantId,
+          createdByUserId,
+          pagesPerChunk,
+          ocrJobs,
+          retryCount: newRetryCount,
+          maxRetries
+        });
+        
+        console.log(`✅ Message re-queued for retry ${newRetryCount}/${maxRetries}`);
+        return; // Don't throw error, message will be retried
+      } else {
+        // Max retries exceeded, mark as failed
+        console.error(`❌ Max retries (${maxRetries}) exceeded for file: ${key}`);
+        
+        // Update item status if itemId is provided
+        if (itemId) {
+          const repo = AppDataSource.getRepository(UploadItem);
+          const item = await repo.findOne({ where: { id: itemId } });
+          if (item) {
+            item.errorMessage = `Many pages PDF processing failed after ${maxRetries} attempts: ${error.message}`;
             await repo.save(item);
           }
         }

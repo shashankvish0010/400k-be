@@ -100,7 +100,12 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     const fileSizeMB = fileSize ? Math.round(fileSize / 1024 / 1024) : 0;
     
     // Determine if this is a large file that needs special processing
+    // Use chunked processing for:
+    // 1. Files > 100MB (size-based)
+    // 2. Files that require OCR (user-specified)
+    // 3. PDFs with > 50 pages (page-based chunking)
     const isLargeFile = fileSizeMB > 100 || requiresOCR;
+    const needsChunkedProcessing = isLargeFile;
     
     console.log('📤 Triggering processing for uploaded file:', {
       objectKey,
@@ -109,9 +114,20 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
       requiresOCR
     });
     
+    // Determine processing type based on file characteristics
+    let processingType: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF' | 'PROCESS_MANY_PAGES_PDF' = 'INGEST_OBJECT';
+    
+    if (isLargeFile) {
+      processingType = 'PROCESS_LARGE_PDF';
+    } else if (contentType === 'application/pdf') {
+      // For PDFs, we'll check page count in the worker
+      // If > 50 pages, use PROCESS_MANY_PAGES_PDF
+      processingType = 'PROCESS_MANY_PAGES_PDF';
+    }
+    
     // Queue for processing
     await enqueueIngest({
-      type: isLargeFile ? 'PROCESS_LARGE_PDF' : 'INGEST_OBJECT',
+      type: processingType,
       bucket: process.env.AWS_S3_BUCKET as string,
       key: objectKey,
       contentType: 'application/pdf',
