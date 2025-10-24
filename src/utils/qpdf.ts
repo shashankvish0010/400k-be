@@ -1,0 +1,181 @@
+// utils/qpdf.ts - Low-memory PDF splitting utility
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const run = promisify(execFile);
+
+/**
+ * Check if qpdf is available
+ */
+async function resolveQPDF(): Promise<{ cmd: string; base: string[] }> {
+  try {
+    await run('qpdf', ['--version']);
+    return { cmd: 'qpdf', base: [] };
+  } catch {
+    throw new Error('qpdf not found on PATH. Please install qpdf.');
+  }
+}
+
+/**
+ * Get total page count of a PDF file
+ */
+export async function getPdfPageCount(pdfPath: string): Promise<number> {
+  try {
+    const { cmd, base } = await resolveQPDF();
+    const { stdout } = await run(cmd, [...base, '--show-npages', pdfPath]);
+    const pageCount = parseInt(stdout.trim(), 10);
+    console.log(`📄 PDF has ${pageCount} pages`);
+    return pageCount;
+  } catch (error) {
+    console.error('❌ Failed to get PDF page count:', error);
+    throw new Error(`Failed to get PDF page count: ${error}`);
+  }
+}
+
+/**
+ * Split a large PDF into smaller chunks using qpdf
+ * This uses qpdf's --pages option which is very memory-efficient
+ * 
+ * @param inputPath - Path to input PDF file
+ * @param outputDir - Directory to save split PDFs
+ * @param pagesPerChunk - Number of pages per chunk (default: 50)
+ * @returns Array of output file paths
+ */
+export async function splitPdfIntoChunks(
+  inputPath: string,
+  outputDir: string,
+  pagesPerChunk: number = 50
+): Promise<string[]> {
+  console.log(`📄 Splitting PDF into chunks of ${pagesPerChunk} pages...`);
+  
+  try {
+    const { cmd, base } = await resolveQPDF();
+    
+    // Get total page count
+    const totalPages = await getPdfPageCount(inputPath);
+    
+    if (totalPages === 0) {
+      throw new Error('PDF has no pages');
+    }
+    
+    // Calculate number of chunks
+    const numChunks = Math.ceil(totalPages / pagesPerChunk);
+    console.log(`📊 Splitting ${totalPages} pages into ${numChunks} chunks`);
+    
+    const outputPaths: string[] = [];
+    
+    // Split into chunks
+    for (let chunkIndex = 0; chunkIndex < numChunks; chunkIndex++) {
+      const startPage = chunkIndex * pagesPerChunk + 1;
+      const endPage = Math.min((chunkIndex + 1) * pagesPerChunk, totalPages);
+      
+      const outputPath = path.join(outputDir, `chunk_${chunkIndex + 1}_pages_${startPage}-${endPage}.pdf`);
+      
+      console.log(`✂️ Creating chunk ${chunkIndex + 1}/${numChunks}: pages ${startPage}-${endPage}`);
+      
+      // Use qpdf to extract pages (very low memory usage)
+      // qpdf --pages input.pdf startPage-endPage -- output.pdf
+      await run(cmd, [
+        ...base,
+        '--pages',
+        inputPath,
+        `${startPage}-${endPage}`,
+        '--',
+        outputPath
+      ], {
+        maxBuffer: 10 * 1024 * 1024 // 10MB buffer (small since qpdf is memory-efficient)
+      });
+      
+      console.log(`✅ Chunk ${chunkIndex + 1} created: ${outputPath}`);
+      outputPaths.push(outputPath);
+      
+      // Check memory usage
+      const memUsage = process.memoryUsage();
+      const rssMB = Math.round(memUsage.rss / 1024 / 1024);
+      console.log(`💾 Memory usage: ${rssMB}MB`);
+      
+      // If memory is getting high, force garbage collection
+      if (rssMB > 300 && global.gc) {
+        console.log('🧹 Running garbage collection...');
+        global.gc();
+      }
+    }
+    
+    console.log(`✅ PDF split into ${outputPaths.length} chunks`);
+    return outputPaths;
+    
+  } catch (error) {
+    console.error('❌ Failed to split PDF:', error);
+    throw new Error(`Failed to split PDF: ${error}`);
+  }
+}
+
+/**
+ * Split a PDF buffer into chunks
+ * This saves the buffer to a temp file first, then uses splitPdfIntoChunks
+ */
+export async function splitPdfBufferIntoChunks(
+  buffer: Buffer,
+  pagesPerChunk: number = 50
+): Promise<{ chunks: string[]; workdir: string }> {
+  const workdir = await fs.mkdtemp(path.join(os.tmpdir(), 'pdf-split-'));
+  const inputPath = path.join(workdir, 'input.pdf');
+  
+  try {
+    // Write buffer to temp file
+    console.log(`💾 Writing ${buffer.length} bytes to temp file...`);
+    await fs.writeFile(inputPath, buffer);
+    
+    // Split the PDF
+    const chunks = await splitPdfIntoChunks(inputPath, workdir, pagesPerChunk);
+    
+    return { chunks, workdir };
+  } catch (error) {
+    // Cleanup on error
+    try {
+      await fs.rm(workdir, { recursive: true, force: true });
+    } catch (cleanupError) {
+      console.warn('⚠️ Could not cleanup temp directory:', cleanupError);
+    }
+    throw error;
+  }
+}
+
+/**
+ * Merge multiple PDFs into one using qpdf
+ * Useful for reassembling processed chunks
+ */
+export async function mergePdfs(
+  inputPaths: string[],
+  outputPath: string
+): Promise<void> {
+  console.log(`🔗 Merging ${inputPaths.length} PDFs...`);
+  
+  try {
+    const { cmd, base } = await resolveQPDF();
+    
+    // Build qpdf merge command
+    // qpdf --empty --pages input1.pdf input2.pdf ... -- output.pdf
+    const args = [
+      ...base,
+      '--empty',
+      '--pages',
+      ...inputPaths,
+      '--',
+      outputPath
+    ];
+    
+    await run(cmd, args, {
+      maxBuffer: 20 * 1024 * 1024 // 20MB buffer
+    });
+    
+    console.log(`✅ PDFs merged successfully: ${outputPath}`);
+  } catch (error) {
+    console.error('❌ Failed to merge PDFs:', error);
+    throw new Error(`Failed to merge PDFs: ${error}`);
+  }
+}
+

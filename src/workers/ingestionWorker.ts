@@ -202,6 +202,11 @@ export class IngestionWorker {
         console.log('🔄 Processing custom ingest message...');
         await this.processObject(body);
       }
+      // Handle large PDF processing
+      else if (body.type === 'PROCESS_LARGE_PDF') {
+        console.log('🔄 Processing large PDF message...');
+        await this.processLargePdf(body);
+      }
       else {
         console.log('⚠️ Skipping unknown message type:', body.type || 'unknown');
         await deleteMessage(receipt);
@@ -256,6 +261,64 @@ export class IngestionWorker {
         });
         // Continue processing other records
       }
+    }
+  }
+
+  private async processLargePdf(body: any): Promise<void> {
+    const { bucket, key, itemId, tenantId, createdByUserId, pagesPerChunk, ocrJobs } = body;
+    
+    console.log('🚀 Starting large PDF processing:', {
+      bucket,
+      key,
+      itemId,
+      pagesPerChunk,
+      ocrJobs
+    });
+    
+    try {
+      const { processLargePdfWithOCR } = await import('../services/largeFileProcessor');
+      
+      const result = await processLargePdfWithOCR({
+        bucket: bucket || BUCKET,
+        key,
+        itemId,
+        tenantId,
+        userId: createdByUserId,
+        pagesPerChunk: pagesPerChunk || 50,
+        ocrJobs: ocrJobs || '1'
+      });
+      
+      if (result.success) {
+        console.log(`✅ Large PDF processed successfully: ${result.totalChunks} chunks indexed`);
+        this.processingStats.totalChunks += result.totalChunks;
+        
+        // Update item status if itemId is provided
+        if (itemId) {
+          const repo = AppDataSource.getRepository(UploadItem);
+          const item = await repo.findOne({ where: { id: itemId } });
+          if (item) {
+            item.errorMessage = null;
+            await repo.save(item);
+          }
+        }
+      } else {
+        throw new Error(result.error || 'Large PDF processing failed');
+      }
+      
+    } catch (error: any) {
+      console.error('❌ Large PDF processing error:', error);
+      
+      // Update item status if itemId is provided
+      if (itemId) {
+        const repo = AppDataSource.getRepository(UploadItem);
+        const item = await repo.findOne({ where: { id: itemId } });
+        if (item) {
+          item.errorMessage = error.message || 'Large PDF processing failed';
+          await repo.save(item);
+        }
+      }
+      
+      throw error;
     }
   }
 

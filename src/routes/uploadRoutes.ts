@@ -1,12 +1,149 @@
-import { Router } from 'express';
+import { Router, Request, Response } from 'express';
 import { initBatch, getBatch, requeueFailedItems, presignSingleItem, verifyItem } from '../Controllers/uploadFilesController';
+import { authenticateToken } from '../middleware/auth';
+import { getPresignedPutUrl } from '../services/s3Service';
+import { enqueueIngest } from '../services/sqsService';
+import { v4 as uuidv4 } from 'uuid';
 
 const router = Router();
+
+interface AuthenticatedRequest extends Request {
+  user?: {
+    tenantId?: string;
+    userId?: string;
+  };
+}
 
 router.post('/batch', initBatch);
 router.get('/batch/:batchId', getBatch);
 router.post('/batch/:batchId/requeue-failed', requeueFailedItems);
 router.post('/item/:itemId/presign', presignSingleItem);
 router.post('/item/:itemId/verify', verifyItem);
+
+// New: Direct S3 upload with presigned URL (for large files)
+router.post('/presigned-large', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { fileName, contentType, fileSize } = req.body;
+    
+    if (!fileName || !contentType) {
+      return res.status(400).json({
+        success: false,
+        message: 'fileName and contentType are required'
+      });
+    }
+    
+    // Validate file size (max 1GB for large files)
+    const MAX_LARGE_FILE_SIZE = 1024 * 1024 * 1024; // 1GB
+    if (fileSize && fileSize > MAX_LARGE_FILE_SIZE) {
+      return res.status(400).json({
+        success: false,
+        message: `File size exceeds maximum limit of ${MAX_LARGE_FILE_SIZE / (1024 * 1024 * 1024)}GB`
+      });
+    }
+    
+    // Validate content type (only PDFs for large file OCR)
+    if (contentType !== 'application/pdf') {
+      return res.status(400).json({
+        success: false,
+        message: 'Only PDF files are supported for large file processing'
+      });
+    }
+    
+    // Generate unique key for S3
+    const fileId = uuidv4();
+    const sanitizedFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const objectKey = `large-files/${fileId}-${sanitizedFileName}`;
+    
+    // Generate presigned URL for upload (15 minutes expiry)
+    const uploadUrl = await getPresignedPutUrl(objectKey, contentType, 900);
+    
+    console.log('✅ Generated presigned URL for large file:', {
+      fileId,
+      fileName,
+      objectKey,
+      contentType,
+      fileSize: fileSize ? `${Math.round(fileSize / 1024 / 1024)}MB` : 'unknown'
+    });
+    
+    res.json({
+      success: true,
+      data: {
+        uploadUrl,
+        objectKey,
+        fileId,
+        expiresIn: 900 // 15 minutes
+      }
+    });
+    
+  } catch (error: any) {
+    console.error('❌ Failed to generate presigned URL:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to generate upload URL',
+      error: error.message
+    });
+  }
+});
+
+// New: Trigger processing after direct S3 upload
+router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { objectKey, fileSize, requiresOCR } = req.body;
+    
+    if (!objectKey) {
+      return res.status(400).json({
+        success: false,
+        message: 'objectKey is required'
+      });
+    }
+    
+    const fileSizeMB = fileSize ? Math.round(fileSize / 1024 / 1024) : 0;
+    
+    // Determine if this is a large file that needs special processing
+    const isLargeFile = fileSizeMB > 100 || requiresOCR;
+    
+    console.log('📤 Triggering processing for uploaded file:', {
+      objectKey,
+      fileSizeMB,
+      isLargeFile,
+      requiresOCR
+    });
+    
+    // Queue for processing
+    await enqueueIngest({
+      type: isLargeFile ? 'PROCESS_LARGE_PDF' : 'INGEST_OBJECT',
+      bucket: process.env.AWS_S3_BUCKET as string,
+      key: objectKey,
+      contentType: 'application/pdf',
+      tenantId: req.user?.tenantId,
+      createdByUserId: req.user?.userId,
+      requiresOCR,
+      pagesPerChunk: 50, // Process 50 pages at a time
+      ocrJobs: '1' // Single thread for low memory
+    });
+    
+    console.log('✅ Processing queued successfully');
+    
+    res.json({
+      success: true,
+      message: isLargeFile 
+        ? 'Large file queued for processing. This may take several minutes.'
+        : 'File queued for processing',
+      data: {
+        objectKey,
+        processingType: isLargeFile ? 'large-pdf-ocr' : 'standard',
+        estimatedTime: isLargeFile ? `${Math.ceil(fileSizeMB / 10)} minutes` : '1-2 minutes'
+      }
+    });
+    
+  } catch (error: any) {
+    console.error('❌ Failed to trigger processing:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to trigger processing',
+      error: error.message
+    });
+  }
+});
 
 export default router; 

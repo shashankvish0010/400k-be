@@ -17,13 +17,17 @@ export const sqsClient = new SQSClient({
 });
 
 export interface IngestMessageBody {
-  type: 'INGEST_OBJECT';
+  type: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF';
   bucket: string;
   key: string;
   itemId?: string;
   contentType?: string;
   tenantId?: string;
   createdByUserId?: string | null;
+  // For large file processing
+  requiresOCR?: boolean;
+  pagesPerChunk?: number;
+  ocrJobs?: string;
 }
 
 export const enqueueIngest = async (msg: IngestMessageBody): Promise<void> => {
