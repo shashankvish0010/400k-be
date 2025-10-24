@@ -1,0 +1,237 @@
+// services/imageProcessor.ts - Process image files with GPT-4o vision
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { GetObjectCommand } from '@aws-sdk/client-s3';
+import { s3Client } from './s3Service';
+import { chunkWithLegalStructure } from './chunkService';
+import aiService from './aiService';
+import { indexChunk } from './searchService';
+import { v4 as uuidv4 } from 'uuid';
+import { optimizeMemory } from '../utils/memoryUtils';
+
+const BUCKET = process.env.AWS_S3_BUCKET as string;
+
+interface ImageProcessingOptions {
+  bucket?: string;
+  key: string;
+  itemId?: string;
+  tenantId?: string;
+  userId?: string;
+}
+
+interface ImageProcessingResult {
+  success: boolean;
+  totalChunks: number;
+  insights: string;
+  error?: string;
+}
+
+/**
+ * Download an image file from S3 to /tmp directory
+ */
+async function downloadImageFromS3(bucket: string, key: string, outputPath: string): Promise<void> {
+  console.log(`⬇️ Downloading image from S3: s3://${bucket}/${key}`);
+  
+  const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+  const bodyStream: any = getRes.Body;
+  
+  // Stream to file to avoid memory issues
+  const writeStream = await fs.open(outputPath, 'w');
+  
+  return new Promise((resolve, reject) => {
+    bodyStream.on('data', async (chunk: Buffer) => {
+      try {
+        await writeStream.write(chunk);
+      } catch (error) {
+        reject(error);
+      }
+    });
+    
+    bodyStream.on('error', (error: any) => {
+      writeStream.close();
+      reject(error);
+    });
+    
+    bodyStream.on('end', async () => {
+      await writeStream.close();
+      console.log(`✅ Image downloaded to: ${outputPath}`);
+      resolve();
+    });
+  });
+}
+
+/**
+ * Get image file extension and determine MIME type
+ */
+function getImageInfo(filePath: string): { extension: string; mimeType: string } {
+  const extension = path.extname(filePath).toLowerCase();
+  
+  const mimeTypes: Record<string, string> = {
+    '.tif': 'image/tiff',
+    '.tiff': 'image/tiff',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png'
+  };
+  
+  return {
+    extension,
+    mimeType: mimeTypes[extension] || 'image/jpeg'
+  };
+}
+
+/**
+ * Process an image file with GPT-4o vision analysis
+ */
+export async function processImageWithGPT4o(options: ImageProcessingOptions): Promise<ImageProcessingResult> {
+  const {
+    bucket = BUCKET,
+    key,
+    itemId,
+    tenantId,
+    userId
+  } = options;
+  
+  console.log('🖼️ Processing image with GPT-4o:', key);
+  
+  let tempFilePath: string | null = null;
+  
+  try {
+    // Step 1: Download image from S3
+    const fileExtension = path.extname(key).toLowerCase();
+    tempFilePath = `/tmp/image${fileExtension}`;
+    await downloadImageFromS3(bucket, key, tempFilePath);
+    
+    // Check file size
+    const stats = await fs.stat(tempFilePath);
+    const fileSizeMB = Math.round(stats.size / 1024 / 1024);
+    console.log(`📊 Image size: ${fileSizeMB}MB`);
+    
+    // Step 2: Read image file as base64
+    const imageBuffer = await fs.readFile(tempFilePath);
+    const base64Image = imageBuffer.toString('base64');
+    
+    // Get image info
+    const { mimeType } = getImageInfo(tempFilePath);
+    
+    // Step 3: Analyze image with GPT-4o vision
+    console.log('🤖 Analyzing image with GPT-4o...');
+    
+    const insights = await aiService.analyzeImage({
+      image: base64Image,
+      mimeType: mimeType,
+      prompt: `Analyze this image and provide detailed insights. Focus on:
+1. Text content (if any) - extract all readable text
+2. Visual elements - describe what you see
+3. Document type - is this a scanned document, photo, diagram, etc.?
+4. Key information - important details, numbers, dates, names
+5. Context - what this image appears to be about
+
+Provide a comprehensive analysis that would be useful for search and retrieval.`
+    });
+    
+    console.log(`📝 GPT-4o analysis: ${insights.length} characters`);
+    
+    if (!insights || insights.trim().length === 0) {
+      throw new Error('No insights generated from image analysis');
+    }
+    
+    // Step 4: Chunk the insights for indexing
+    console.log('✂️ Chunking insights for indexing...');
+    const textChunks = chunkWithLegalStructure(insights, { chunkSize: 2000, overlap: 200 });
+    console.log(`📦 Created ${textChunks.length} chunks for indexing`);
+    
+    // Step 5: Generate embeddings and index
+    console.log('🧠 Generating embeddings and indexing...');
+    
+    // Process embeddings in batches to avoid memory issues
+    const EMBEDDING_BATCH_SIZE = 10;
+    let indexedCount = 0;
+    
+    for (let i = 0; i < textChunks.length; i += EMBEDDING_BATCH_SIZE) {
+      const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textChunks.length);
+      const batch = textChunks.slice(i, batchEnd);
+      
+      try {
+        // Generate embeddings for this batch
+        const batchTexts = batch.map(c => c.text);
+        const embedRes = await aiService.embed(batchTexts);
+        const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
+        const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+        
+        // Get S3 download URL
+        const { getS3DownloadUrl } = await import('./s3Service');
+        const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
+        
+        // Index each chunk
+        const now = new Date().toISOString();
+        for (let j = 0; j < batch.length; j++) {
+          const chunkData = batch[j];
+          const chunk_id = uuidv4();
+          
+          await indexChunk({
+            chunk_id,
+            doc_id: itemId || key,
+            s3_url: s3Url,
+            s3_key: key,
+            text: chunkData.text,
+            page_start: chunkData.startIndex,
+            page_end: chunkData.endIndex,
+            page_number: chunkData.pageNumber,
+            section_title: chunkData.sectionTitle,
+            clause_number: chunkData.clauseNumber,
+            source_context: chunkData.sourceContext,
+            start_index: chunkData.startIndex,
+            end_index: chunkData.endIndex,
+            knn_vector: vectors[j],
+            model_version: String(modelVersion || ''),
+            created_at: now,
+          });
+          
+          indexedCount++;
+        }
+        
+        // Free memory after each batch
+        optimizeMemory();
+        
+      } catch (batchError) {
+        console.error(`❌ Failed to process batch ${Math.floor(i / EMBEDDING_BATCH_SIZE) + 1}:`, batchError);
+        throw batchError;
+      }
+    }
+    
+    console.log(`✅ Indexed: ${indexedCount} chunks`);
+    
+    // Step 6: Cleanup
+    if (tempFilePath) {
+      await fs.unlink(tempFilePath);
+    }
+    
+    console.log('🎉 Image processing completed!');
+    
+    return {
+      success: true,
+      totalChunks: textChunks.length,
+      insights: insights
+    };
+    
+  } catch (error: any) {
+    console.error('❌ Image processing failed:', error);
+    
+    // Cleanup on error
+    try {
+      if (tempFilePath) {
+        await fs.unlink(tempFilePath);
+      }
+    } catch (cleanupError) {
+      console.warn('⚠️ Could not cleanup temp files:', cleanupError);
+    }
+    
+    return {
+      success: false,
+      totalChunks: 0,
+      insights: '',
+      error: error.message
+    };
+  }
+}

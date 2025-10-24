@@ -95,7 +95,14 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     const fileSizeMB = fileSize ? Math.round(fileSize / 1024 / 1024) : 0;
     
     // Determine content type from file extension if not provided
-    const detectedContentType = contentType || (objectKey.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream');
+    const detectedContentType = contentType || (() => {
+      const ext = objectKey.toLowerCase();
+      if (ext.endsWith('.pdf')) return 'application/pdf';
+      if (ext.endsWith('.tif') || ext.endsWith('.tiff')) return 'image/tiff';
+      if (ext.endsWith('.jpg') || ext.endsWith('.jpeg')) return 'image/jpeg';
+      if (ext.endsWith('.png')) return 'image/png';
+      return 'application/octet-stream';
+    })();
     
     // Determine if this is a large file that needs special processing
     // Use chunked processing for:
@@ -103,14 +110,17 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     // 2. Files that require OCR (user-specified)
     // 3. PDFs with > 50 pages (page-based chunking)
     const isLargeFile = fileSizeMB > 100 || requiresOCR;
+    const isImageFile = detectedContentType.startsWith('image/');
     const needsChunkedProcessing = isLargeFile;
     
     console.log(`📤 Processing: ${fileSizeMB}MB, OCR: ${requiresOCR}`);
     
     // Determine processing type based on file characteristics
-    let processingType: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF' | 'PROCESS_MANY_PAGES_PDF' = 'INGEST_OBJECT';
+    let processingType: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF' | 'PROCESS_MANY_PAGES_PDF' | 'PROCESS_IMAGE' = 'INGEST_OBJECT';
     
-    if (isLargeFile) {
+    if (isImageFile) {
+      processingType = 'PROCESS_IMAGE';
+    } else if (isLargeFile) {
       processingType = 'PROCESS_LARGE_PDF';
     } else if (detectedContentType === 'application/pdf') {
       // For PDFs, we'll check page count in the worker
@@ -129,6 +139,7 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
       requiresOCR,
       pagesPerChunk: 50, // Process 50 pages at a time
       ocrJobs: '1', // Single thread for low memory
+      imageType: isImageFile ? detectedContentType : undefined,
       retryCount: 0, // Start with 0 retries
       maxRetries: 3 // Maximum 3 attempts
     });

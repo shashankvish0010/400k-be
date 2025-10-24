@@ -26,6 +26,15 @@ export interface EmbeddingResult {
   dimensions: number;
 }
 
+export interface ImageAnalysisOptions {
+  image: string; // base64 encoded image
+  mimeType: string;
+  prompt: string;
+  model?: string;
+  temperature?: number;
+  maxTokens?: number;
+}
+
 export interface ChatResponse {
   text: string;
   model: string;
@@ -1027,6 +1036,74 @@ When you have document context available:
 
     // Generate streaming response with RAG
     return this.streamWithRag(userInput, ragContext, chatOptions);
+  }
+
+  /**
+   * Analyze an image using GPT-4o vision
+   */
+  async analyzeImage(options: ImageAnalysisOptions): Promise<string> {
+    const {
+      image,
+      mimeType,
+      prompt,
+      model = 'gpt-4o',
+      temperature = 0.1,
+      maxTokens = 4000
+    } = options;
+
+    try {
+      console.log('🤖 Analyzing image with GPT-4o...');
+      
+      // Use OpenAI API for image analysis
+      const response = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${process.env.OPENAI_API_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: model,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: prompt
+                },
+                {
+                  type: 'image_url',
+                  image_url: {
+                    url: `data:${mimeType};base64,${image}`
+                  }
+                }
+              ]
+            }
+          ],
+          temperature: temperature,
+          max_tokens: maxTokens
+        })
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json();
+        throw new Error(`OpenAI API error: ${errorData.error?.message || 'Unknown error'}`);
+      }
+
+      const data = await response.json();
+      const analysis = data.choices[0]?.message?.content;
+
+      if (!analysis) {
+        throw new Error('No analysis returned from GPT-4o');
+      }
+
+      console.log(`✅ Image analysis completed: ${analysis.length} characters`);
+      return analysis;
+
+    } catch (error: any) {
+      console.error('❌ Image analysis failed:', error);
+      throw new Error(`Image analysis failed: ${error.message}`);
+    }
   }
 
 }
