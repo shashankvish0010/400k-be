@@ -173,13 +173,13 @@ export async function splitPdfIntoChunks(
           maxBuffer: 10 * 1024 * 1024 // 10MB buffer (small since qpdf is memory-efficient)
         });
       } catch (qpdfError: any) {
-        // If qpdf fails due to corrupted streams, try with --ignore-errors flag
-        console.warn(`⚠️ qpdf failed for chunk ${chunkIndex + 1}, trying with --ignore-errors:`, qpdfError.message);
+        // If qpdf fails due to corrupted streams, try with --warning-exit-0 flag
+        console.warn(`⚠️ qpdf failed for chunk ${chunkIndex + 1}, trying with --warning-exit-0:`, qpdfError.message);
         
         try {
           await run(cmd, [
             ...base,
-            '--ignore-errors',
+            '--warning-exit-0',
             inputPath,
             outputPath,
             '--pages',
@@ -189,10 +189,10 @@ export async function splitPdfIntoChunks(
           ], {
             maxBuffer: 10 * 1024 * 1024
           });
-          console.log(`✅ Chunk ${chunkIndex + 1} created with --ignore-errors`);
-        } catch (ignoreError: any) {
-          // If even --ignore-errors fails, try to create a minimal PDF
-          console.warn(`⚠️ qpdf --ignore-errors also failed for chunk ${chunkIndex + 1}, creating empty chunk:`, ignoreError.message);
+          console.log(`✅ Chunk ${chunkIndex + 1} created with warnings`);
+        } catch (warningError: any) {
+          // If even --warning-exit-0 fails, create an empty PDF as fallback
+          console.warn(`⚠️ qpdf with --warning-exit-0 also failed for chunk ${chunkIndex + 1}, creating empty chunk:`, warningError.message);
           
           // Create an empty PDF as fallback
           await createEmptyPdf(outputPath);
