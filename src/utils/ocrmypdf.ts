@@ -13,6 +13,29 @@ async function resolveOCRM() {
   throw new Error('ocrmypdf not found on PATH');
 }
 
+/**
+ * Check if a PDF already has extractable text
+ */
+async function checkPdfHasText(pdfPath: string): Promise<boolean> {
+  try {
+    // Use pdf-parse to check if text is already present
+    const pdfParse = require('pdf-parse');
+    const pdfBuffer = await fs.readFile(pdfPath);
+    const data = await pdfParse(pdfBuffer);
+    const text = data.text.trim();
+    
+    // Consider PDF to have text if it has more than 50 words
+    const wordCount = text.split(/\s+/).filter((word: string) => word.length > 0).length;
+    const hasText = wordCount > 50;
+    
+    console.log(`📊 PDF text check: ${wordCount} words, hasText: ${hasText}`);
+    return hasText;
+  } catch (error) {
+    console.warn('⚠️ Could not check PDF text, assuming no text:', error);
+    return false; // If we can't check, assume no text and proceed with OCR
+  }
+}
+
 export async function ocrPdfBuffer(pdf: Buffer, jobs = '2') {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'ocr-'));
   const inPdf = path.join(tmp, 'in.pdf');
@@ -31,17 +54,31 @@ export async function ocrPdfBuffer(pdf: Buffer, jobs = '2') {
       OMP_THREAD_LIMIT: process.env.OMP_THREAD_LIMIT || '1',
     };
 
-    await run(cmd, [
-      ...base,
-      '-l', process.env.OCR_LANG || 'eng',
-      '--force-ocr',        // Force OCR on all pages since we already checked word count
-      '--optimize', '0',    // Disable optimization to avoid Ghostscript issues
-      '--jobs', process.env.OCR_JOBS || jobs,
-      '--sidecar', sidecar,
-      '--skip-text',        // Skip pages that already have text (faster)
-      '--tesseract-config', '--psm 6', // Use PSM 6 for uniform text blocks
-      inPdf, outPdf
-    ], { env, maxBuffer: 32 * 1024 * 1024 }); // Reduced from 64MB to 32MB
+    // First, check if the PDF already has text
+    const hasText = await checkPdfHasText(inPdf);
+    
+    if (hasText) {
+      console.log('📄 PDF already has text, extracting without OCR');
+      // Extract text directly without OCR
+      await run(cmd, [
+        ...base,
+        '--sidecar', sidecar,
+        inPdf, outPdf
+      ], { env, maxBuffer: 32 * 1024 * 1024 });
+    } else {
+      console.log('📄 PDF has no text, performing OCR');
+      // Perform OCR only if no text is present
+      await run(cmd, [
+        ...base,
+        '-l', process.env.OCR_LANG || 'eng',
+        '--force-ocr',        // Force OCR on all pages
+        '--optimize', '0',    // Disable optimization to avoid Ghostscript issues
+        '--jobs', process.env.OCR_JOBS || jobs,
+        '--sidecar', sidecar,
+        '--tesseract-config', '--psm 6', // Use PSM 6 for uniform text blocks
+        inPdf, outPdf
+      ], { env, maxBuffer: 32 * 1024 * 1024 });
+    }
 
     const text = await fs.readFile(sidecar, 'utf8');
     return { text, outPdfPath: outPdf, workdir: tmp };
