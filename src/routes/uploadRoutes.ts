@@ -88,7 +88,7 @@ router.post('/presigned-large', authenticateToken, async (req: AuthenticatedRequ
 // New: Trigger processing after direct S3 upload
 router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { objectKey, fileSize, requiresOCR } = req.body;
+    const { objectKey, fileSize, requiresOCR, contentType } = req.body;
     
     if (!objectKey) {
       return res.status(400).json({
@@ -98,6 +98,9 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     }
     
     const fileSizeMB = fileSize ? Math.round(fileSize / 1024 / 1024) : 0;
+    
+    // Determine content type from file extension if not provided
+    const detectedContentType = contentType || (objectKey.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream');
     
     // Determine if this is a large file that needs special processing
     // Use chunked processing for:
@@ -119,7 +122,7 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     
     if (isLargeFile) {
       processingType = 'PROCESS_LARGE_PDF';
-    } else if (contentType === 'application/pdf') {
+    } else if (detectedContentType === 'application/pdf') {
       // For PDFs, we'll check page count in the worker
       // If > 50 pages, use PROCESS_MANY_PAGES_PDF
       processingType = 'PROCESS_MANY_PAGES_PDF';
@@ -130,7 +133,7 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
       type: processingType,
       bucket: process.env.AWS_S3_BUCKET as string,
       key: objectKey,
-      contentType: 'application/pdf',
+      contentType: detectedContentType,
       tenantId: req.user?.tenantId,
       createdByUserId: req.user?.userId,
       requiresOCR,
