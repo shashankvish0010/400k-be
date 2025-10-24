@@ -28,6 +28,9 @@ export interface IngestMessageBody {
   requiresOCR?: boolean;
   pagesPerChunk?: number;
   ocrJobs?: string;
+  // Retry mechanism
+  retryCount?: number;
+  maxRetries?: number;
 }
 
 export const enqueueIngest = async (msg: IngestMessageBody): Promise<void> => {

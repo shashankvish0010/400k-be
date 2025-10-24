@@ -119,7 +119,9 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
       createdByUserId: req.user?.userId,
       requiresOCR,
       pagesPerChunk: 50, // Process 50 pages at a time
-      ocrJobs: '1' // Single thread for low memory
+      ocrJobs: '1', // Single thread for low memory
+      retryCount: 0, // Start with 0 retries
+      maxRetries: 3 // Maximum 3 attempts
     });
     
     console.log('✅ Processing queued successfully');

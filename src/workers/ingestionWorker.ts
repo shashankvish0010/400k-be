@@ -265,14 +265,16 @@ export class IngestionWorker {
   }
 
   private async processLargePdf(body: any): Promise<void> {
-    const { bucket, key, itemId, tenantId, createdByUserId, pagesPerChunk, ocrJobs } = body;
+    const { bucket, key, itemId, tenantId, createdByUserId, pagesPerChunk, ocrJobs, retryCount = 0, maxRetries = 3 } = body;
     
     console.log('🚀 Starting large PDF processing:', {
       bucket,
       key,
       itemId,
       pagesPerChunk,
-      ocrJobs
+      ocrJobs,
+      retryCount,
+      maxRetries
     });
     
     try {
@@ -308,31 +310,71 @@ export class IngestionWorker {
     } catch (error: any) {
       console.error('❌ Large PDF processing error:', error);
       
-      // Update item status if itemId is provided
-      if (itemId) {
-        const repo = AppDataSource.getRepository(UploadItem);
-        const item = await repo.findOne({ where: { id: itemId } });
-        if (item) {
-          item.errorMessage = error.message || 'Large PDF processing failed';
-          await repo.save(item);
+      // Check if we should retry
+      if (retryCount < maxRetries) {
+        const newRetryCount = retryCount + 1;
+        console.log(`🔄 Retrying large PDF processing (attempt ${newRetryCount}/${maxRetries}):`, {
+          key,
+          error: error.message
+        });
+        
+        // Re-queue the message with incremented retry count
+        const { enqueueIngest } = await import('../services/sqsService');
+        await enqueueIngest({
+          type: 'PROCESS_LARGE_PDF',
+          bucket,
+          key,
+          itemId,
+          tenantId,
+          createdByUserId,
+          pagesPerChunk,
+          ocrJobs,
+          retryCount: newRetryCount,
+          maxRetries
+        });
+        
+        console.log(`✅ Message re-queued for retry ${newRetryCount}/${maxRetries}`);
+        return; // Don't throw error, message will be retried
+      } else {
+        // Max retries exceeded, mark as failed
+        console.error(`❌ Max retries (${maxRetries}) exceeded for file: ${key}`);
+        
+        // Update item status if itemId is provided
+        if (itemId) {
+          const repo = AppDataSource.getRepository(UploadItem);
+          const item = await repo.findOne({ where: { id: itemId } });
+          if (item) {
+            item.errorMessage = `Large PDF processing failed after ${maxRetries} attempts: ${error.message}`;
+            await repo.save(item);
+          }
         }
+        
+        // Don't throw error to avoid infinite retries
+        console.log(`🗑️ File ${key} removed from processing after ${maxRetries} failed attempts`);
+        return;
       }
-      
-      throw error;
     }
   }
 
   private async processObject(body: any): Promise<void> {
-    const { bucket, key, itemId, contentType } = body as { bucket: string; key: string; itemId?: string; contentType?: string };
+    const { bucket, key, itemId, contentType, retryCount = 0, maxRetries = 3 } = body as { 
+      bucket: string; 
+      key: string; 
+      itemId?: string; 
+      contentType?: string;
+      retryCount?: number;
+      maxRetries?: number;
+    };
     
-    // Memory check before processing
-    const memUsage = process.memoryUsage();
-    const rssMB = Math.round(memUsage.rss / 1024 / 1024);
-    
-    if (rssMB > 400) {
-      console.warn(`⚠️ Memory ${rssMB}MB, deferring processing`);
-      throw new Error('Memory threshold exceeded');
-    }
+    try {
+      // Memory check before processing
+      const memUsage = process.memoryUsage();
+      const rssMB = Math.round(memUsage.rss / 1024 / 1024);
+      
+      if (rssMB > 400) {
+        console.warn(`⚠️ Memory ${rssMB}MB, deferring processing`);
+        throw new Error('Memory threshold exceeded');
+      }
     
     console.log(`📊 Starting processing with ${rssMB}MB memory used`);
     console.log('📄 Processing document:', {
@@ -539,10 +581,55 @@ export class IngestionWorker {
       }
     }
 
-    // Optimize memory after processing
-    optimizeMemory();
-    
-    console.log('🎉 Document processing completed successfully');
+      // Optimize memory after processing
+      optimizeMemory();
+      
+      console.log('🎉 Document processing completed successfully');
+      
+    } catch (error: any) {
+      console.error('❌ Document processing error:', error);
+      
+      // Check if we should retry
+      if (retryCount < maxRetries) {
+        const newRetryCount = retryCount + 1;
+        console.log(`🔄 Retrying document processing (attempt ${newRetryCount}/${maxRetries}):`, {
+          key,
+          error: error.message
+        });
+        
+        // Re-queue the message with incremented retry count
+        const { enqueueIngest } = await import('../services/sqsService');
+        await enqueueIngest({
+          type: 'INGEST_OBJECT',
+          bucket,
+          key,
+          itemId,
+          contentType,
+          retryCount: newRetryCount,
+          maxRetries
+        });
+        
+        console.log(`✅ Message re-queued for retry ${newRetryCount}/${maxRetries}`);
+        return; // Don't throw error, message will be retried
+      } else {
+        // Max retries exceeded, mark as failed
+        console.error(`❌ Max retries (${maxRetries}) exceeded for file: ${key}`);
+        
+        // Update item status if itemId is provided
+        if (itemId) {
+          const repo = AppDataSource.getRepository(UploadItem);
+          const item = await repo.findOne({ where: { id: itemId } });
+          if (item) {
+            item.errorMessage = `Document processing failed after ${maxRetries} attempts: ${error.message}`;
+            await repo.save(item);
+          }
+        }
+        
+        // Don't throw error to avoid infinite retries
+        console.log(`🗑️ File ${key} removed from processing after ${maxRetries} failed attempts`);
+        return;
+      }
+    }
   }
 
   private logStats() {
