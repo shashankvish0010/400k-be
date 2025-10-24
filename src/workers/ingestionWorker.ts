@@ -74,7 +74,7 @@ export class IngestionWorker {
     if (this.running) return;
     // Note: Indices should be created during deployment, not at worker startup
     this.running = true;
-    console.log(`🧵 IngestionWorker started with ${MAX_CONCURRENT_PROCESSING} concurrent processors`);
+    console.log(`🧵 Worker started (${MAX_CONCURRENT_PROCESSING} concurrent)`);
     this.loopPromise = this.loop();
   }
 
@@ -103,7 +103,7 @@ export class IngestionWorker {
     let pollCount = 0;
     let consecutiveEmptyPolls = 0;
 
-    console.log('🔄 Starting SQS ingestion worker loop...');
+    // console.log('🔄 Starting SQS ingestion worker loop...');
 
     while (this.running) {
       try {
@@ -112,14 +112,14 @@ export class IngestionWorker {
         // Reset poll count periodically to prevent memory issues
         if (pollCount >= RESET_POLL_COUNT) {
           pollCount = 1;
-          console.log('🔄 Poll count reset to prevent memory accumulation');
+          // console.log('🔄 Poll count reset to prevent memory accumulation');
         }
 
         // Only log every 100 polls or when processing messages
         const shouldLogPoll = pollCount % 100 === 0;
-        if (shouldLogPoll) {
-          console.log(`🔄 Poll attempt #${pollCount} - ${new Date().toISOString()}`);
-        }
+        // if (shouldLogPoll) {
+        //   console.log(`🔄 Poll attempt #${pollCount} - ${new Date().toISOString()}`);
+        // }
 
         // Fetch more messages for parallel processing
         const messages = await receiveIngest(MAX_SQS_MESSAGES, 20);
@@ -134,9 +134,9 @@ export class IngestionWorker {
             waitTime = Math.min(MAX_BACKOFF_WAIT_MS, 1000 * Math.pow(1.5, consecutiveEmptyPolls - MAX_CONSECUTIVE_EMPTY_POLLS));
           }
 
-          if (shouldLogPoll || consecutiveEmptyPolls % 10 === 0) {
-            console.log(`⏳ No messages available (${consecutiveEmptyPolls} consecutive empty polls), waiting ${waitTime}ms...`);
-          }
+          // if (shouldLogPoll || consecutiveEmptyPolls % 10 === 0) {
+          //   console.log(`⏳ No messages available (${consecutiveEmptyPolls} consecutive empty polls), waiting ${waitTime}ms...`);
+          // }
 
           await sleep(waitTime);
           continue;
@@ -145,7 +145,7 @@ export class IngestionWorker {
         // Reset consecutive empty polls counter when we get messages
         consecutiveEmptyPolls = 0;
 
-        console.log(`📦 Processing ${messages.length} message(s) in parallel...`);
+        console.log(`📦 Processing ${messages.length} messages`);
         
         // Process messages in parallel with controlled concurrency
         const processingPromises = messages.map(message => 
@@ -159,7 +159,7 @@ export class IngestionWorker {
         const successful = results.filter(r => r.status === 'fulfilled').length;
         const failed = results.filter(r => r.status === 'rejected').length;
         
-        console.log(`✅ Batch completed: ${successful} successful, ${failed} failed`);
+        console.log(`✅ Batch: ${successful} success, ${failed} failed`);
         
         // Update stats
         this.processingStats.totalProcessed += successful;

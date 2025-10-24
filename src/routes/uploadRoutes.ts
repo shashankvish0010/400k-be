@@ -57,13 +57,8 @@ router.post('/presigned-large', authenticateToken, async (req: AuthenticatedRequ
     // Generate presigned URL for upload (15 minutes expiry)
     const uploadUrl = await getPresignedPutUrl(objectKey, contentType, 900);
     
-    console.log('✅ Generated presigned URL for large file:', {
-      fileId,
-      fileName,
-      objectKey,
-      contentType,
-      fileSize: fileSize ? `${Math.round(fileSize / 1024 / 1024)}MB` : 'unknown'
-    });
+    const fileSizeMB = fileSize ? Math.round(fileSize / 1024 / 1024) : 0;
+    console.log(`✅ Presigned URL: ${fileSizeMB}MB, ${contentType}`);
     
     return res.json({
       success: true,
@@ -110,12 +105,7 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     const isLargeFile = fileSizeMB > 100 || requiresOCR;
     const needsChunkedProcessing = isLargeFile;
     
-    console.log('📤 Triggering processing for uploaded file:', {
-      objectKey,
-      fileSizeMB,
-      isLargeFile,
-      requiresOCR
-    });
+    console.log(`📤 Processing: ${fileSizeMB}MB, OCR: ${requiresOCR}`);
     
     // Determine processing type based on file characteristics
     let processingType: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF' | 'PROCESS_MANY_PAGES_PDF' = 'INGEST_OBJECT';
@@ -143,7 +133,7 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
       maxRetries: 3 // Maximum 3 attempts
     });
     
-    console.log('✅ Processing queued successfully');
+    console.log('✅ Queued successfully');
     
     return res.json({
       success: true,

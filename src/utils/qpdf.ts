@@ -27,7 +27,7 @@ export async function getPdfPageCount(pdfPath: string): Promise<number> {
     const { cmd, base } = await resolveQPDF();
     const { stdout } = await run(cmd, [...base, '--show-npages', pdfPath]);
     const pageCount = parseInt(stdout.trim(), 10);
-    console.log(`📄 PDF has ${pageCount} pages`);
+    // console.log(`📄 PDF has ${pageCount} pages`);
     return pageCount;
   } catch (error) {
     console.error('❌ Failed to get PDF page count:', error);
@@ -49,7 +49,7 @@ export async function splitPdfIntoChunks(
   outputDir: string,
   pagesPerChunk: number = 50
 ): Promise<string[]> {
-  console.log(`📄 Splitting PDF into chunks of ${pagesPerChunk} pages...`);
+  // console.log(`📄 Splitting PDF into chunks of ${pagesPerChunk} pages...`);
   
   try {
     const { cmd, base } = await resolveQPDF();
@@ -63,7 +63,7 @@ export async function splitPdfIntoChunks(
     
     // Calculate number of chunks
     const numChunks = Math.ceil(totalPages / pagesPerChunk);
-    console.log(`📊 Splitting ${totalPages} pages into ${numChunks} chunks`);
+    console.log(`📊 ${totalPages} pages → ${numChunks} chunks`);
     
     const outputPaths: string[] = [];
     
@@ -74,7 +74,7 @@ export async function splitPdfIntoChunks(
       
       const outputPath = path.join(outputDir, `chunk_${chunkIndex + 1}_pages_${startPage}-${endPage}.pdf`);
       
-      console.log(`✂️ Creating chunk ${chunkIndex + 1}/${numChunks}: pages ${startPage}-${endPage}`);
+      // console.log(`✂️ Creating chunk ${chunkIndex + 1}/${numChunks}: pages ${startPage}-${endPage}`);
       
       // Use qpdf to extract pages (very low memory usage)
       // qpdf input.pdf output.pdf --pages input.pdf startPage-endPage --
@@ -90,17 +90,17 @@ export async function splitPdfIntoChunks(
         maxBuffer: 10 * 1024 * 1024 // 10MB buffer (small since qpdf is memory-efficient)
       });
       
-      console.log(`✅ Chunk ${chunkIndex + 1} created: ${outputPath}`);
+      // console.log(`✅ Chunk ${chunkIndex + 1} created: ${outputPath}`);
       outputPaths.push(outputPath);
       
       // Check memory usage
       const memUsage = process.memoryUsage();
       const rssMB = Math.round(memUsage.rss / 1024 / 1024);
-      console.log(`💾 Memory usage: ${rssMB}MB`);
+      // console.log(`💾 Memory usage: ${rssMB}MB`);
       
       // If memory is getting high, force garbage collection
       if (rssMB > 300 && global.gc) {
-        console.log('🧹 Running garbage collection...');
+        // console.log('🧹 Running garbage collection...');
         global.gc();
       }
     }
@@ -127,7 +127,7 @@ export async function splitPdfBufferIntoChunks(
   
   try {
     // Write buffer to temp file
-    console.log(`💾 Writing ${buffer.length} bytes to temp file...`);
+    // console.log(`💾 Writing ${buffer.length} bytes to temp file...`);
     await fs.writeFile(inputPath, buffer);
     
     // Split the PDF
@@ -153,7 +153,7 @@ export async function mergePdfs(
   inputPaths: string[],
   outputPath: string
 ): Promise<void> {
-  console.log(`🔗 Merging ${inputPaths.length} PDFs...`);
+  // console.log(`🔗 Merging ${inputPaths.length} PDFs...`);
   
   try {
     const { cmd, base } = await resolveQPDF();
@@ -173,7 +173,7 @@ export async function mergePdfs(
       maxBuffer: 20 * 1024 * 1024 // 20MB buffer
     });
     
-    console.log(`✅ PDFs merged successfully: ${outputPath}`);
+    // console.log(`✅ PDFs merged successfully: ${outputPath}`);
   } catch (error) {
     console.error('❌ Failed to merge PDFs:', error);
     throw new Error(`Failed to merge PDFs: ${error}`);

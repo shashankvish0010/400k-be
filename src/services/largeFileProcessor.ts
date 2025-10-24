@@ -35,7 +35,7 @@ interface ProcessingResult {
  * This avoids loading the entire file into memory
  */
 async function downloadFromS3ToFile(bucket: string, key: string, outputPath: string): Promise<void> {
-  console.log(`⬇️ Downloading from S3: s3://${bucket}/${key}`);
+  // console.log(`⬇️ Downloading from S3: s3://${bucket}/${key}`);
   
   const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
   const bodyStream: any = getRes.Body;
@@ -59,7 +59,7 @@ async function downloadFromS3ToFile(bucket: string, key: string, outputPath: str
     
     bodyStream.on('end', async () => {
       await writeStream.close();
-      console.log(`✅ Downloaded to: ${outputPath}`);
+      // console.log(`✅ Downloaded to: ${outputPath}`);
       resolve();
     });
   });
@@ -80,35 +80,21 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
     ocrJobs = '1' // Single thread for low memory usage
   } = options;
   
-  console.log('🚀 Starting large file processing:', {
-    bucket,
-    key,
-    itemId,
-    pagesPerChunk,
-    ocrJobs
-  });
+  console.log('🚀 Processing large PDF:', key);
   
   let workdir: string | null = null;
   let inputFilePath: string | null = null;
   
   try {
     // Step 1: Download file from S3 to /tmp/in.pdf
-    console.log('📥 Step 1: Downloading file from S3...');
     inputFilePath = '/tmp/in.pdf';
     await downloadFromS3ToFile(bucket, key, inputFilePath);
     
     // Check file size
     const stats = await fs.stat(inputFilePath);
     const fileSizeMB = Math.round(stats.size / 1024 / 1024);
-    console.log(`📊 File size: ${fileSizeMB}MB`);
-    
-    // Check memory before proceeding
-    const memBefore = process.memoryUsage();
-    const rssMB = Math.round(memBefore.rss / 1024 / 1024);
-    console.log(`💾 Memory usage before processing: ${rssMB}MB`);
     
     // Step 2: Split PDF into smaller chunks
-    console.log('✂️ Step 2: Splitting PDF into chunks...');
     const pdfBuffer = await fs.readFile(inputFilePath);
     const { chunks, workdir: splitWorkdir } = await splitPdfBufferIntoChunks(pdfBuffer, pagesPerChunk);
     workdir = splitWorkdir;
@@ -116,33 +102,23 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
     // Free memory after splitting
     optimizeMemory();
     
-    console.log(`✅ PDF split into ${chunks.length} chunks`);
-    
-    // Step 3: Process each chunk sequentially with OCR
-    console.log('🤖 Step 3: Processing chunks with OCR...');
+    console.log(`📄 PDF: ${fileSizeMB}MB, ${chunks.length} chunks`);
     const chunkResults: Array<{ text: string; chunkIndex: number }> = [];
     
     for (let i = 0; i < chunks.length; i++) {
       const chunkPath = chunks[i];
       const chunkIndex = i + 1;
       
-      console.log(`\n📄 Processing chunk ${chunkIndex}/${chunks.length}...`);
+      console.log(`📄 Chunk ${chunkIndex}/${chunks.length}`);
       
       try {
         // Read chunk file
         const chunkBuffer = await fs.readFile(chunkPath);
-        console.log(`📊 Chunk ${chunkIndex} size: ${Math.round(chunkBuffer.length / 1024 / 1024)}MB`);
-        
-        // Check memory before OCR
-        const memUsage = process.memoryUsage();
-        const currentRssMB = Math.round(memUsage.rss / 1024 / 1024);
-        console.log(`💾 Memory before OCR: ${currentRssMB}MB`);
         
         // Perform OCR on this chunk (single-threaded, low RAM)
-        console.log(`🔍 Running OCR on chunk ${chunkIndex} (single-thread mode)...`);
         const ocrResult = await ocrPdfBuffer(chunkBuffer, ocrJobs);
         
-        console.log(`✅ OCR completed for chunk ${chunkIndex}: ${ocrResult.text.length} characters`);
+        console.log(`✅ Chunk ${chunkIndex}: ${ocrResult.text.length} chars`);
         
         chunkResults.push({
           text: ocrResult.text,
@@ -160,14 +136,9 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
         
         // Delete the chunk file to free disk space
         await fs.unlink(chunkPath);
-        console.log(`🗑️ Deleted chunk file: ${chunkPath}`);
         
         // Force garbage collection after each chunk
         optimizeMemory();
-        
-        const memAfterOCR = process.memoryUsage();
-        const rssAfterMB = Math.round(memAfterOCR.rss / 1024 / 1024);
-        console.log(`💾 Memory after OCR: ${rssAfterMB}MB`);
         
       } catch (chunkError) {
         console.error(`❌ Failed to process chunk ${chunkIndex}:`, chunkError);
@@ -180,25 +151,22 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
     }
     
     // Step 4: Combine all text
-    console.log('\n📝 Step 4: Combining extracted text...');
     const combinedText = chunkResults
       .sort((a, b) => a.chunkIndex - b.chunkIndex)
       .map(r => r.text)
       .join('\n\n');
     
-    console.log(`✅ Total text extracted: ${combinedText.length} characters`);
+    console.log(`📝 Combined: ${combinedText.length} chars`);
     
     if (combinedText.length === 0) {
       throw new Error('No text extracted from any chunks');
     }
     
     // Step 5: Chunk the text for indexing
-    console.log('✂️ Step 5: Chunking text for indexing...');
     const textChunks = chunkWithLegalStructure(combinedText, { chunkSize: 2000, overlap: 200 });
-    console.log(`📦 Created ${textChunks.length} chunks for indexing`);
+    console.log(`📦 Text chunks: ${textChunks.length}`);
     
     // Step 6: Generate embeddings and index
-    console.log('🧠 Step 6: Generating embeddings and indexing...');
     
     // Process embeddings in batches to avoid memory issues
     const EMBEDDING_BATCH_SIZE = 10;
@@ -207,8 +175,6 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
     for (let i = 0; i < textChunks.length; i += EMBEDDING_BATCH_SIZE) {
       const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textChunks.length);
       const batch = textChunks.slice(i, batchEnd);
-      
-      console.log(`🔄 Processing embedding batch ${Math.floor(i / EMBEDDING_BATCH_SIZE) + 1}: chunks ${i + 1}-${batchEnd}`);
       
       try {
         // Generate embeddings for this batch
@@ -249,8 +215,6 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
           indexedCount++;
         }
         
-        console.log(`✅ Indexed batch: ${indexedCount}/${textChunks.length} chunks complete`);
-        
         // Free memory after each batch
         optimizeMemory();
         
@@ -260,10 +224,9 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
       }
     }
     
-    console.log(`✅ Successfully indexed ${indexedCount} chunks`);
+    console.log(`✅ Indexed: ${indexedCount} chunks`);
     
     // Step 7: Cleanup
-    console.log('🧹 Step 7: Cleaning up temp files...');
     if (workdir) {
       await fs.rm(workdir, { recursive: true, force: true });
     }
@@ -271,7 +234,7 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
       await fs.unlink(inputFilePath);
     }
     
-    console.log('🎉 Large file processing completed successfully!');
+    console.log('🎉 Processing completed!');
     
     return {
       success: true,
