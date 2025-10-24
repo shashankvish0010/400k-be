@@ -8,6 +8,88 @@ import { promisify } from 'node:util';
 const run = promisify(execFile);
 
 /**
+ * Create an empty PDF file as fallback for corrupted chunks
+ */
+async function createEmptyPdf(outputPath: string): Promise<void> {
+  try {
+    // Create a minimal PDF with one empty page
+    const emptyPdfContent = `%PDF-1.4
+1 0 obj
+<<
+/Type /Catalog
+/Pages 2 0 R
+>>
+endobj
+
+2 0 obj
+<<
+/Type /Pages
+/Kids [3 0 R]
+/Count 1
+>>
+endobj
+
+3 0 obj
+<<
+/Type /Page
+/Parent 2 0 R
+/MediaBox [0 0 612 792]
+/Contents 4 0 R
+/Resources <<
+  /Font <<
+    /F1 5 0 R
+  >>
+>>
+>>
+endobj
+
+4 0 obj
+<<
+/Length 44
+>>
+stream
+BT
+/F1 12 Tf
+72 720 Td
+(Empty page due to PDF corruption) Tj
+ET
+endstream
+endobj
+
+5 0 obj
+<<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+>>
+endobj
+
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000274 00000 n 
+0000000368 00000 n 
+trailer
+<<
+/Size 6
+/Root 1 0 R
+>>
+startxref
+465
+%%EOF`;
+
+    await fs.writeFile(outputPath, emptyPdfContent);
+    console.log(`📄 Created empty PDF fallback: ${outputPath}`);
+  } catch (error) {
+    console.error('❌ Failed to create empty PDF fallback:', error);
+    throw error;
+  }
+}
+
+/**
  * Check if qpdf is available
  */
 async function resolveQPDF(): Promise<{ cmd: string; base: string[] }> {
@@ -78,17 +160,44 @@ export async function splitPdfIntoChunks(
       
       // Use qpdf to extract pages (very low memory usage)
       // qpdf input.pdf output.pdf --pages input.pdf startPage-endPage --
-      await run(cmd, [
-        ...base,
-        inputPath,
-        outputPath,
-        '--pages',
-        inputPath,
-        `${startPage}-${endPage}`,
-        '--'
-      ], {
-        maxBuffer: 10 * 1024 * 1024 // 10MB buffer (small since qpdf is memory-efficient)
-      });
+      try {
+        await run(cmd, [
+          ...base,
+          inputPath,
+          outputPath,
+          '--pages',
+          inputPath,
+          `${startPage}-${endPage}`,
+          '--'
+        ], {
+          maxBuffer: 10 * 1024 * 1024 // 10MB buffer (small since qpdf is memory-efficient)
+        });
+      } catch (qpdfError: any) {
+        // If qpdf fails due to corrupted streams, try with --ignore-errors flag
+        console.warn(`⚠️ qpdf failed for chunk ${chunkIndex + 1}, trying with --ignore-errors:`, qpdfError.message);
+        
+        try {
+          await run(cmd, [
+            ...base,
+            '--ignore-errors',
+            inputPath,
+            outputPath,
+            '--pages',
+            inputPath,
+            `${startPage}-${endPage}`,
+            '--'
+          ], {
+            maxBuffer: 10 * 1024 * 1024
+          });
+          console.log(`✅ Chunk ${chunkIndex + 1} created with --ignore-errors`);
+        } catch (ignoreError: any) {
+          // If even --ignore-errors fails, try to create a minimal PDF
+          console.warn(`⚠️ qpdf --ignore-errors also failed for chunk ${chunkIndex + 1}, creating empty chunk:`, ignoreError.message);
+          
+          // Create an empty PDF as fallback
+          await createEmptyPdf(outputPath);
+        }
+      }
       
       // console.log(`✅ Chunk ${chunkIndex + 1} created: ${outputPath}`);
       outputPaths.push(outputPath);

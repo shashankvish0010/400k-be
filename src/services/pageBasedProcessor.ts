@@ -122,8 +122,35 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
     }
     
     // Step 3: Split PDF into smaller chunks
-    const { chunks, workdir: splitWorkdir } = await splitPdfBufferIntoChunks(pdfBuffer, pagesPerChunk);
-    workdir = splitWorkdir;
+    let chunks: string[];
+    let splitWorkdir: string;
+    
+    try {
+      const result = await splitPdfBufferIntoChunks(pdfBuffer, pagesPerChunk);
+      chunks = result.chunks;
+      splitWorkdir = result.workdir;
+      workdir = splitWorkdir;
+    } catch (splitError: any) {
+      console.warn('⚠️ PDF splitting failed, trying with smaller chunks:', splitError.message);
+      
+      // Try with smaller chunks (25 pages instead of 50)
+      try {
+        const result = await splitPdfBufferIntoChunks(pdfBuffer, 25);
+        chunks = result.chunks;
+        splitWorkdir = result.workdir;
+        workdir = splitWorkdir;
+        console.log('✅ PDF split with smaller chunks (25 pages)');
+      } catch (smallerError: any) {
+        console.warn('⚠️ Even smaller chunks failed, trying with 10 pages:', smallerError.message);
+        
+        // Try with even smaller chunks (10 pages)
+        const result = await splitPdfBufferIntoChunks(pdfBuffer, 10);
+        chunks = result.chunks;
+        splitWorkdir = result.workdir;
+        workdir = splitWorkdir;
+        console.log('✅ PDF split with very small chunks (10 pages)');
+      }
+    }
     
     // Free memory after splitting
     optimizeMemory();
@@ -144,9 +171,18 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
         const chunkBuffer = await fs.readFile(chunkPath);
         
         // Perform OCR on this chunk (single-threaded, low RAM)
-        const ocrResult = await ocrPdfBuffer(chunkBuffer, ocrJobs);
-        
-        console.log(`✅ Chunk ${chunkIndex}: ${ocrResult.text.length} chars`);
+        let ocrResult;
+        try {
+          ocrResult = await ocrPdfBuffer(chunkBuffer, ocrJobs);
+          console.log(`✅ Chunk ${chunkIndex}: ${ocrResult.text.length} chars`);
+        } catch (ocrError: any) {
+          console.warn(`⚠️ OCR failed for chunk ${chunkIndex}, using fallback:`, ocrError.message);
+          // Create a fallback result with error message
+          ocrResult = {
+            text: `[OCR failed for chunk ${chunkIndex} due to PDF corruption: ${ocrError.message}]`,
+            workdir: null
+          };
+        }
         
         chunkResults.push({
           text: ocrResult.text,
