@@ -65,7 +65,7 @@ router.post('/presigned-large', authenticateToken, async (req: AuthenticatedRequ
       fileSize: fileSize ? `${Math.round(fileSize / 1024 / 1024)}MB` : 'unknown'
     });
     
-    res.json({
+    return res.json({
       success: true,
       data: {
         uploadUrl,
@@ -77,7 +77,7 @@ router.post('/presigned-large', authenticateToken, async (req: AuthenticatedRequ
     
   } catch (error: any) {
     console.error('❌ Failed to generate presigned URL:', error);
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: 'Failed to generate upload URL',
       error: error.message
@@ -124,7 +124,7 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     
     console.log('✅ Processing queued successfully');
     
-    res.json({
+    return res.json({
       success: true,
       message: isLargeFile 
         ? 'Large file queued for processing. This may take several minutes.'
@@ -138,7 +138,7 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     
   } catch (error: any) {
     console.error('❌ Failed to trigger processing:', error);
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: 'Failed to trigger processing',
       error: error.message
