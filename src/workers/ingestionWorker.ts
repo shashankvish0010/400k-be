@@ -250,15 +250,34 @@ export class IngestionWorker {
         if (record.eventSource === 'aws:s3' && record.eventName?.startsWith('ObjectCreated')) {
           const bucket = record.s3.bucket.name;
           const key = decodeURIComponent(record.s3.object.key.replace(/\+/g, ' '));
+          const contentType = record.s3.object.contentType || 'application/octet-stream';
           
-          console.log('📄 Processing S3 object:', { bucket, key });
+          console.log('📄 Processing S3 object:', { bucket, key, contentType });
           
-          // Process the S3 object
-          await this.processObject({
-            bucket,
-            key,
-            contentType: record.s3.object.contentType || 'application/octet-stream'
-          });
+          // Detect if this is an image file and route accordingly
+          // Check both content type and file extension for robust detection
+          const isImageFile = contentType.startsWith('image/') || 
+                             key.toLowerCase().match(/\.(tif|tiff|jpg|jpeg|png)$/);
+          
+          console.log(`🔍 File detection: contentType="${contentType}", isImageFile=${isImageFile}`);
+          
+          if (isImageFile) {
+            console.log('🖼️ Detected image file, routing to image processing');
+            await this.processImage({
+              bucket,
+              key,
+              contentType,
+              imageType: contentType
+            });
+          } else {
+            console.log('📄 Regular document, using standard processing');
+            // Process the S3 object
+            await this.processObject({
+              bucket,
+              key,
+              contentType
+            });
+          }
         } else {
           console.log('⚠️ Skipping non-ObjectCreated event:', record.eventName);
         }
