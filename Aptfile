@@ -3,3 +3,4 @@ tesseract-ocr-eng
 ghostscript
 qpdf
 poppler-utils
+imagemagick

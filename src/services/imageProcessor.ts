@@ -1,6 +1,8 @@
 // services/imageProcessor.ts - Process image files with GPT-4o vision
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import { s3Client } from './s3Service';
 import { chunkWithLegalStructure } from './chunkService';
@@ -9,7 +11,51 @@ import { indexChunk } from './searchService';
 import { v4 as uuidv4 } from 'uuid';
 import { optimizeMemory } from '../utils/memoryUtils';
 
+const run = promisify(execFile);
+
 const BUCKET = process.env.AWS_S3_BUCKET as string;
+
+/**
+ * Convert unsupported image formats to JPEG for GPT-4o compatibility
+ * GPT-4o supports: PNG, JPEG, GIF, WebP
+ * We need to convert: TIFF, BMP, etc.
+ */
+async function convertImageToJpeg(inputPath: string, outputPath: string): Promise<void> {
+  try {
+    // Use ImageMagick to convert to JPEG
+    await run('convert', [
+      inputPath,
+      '-quality', '85',  // Good quality, reasonable file size
+      '-strip',          // Remove metadata to reduce file size
+      outputPath
+    ]);
+    console.log(`✅ Converted image to JPEG: ${outputPath}`);
+  } catch (error) {
+    console.warn('⚠️ ImageMagick conversion failed, trying with different options:', error);
+    try {
+      // Fallback: try with different quality settings
+      await run('convert', [
+        inputPath,
+        '-quality', '75',
+        '-strip',
+        '-compress', 'JPEG',
+        outputPath
+      ]);
+      console.log(`✅ Converted image to JPEG (fallback): ${outputPath}`);
+    } catch (fallbackError) {
+      throw new Error(`Image conversion failed: ${fallbackError}`);
+    }
+  }
+}
+
+/**
+ * Check if image format is supported by GPT-4o
+ */
+function isSupportedFormat(filePath: string): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  const supportedFormats = ['.png', '.jpg', '.jpeg', '.gif', '.webp'];
+  return supportedFormats.includes(ext);
+}
 
 interface ImageProcessingOptions {
   bucket?: string;
@@ -107,19 +153,36 @@ export async function processImageWithGPT4o(options: ImageProcessingOptions): Pr
     const fileSizeMB = Math.round(stats.size / 1024 / 1024);
     console.log(`📊 Image size: ${fileSizeMB}MB`);
     
-    // Step 2: Read image file as base64
-    const imageBuffer = await fs.readFile(tempFilePath);
-    const base64Image = imageBuffer.toString('base64');
+    // Step 2: Convert to supported format if needed
+    let finalImagePath = tempFilePath;
+    let finalMimeType = 'image/jpeg'; // Default to JPEG
     
-    // Get image info
-    const { mimeType } = getImageInfo(tempFilePath);
+    if (!isSupportedFormat(tempFilePath)) {
+      console.log('🔄 Converting unsupported format to JPEG...');
+      const jpegPath = `/tmp/image_converted.jpg`;
+      await convertImageToJpeg(tempFilePath, jpegPath);
+      finalImagePath = jpegPath;
+      finalMimeType = 'image/jpeg';
+      
+      // Clean up original file
+      await fs.unlink(tempFilePath);
+      tempFilePath = jpegPath; // Update for cleanup
+    } else {
+      // Get original mime type for supported formats
+      const { mimeType } = getImageInfo(tempFilePath);
+      finalMimeType = mimeType;
+    }
+    
+    // Step 3: Read image file as base64
+    const imageBuffer = await fs.readFile(finalImagePath);
+    const base64Image = imageBuffer.toString('base64');
     
     // Step 3: Analyze image with GPT-4o vision
     console.log('🤖 Analyzing image with GPT-4o...');
     
     const insights = await aiService.analyzeImage({
       image: base64Image,
-      mimeType: mimeType,
+      mimeType: finalMimeType,
       prompt: `Analyze this image and provide detailed insights. Focus on:
 1. Text content (if any) - extract all readable text
 2. Visual elements - describe what you see
