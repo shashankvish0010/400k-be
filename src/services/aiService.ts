@@ -13,6 +13,13 @@ export interface ChatRequestOptions {
   maxTokens?: number;
   // Optional metadata for RAG and tracing
   metadata?: Record<string, string | number | boolean | null>;
+  // Optional provider-specific controls (passed through when supported)
+  reasoning?: {
+    effort?: string;
+  };
+  text?: {
+    verbosity?: string;
+  };
 }
 
 export interface EmbeddingOptions {
@@ -96,6 +103,9 @@ class OpenAIAdapter implements AIProviderAdapter {
         messages,
         temperature: options?.temperature ?? 0.2,
         max_tokens: options?.maxTokens ?? 1024,
+        // Pass-through advanced controls when provided (ignored by providers that don't support them)
+        reasoning: options?.reasoning,
+        text: options?.text,
       }),
     });
     if (!res.ok) {
