@@ -92,30 +92,73 @@ class OpenAIAdapter implements AIProviderAdapter {
 
   async chat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
     const model = options?.model || this.defaultModel;
+    const temperature = model === 'gpt-5-nano' ? undefined : options?.temperature ?? 0.2;
+    const maxTokens = options?.maxTokens ?? 2000;
+    const useCompletionTokens = model.startsWith('gpt-5');
+    const supportsAdvancedControls = model.includes('gpt-5-nano');
+
+    const requestBody: Record<string, any> = {
+      model,
+      messages,
+      ...(temperature !== undefined ? { temperature } : {}),
+      ...(useCompletionTokens
+        ? { max_completion_tokens: maxTokens }
+        : { max_tokens: maxTokens }
+      ),
+    };
+
+    if (supportsAdvancedControls && options?.reasoning) {
+      requestBody.reasoning = options.reasoning;
+    }
+    if (supportsAdvancedControls && options?.text) {
+      requestBody.text = options.text;
+    }
+
+    console.log('🔍 OpenAI API Request Debug:', {
+      model,
+      baseUrl: this.baseUrl,
+      requestBody,
+      messageCount: messages.length,
+      firstMessage: messages[0],
+      lastMessage: messages[messages.length - 1]
+    });
+    
     const res = await fetch(`${this.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${this.apiKey}`,
       },
-      body: JSON.stringify({
-        model,
-        messages,
-        temperature: options?.temperature ?? 0.2,
-        max_tokens: options?.maxTokens ?? 1024,
-        // Pass-through advanced controls when provided (ignored by providers that don't support them)
-        reasoning: options?.reasoning,
-        text: options?.text,
-      }),
+      body: JSON.stringify(requestBody),
     });
     if (!res.ok) {
       const errorText = await res.text();
       throw new Error(`OpenAI chat failed: ${res.status} ${errorText}`);
     }
     const json: any = await res.json();
+    console.log('🔍 OpenAI API Response Debug:', {
+      model: json.model,
+      choicesCount: json.choices?.length || 0,
+      firstChoice: json.choices?.[0],
+      usage: json.usage,
+      hasContent: !!json.choices?.[0]?.message?.content,
+      contentLength: json.choices?.[0]?.message?.content?.length || 0,
+      contentPreview: json.choices?.[0]?.message?.content?.substring(0, 100) || 'NO CONTENT'
+    });
+    
     const choice = json.choices?.[0];
+    const responseText = choice?.message?.content ?? '';
+    
+    if (!responseText) {
+      console.warn('⚠️ Empty response from OpenAI API:', {
+        model: json.model,
+        choice: choice,
+        fullResponse: json
+      });
+    }
+    
     return {
-      text: choice?.message?.content ?? '',
+      text: responseText,
       model: json.model ?? model,
       usage: {
         inputTokens: json.usage?.prompt_tokens,
@@ -128,19 +171,36 @@ class OpenAIAdapter implements AIProviderAdapter {
 
   async chatStream(messages: ChatMessage[], options?: ChatRequestOptions): Promise<Readable> {
     const model = options?.model || this.defaultModel;
+    const temperature = model === 'gpt-5-nano' ? undefined : options?.temperature ?? 0.2;
+    const maxTokens = options?.maxTokens ?? 2000;
+    const useCompletionTokens = model.startsWith('gpt-5');
+    const supportsAdvancedControls = model.includes('gpt-5-nano');
+
+    const requestBody: Record<string, any> = {
+      model,
+      messages,
+      ...(temperature !== undefined ? { temperature } : {}),
+      ...(useCompletionTokens
+        ? { max_completion_tokens: maxTokens }
+        : { max_tokens: maxTokens }
+      ),
+      stream: true,
+    };
+
+    if (supportsAdvancedControls && options?.reasoning) {
+      requestBody.reasoning = options.reasoning;
+    }
+    if (supportsAdvancedControls && options?.text) {
+      requestBody.text = options.text;
+    }
+
     const res = await fetch(`${this.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${this.apiKey}`,
       },
-      body: JSON.stringify({
-        model,
-        messages,
-        temperature: options?.temperature ?? 0.2,
-        max_tokens: options?.maxTokens ?? 1024,
-        stream: true,
-      }),
+      body: JSON.stringify(requestBody),
     });
     if (!res.ok || !res.body) {
       const errorText = await res.text();
@@ -620,6 +680,12 @@ class AIService implements AIProviderAdapter {
       model?: string;
       temperature?: number;
       maxTokens?: number;
+      reasoning?: {
+        effort?: string;
+      };
+      text?: {
+        verbosity?: string;
+      };
     }
   ): Promise<ChatResponse> {
     console.log('🌐 Starting simple chat (web mode):', {
@@ -637,11 +703,25 @@ class AIService implements AIProviderAdapter {
     ];
 
     try {
-      const response = await this.adapter.chat(messages, {
-        model: options?.model,
-        temperature: options?.temperature || 0.7,
-        maxTokens: options?.maxTokens || 2000
-      });
+      const model = options?.model;
+      const temperature = model === 'gpt-5-nano' ? undefined : options?.temperature ?? 0.7;
+      const maxTokens = options?.maxTokens ?? 2000;
+      const supportsAdvancedControls = !!model && model.includes('gpt-5-nano');
+
+      const chatOptions: ChatRequestOptions = {
+        model,
+        ...(temperature !== undefined ? { temperature } : {}),
+        maxTokens,
+      };
+
+      if (supportsAdvancedControls && options?.reasoning) {
+        chatOptions.reasoning = options.reasoning;
+      }
+      if (supportsAdvancedControls && options?.text) {
+        chatOptions.text = options.text;
+      }
+
+      const response = await this.adapter.chat(messages, chatOptions);
 
       console.log('✅ Simple chat successful:', {
         responseLength: response.text.length,

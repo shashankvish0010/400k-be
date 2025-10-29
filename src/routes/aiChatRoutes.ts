@@ -90,8 +90,8 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       console.log('🌐 Using simple GPT search (web mode)');
       response = await aiService.simpleChat(message, {
         tenantId: req.user?.tenantId,
-        // Force web search mode to use GPT-5 Nano with specified controls
-        model: 'gpt-5-nano',
+        // Force web search mode to use GPT-5 Chat with specified controls
+        model: 'gpt-5-chat-latest',
         // Provider-specific optional controls
         reasoning: { effort: 'minimal' },
         text: { verbosity: 'medium' },
