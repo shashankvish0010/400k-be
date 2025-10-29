@@ -7,6 +7,7 @@ import chatSessionRoutes from "./chatSessionRoutes";
 import translationRoutes from "./translationRoutes";
 import userRoutes from "./userRoutes";
 import dashboardRoutes from "./dashboardRoutes";
+import fileBrowserRoutes from "./fileBrowserRoutes";
 
 const router = Router();
 
@@ -19,5 +20,6 @@ router.use('/chat-sessions', chatSessionRoutes);
 router.use('/translation', translationRoutes);
 router.use('/users', userRoutes);
 router.use('/dashboard', dashboardRoutes);
+router.use('/files', fileBrowserRoutes);
 
 export default router; 

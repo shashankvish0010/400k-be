@@ -32,7 +32,7 @@ export const initBatch = async (req: Request, res: Response) => {
     }
 
     const { items, createdByUserId } = req.body as {
-      items: Array<{ fileName: string; contentType: string; contentLength?: number | string }>; createdByUserId?: string };
+      items: Array<{ fileName: string; contentType: string; contentLength?: number | string; folderPath?: string }>; createdByUserId?: string };
 
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ success: false, message: 'items must be a non-empty array' });
@@ -67,7 +67,18 @@ export const initBatch = async (req: Request, res: Response) => {
     const presignResults: Array<{ itemId: string; objectKey: string; presignedUrl: string; expiresIn: number }> = [];
 
     for (const it of items) {
-      const objectKey = `uploads/${datePrefix}/${uuidv4()}-${sanitizeFileName(it.fileName)}`;
+      // Extract folder path and file name
+      const folderPath = it.folderPath || '';
+      const normalizedFolderPath = folderPath && !folderPath.endsWith('/') ? folderPath + '/' : folderPath;
+      const fileName = sanitizeFileName(it.fileName);
+      
+      // Create object key with folder structure
+      const objectKey = `uploads/${normalizedFolderPath}${datePrefix}/${uuidv4()}-${fileName}`;
+      
+      // Extract parent path for quick queries
+      const parentPath = normalizedFolderPath ? 
+        (normalizedFolderPath.split('/').slice(0, -1).join('/') + '/') : null;
+      
       const item = itemRepo.create({
         batch,
         originalFileName: it.fileName,
@@ -75,6 +86,10 @@ export const initBatch = async (req: Request, res: Response) => {
         contentType: it.contentType,
         contentLength: String(it.contentLength ?? 0),
         status: 'queued',
+        folderPath: normalizedFolderPath,
+        fileName: fileName,
+        parentPath: parentPath,
+        isFolder: false,
       });
       await itemRepo.save(item);
       const presignedUrl = await getPresignedPutUrl(objectKey, it.contentType, 15 * 60);

@@ -23,7 +23,7 @@ router.post('/item/:itemId/verify', verifyItem);
 // New: Direct S3 upload with presigned URL (for large files)
 router.post('/presigned-large', authenticateToken, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { fileName, contentType, fileSize } = req.body;
+    const { fileName, contentType, fileSize, folderPath, isFolderUpload } = req.body;
     
     if (!fileName || !contentType) {
       return res.status(400).json({
@@ -49,10 +49,15 @@ router.post('/presigned-large', authenticateToken, async (req: AuthenticatedRequ
       });
     }
     
-    // Generate unique key for S3
+    // Generate unique key for S3 with folder structure
     const fileId = uuidv4();
     const sanitizedFileName = fileName.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const objectKey = `large-files/${fileId}-${sanitizedFileName}`;
+    const normalizedFolderPath = folderPath && !folderPath.endsWith('/') ? folderPath + '/' : (folderPath || '');
+    
+    // Folders go to root, individual files go to large-files/
+    const objectKey = isFolderUpload
+      ? `${normalizedFolderPath}${fileId}-${sanitizedFileName}`
+      : `large-files/${normalizedFolderPath}${fileId}-${sanitizedFileName}`;
     
     // Generate presigned URL for upload (15 minutes expiry)
     const uploadUrl = await getPresignedPutUrl(objectKey, contentType, 900);

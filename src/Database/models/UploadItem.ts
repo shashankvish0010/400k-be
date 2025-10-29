@@ -19,6 +19,22 @@ export class UploadItem {
   @Column({ type: 'varchar', length: 255 })
   objectKey!: string;
 
+  // File browser fields
+  @Index()
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  folderPath!: string | null; // e.g., "contracts/2024/january/"
+
+  @Index()
+  @Column({ type: 'varchar', length: 255, nullable: true })
+  fileName!: string | null; // just the file name without path
+
+  @Column({ type: 'boolean', default: false })
+  isFolder!: boolean; // for future folder-only records
+
+  @Index()
+  @Column({ type: 'varchar', length: 500, nullable: true })
+  parentPath!: string | null; // immediate parent for quick queries
+
   @Column({ type: 'varchar', length: 100 })
   contentType!: string;
 

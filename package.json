@@ -10,7 +10,9 @@
     "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
     "dev:worker": "ts-node-dev --respawn --transpile-only src/workers/sqs-embeddings-worker.ts",
     "clean": "rimraf dist",
-    "typeorm": "typeorm-ts-node-commonjs"
+    "typeorm": "typeorm-ts-node-commonjs",
+    "migrate-folder-paths": "ts-node scripts/run-migration.ts",
+    "generate-test-token": "node scripts/generate-test-token.js"
   },
   "keywords": [
     "express",

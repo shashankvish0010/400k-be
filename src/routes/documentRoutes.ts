@@ -55,11 +55,24 @@ router.post('/upload', upload.single('document'), async (req, res) => {
     console.log('📁 File details:', {
       originalname: req.file.originalname,
       mimetype: req.file.mimetype,
-      size: req.file.size
+      size: req.file.size,
+      folderPath: req.body.folderPath,
+      isFolderUpload: req.body.isFolderUpload
     });
 
     const file = req.file;
-    const objectKey = `documents/${uuidv4()}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+    const isFolderUpload = req.body.isFolderUpload === 'true';
+    
+    // Extract and normalize folder path
+    const folderPath = req.body.folderPath || '';
+    const normalizedFolderPath = folderPath && !folderPath.endsWith('/') ? folderPath + '/' : folderPath;
+    const sanitizedFileName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
+    
+    // Create object key based on upload type
+    // Folders go to root, individual files go to documents/
+    const objectKey = isFolderUpload 
+      ? `${normalizedFolderPath}${uuidv4()}-${sanitizedFileName}`
+      : `documents/${normalizedFolderPath}${uuidv4()}-${sanitizedFileName}`;
 
     console.log('☁️ Uploading to S3:', objectKey);
     await uploadBufferToS3(objectKey, file.buffer, file.mimetype);
@@ -114,19 +127,26 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
       });
     }
     
-    // Validate file type
+    // Validate file type - match upload page supported types
     const allowedTypes = [
       'application/pdf',
       'application/msword',
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/vnd.ms-excel',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'text/calendar',
       'text/plain',
-      'text/csv'
+      'text/csv',
+      // Image file types
+      'image/tiff',
+      'image/jpeg',
+      'image/png',
     ];
     
     if (!allowedTypes.includes(file.mimetype)) {
       return res.status(400).json({
         success: false,
-        message: 'Unsupported file format. Please upload PDF, DOC, DOCX, TXT, or CSV files.',
+        message: 'Unsupported file format. Please upload PDF, DOC, DOCX, XLS, XLSX, ICS, TXT, CSV, TIF, TIFF, JPG, JPEG, or PNG files.',
         error: 'Invalid file type',
         fileName: file.originalname,
         receivedType: file.mimetype

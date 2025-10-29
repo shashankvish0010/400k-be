@@ -602,6 +602,54 @@ class AIService implements AIProviderAdapter {
     }
   }
 
+  // Simple chat without RAG or OpenSearch (for web search mode)
+  async simpleChat(
+    userInput: string,
+    options?: {
+      tenantId?: string;
+      model?: string;
+      temperature?: number;
+      maxTokens?: number;
+    }
+  ): Promise<ChatResponse> {
+    console.log('🌐 Starting simple chat (web mode):', {
+      userInput: userInput.substring(0, 100) + '...',
+      options
+    });
+
+    const systemPrompt = `You are a helpful AI assistant. Provide accurate, helpful, and comprehensive responses to user questions. 
+    If you don't know something, say so rather than making up information. 
+    Be conversational and engaging while maintaining professionalism.`;
+
+    const messages: ChatMessage[] = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userInput }
+    ];
+
+    try {
+      const response = await this.adapter.chat(messages, {
+        model: options?.model,
+        temperature: options?.temperature || 0.7,
+        maxTokens: options?.maxTokens || 2000
+      });
+
+      console.log('✅ Simple chat successful:', {
+        responseLength: response.text.length,
+        model: response.model
+      });
+
+      return {
+        text: response.text,
+        model: response.model,
+        usage: response.usage,
+        sources: [] // No sources for simple chat
+      };
+    } catch (error) {
+      console.error('❌ Simple chat failed:', error);
+      throw error;
+    }
+  }
+
   // RAG with automatic context retrieval from OpenSearch
   async chatWithSearch(
     userInput: string, 

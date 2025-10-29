@@ -267,7 +267,18 @@ Provide a comprehensive analysis that would be useful for search and retrieval.`
     
     // Step 6: Cleanup
     if (tempFilePath) {
-      await fs.unlink(tempFilePath);
+      try {
+        // Check if file exists before trying to delete
+        await fs.access(tempFilePath);
+        await fs.unlink(tempFilePath);
+        console.log(`🗑️ Cleaned up temp file: ${tempFilePath}`);
+      } catch (cleanupError: any) {
+        if (cleanupError.code === 'ENOENT') {
+          console.log(`ℹ️ Temp file already cleaned up: ${tempFilePath}`);
+        } else {
+          console.warn(`⚠️ Could not cleanup temp file ${tempFilePath}:`, cleanupError);
+        }
+      }
     }
     
     console.log('🎉 Image processing completed!');
@@ -282,12 +293,19 @@ Provide a comprehensive analysis that would be useful for search and retrieval.`
     console.error('❌ Image processing failed:', error);
     
     // Cleanup on error
-    try {
-      if (tempFilePath) {
+    if (tempFilePath) {
+      try {
+        // Check if file exists before trying to delete
+        await fs.access(tempFilePath);
         await fs.unlink(tempFilePath);
+        console.log(`🗑️ Cleaned up temp file on error: ${tempFilePath}`);
+      } catch (cleanupError: any) {
+        if (cleanupError.code === 'ENOENT') {
+          console.log(`ℹ️ Temp file already cleaned up on error: ${tempFilePath}`);
+        } else {
+          console.warn(`⚠️ Could not cleanup temp file ${tempFilePath}:`, cleanupError);
+        }
       }
-    } catch (cleanupError) {
-      console.warn('⚠️ Could not cleanup temp files:', cleanupError);
     }
     
     return {
