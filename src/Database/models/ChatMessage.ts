@@ -50,7 +50,27 @@ export class ChatMessage {
       maxResults?: number;
       minScore?: number;
       searchType?: 'vector' | 'text' | 'hybrid';
+      displayLimit?: number;
+      llmLimit?: number;
     };
+    documentMatches?: Array<{
+      doc_id?: string;
+      original_file_name?: string;
+      s3_url?: string;
+      s3_key?: string;
+      bestScore: number;
+      totalMatches: number;
+      pageNumbers: number[];
+      topSnippets: Array<{
+        chunk_id: string;
+        text: string;
+        score?: number;
+        page_number?: number;
+        section_title?: string;
+        clause_number?: string;
+      }>;
+    }>;
+    llmContextChunkIds?: string[];
   };
 
   // Track which documents were active when this message was sent

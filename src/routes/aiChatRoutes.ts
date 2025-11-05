@@ -84,6 +84,7 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
     console.log('🎯 Starting chatWithSearch...');
     
     let response;
+    let effectiveSearchOptions = searchOptions;
     
     if (searchMode === 'web') {
       // Simple GPT search without OpenSearch
@@ -113,15 +114,31 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
         console.log('🌐 Searching across all documents');
       }
 
-      // Use RAG with search for context
-      response = await aiService.chatWithSearch(message, {
+      const resolvedLlmLimit = typeof searchOptions.llmLimit === 'number' && Number.isFinite(searchOptions.llmLimit) && searchOptions.llmLimit > 0
+        ? Math.floor(searchOptions.llmLimit)
+        : 5;
+      const resolvedDisplayLimitCandidate = typeof searchOptions.displayLimit === 'number' && Number.isFinite(searchOptions.displayLimit) && searchOptions.displayLimit > 0
+        ? Math.floor(searchOptions.displayLimit)
+        : Math.max((typeof searchOptions.maxResults === 'number' && Number.isFinite(searchOptions.maxResults) && searchOptions.maxResults > 0
+            ? Math.floor(searchOptions.maxResults)
+            : 20), 5);
+      const llmLimit = Math.max(1, resolvedLlmLimit);
+      const displayLimit = Math.max(llmLimit, resolvedDisplayLimitCandidate);
+
+      const ragSearchOptions = {
+        ...searchOptions,
+        maxResults: displayLimit,
+        displayLimit,
+        llmLimit,
         tenantId: req.user?.tenantId,
         docId: docIdFilter,
-        maxResults: searchOptions.maxResults || 5,
-        minScore: searchOptions.minScore || 0.7,
-        searchType: searchOptions.searchType || 'hybrid',
-        ...searchOptions
-      });
+        minScore: searchOptions.minScore ?? 0.7,
+        searchType: searchOptions.searchType || 'hybrid'
+      };
+
+      // Use RAG with search for context
+      response = await aiService.chatWithSearch(message, ragSearchOptions);
+      effectiveSearchOptions = ragSearchOptions;
     }
 
     // Save user message
@@ -130,7 +147,7 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       user: { id: userId } as any,
       type: 'user',
       content: message,
-      metadata: { searchOptions },
+      metadata: { searchOptions: effectiveSearchOptions },
       activeDocuments: session.attachedDocuments || []
     });
     await messageRepo.save(userMessage);
@@ -145,7 +162,9 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       metadata: {
         model: response.model,
         usage: response.usage,
-        searchOptions
+        searchOptions: effectiveSearchOptions,
+        documentMatches: response.documentMatches,
+        llmContextChunkIds: response.llmContextChunkIds
       },
       activeDocuments: session.attachedDocuments || []
     });
@@ -177,6 +196,8 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
         model: response.model,
         usage: response.usage,
         sources: response.sources,
+        documentMatches: response.documentMatches,
+        llmContextChunkIds: response.llmContextChunkIds,
         sessionId: session.id
       }
     };

@@ -59,11 +59,63 @@ export const generateS3Url = (objectKey: string): string => {
   return `https://${BUCKET}.s3.${REGION}.amazonaws.com/${objectKey}`;
 };
 
-export const getS3DownloadUrl = async (objectKey: string, expiresInSeconds = 3600): Promise<string> => {
+function buildContentDisposition(fileName?: string, objectKey?: string): string | undefined {
+  let finalFileName = fileName;
+  
+  // If no fileName provided, try to extract from objectKey
+  if (!finalFileName && objectKey) {
+    const keyParts = objectKey.split('/');
+    const fileNameFromKey = keyParts[keyParts.length - 1];
+    if (fileNameFromKey && fileNameFromKey !== objectKey && fileNameFromKey.includes('.')) {
+      // Try to extract filename from UUID-filename pattern
+      const uuidMatch = fileNameFromKey.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-(.+)$/i);
+      if (uuidMatch && uuidMatch[1]) {
+        finalFileName = uuidMatch[1];
+      } else {
+        finalFileName = fileNameFromKey;
+      }
+    }
+  }
+  
+  if (!finalFileName) {
+    return 'attachment';
+  }
+  
+  const sanitized = finalFileName.replace(/[\r\n"]/g, '_');
+  return `attachment; filename="${sanitized}"`;
+}
+
+export const getS3DownloadUrl = async (
+  objectKey: string,
+  expiresInSeconds = 3600,
+  fileName?: string
+): Promise<string> => {
   const { GetObjectCommand } = await import('@aws-sdk/client-s3');
-  const getCmd = new GetObjectCommand({ Bucket: BUCKET, Key: objectKey });
+  const getCmd = new GetObjectCommand({
+    Bucket: BUCKET,
+    Key: objectKey,
+    ResponseContentDisposition: buildContentDisposition(fileName, objectKey),
+  });
   return getSignedUrl(s3Client, getCmd, { expiresIn: expiresInSeconds });
 };
+
+export async function s3ObjectExists(objectKey: string): Promise<boolean> {
+  try {
+    await s3Client.send(new HeadObjectCommand({ Bucket: BUCKET, Key: objectKey }));
+    return true;
+  } catch (error: any) {
+    const status = error?.$metadata?.httpStatusCode;
+    const code = error?.Code || error?.code || error?.name;
+    if (status === 404 || code === 'NotFound' || code === 'NoSuchKey') {
+      return false;
+    }
+    console.error('❌ Error checking S3 object existence:', {
+      objectKey,
+      error
+    });
+    throw error;
+  }
+}
 
 // Streaming upload function to avoid loading entire file into memory
 export const uploadStreamToS3 = async (

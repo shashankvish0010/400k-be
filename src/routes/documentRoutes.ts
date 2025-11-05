@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
-import { uploadBufferToS3, uploadStreamToS3, getS3DownloadUrl, generateS3Url, s3Client } from '../services/s3Service';
+import { uploadBufferToS3, uploadStreamToS3, getS3DownloadUrl, generateS3Url, s3Client, s3ObjectExists } from '../services/s3Service';
 import { AppDataSource } from '../Database/config/database';
 import { UploadBatch } from '../Database/models/UploadBatch';
 import { UploadItem } from '../Database/models/UploadItem';
@@ -36,6 +36,34 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 100 * 1024 * 1024 }, // 100MB limit for large files
 });
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function extractUploadItemId(reference: string | undefined | null): string | null {
+  if (!reference) return null;
+  const match = reference.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+  return match ? match[0] : null;
+}
+
+function extractFileNameFromS3Key(s3Key: string | undefined | null): string | undefined {
+  if (!s3Key) return undefined;
+  const keyParts = s3Key.split('/');
+  const fileNameFromKey = keyParts[keyParts.length - 1];
+  if (!fileNameFromKey || fileNameFromKey === s3Key) return undefined;
+  
+  // Try to extract filename from UUID-filename pattern
+  const uuidMatch = fileNameFromKey.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-(.+)$/i);
+  if (uuidMatch && uuidMatch[1]) {
+    return uuidMatch[1];
+  }
+  
+  // Use the key as filename if it looks like a file
+  if (fileNameFromKey.includes('.')) {
+    return fileNameFromKey;
+  }
+  
+  return undefined;
+}
 
 // Public upload endpoint: single file field name "document"
 router.post('/upload', upload.single('document'), async (req, res) => {
@@ -504,7 +532,7 @@ router.get('/search/stats', authenticateToken, async (req: AuthenticatedRequest,
 // Generate presigned download URL for a file
 router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    const { s3Key, expiresIn = 3600 } = req.body;
+    const { s3Key, expiresIn = 3600, fileName } = req.body;
     
     if (!s3Key) {
       return res.status(400).json({ 
@@ -514,7 +542,7 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
     }
 
     // Generate presigned download URL
-    const downloadUrl = await getS3DownloadUrl(s3Key, expiresIn);
+    const downloadUrl = await getS3DownloadUrl(s3Key, expiresIn, fileName);
 
     return res.json({
       success: true,
@@ -1672,27 +1700,257 @@ router.post('/reindex-s3-urls', async (req: AuthenticatedRequest, res: Response)
   }
 });
 
-// Generate download URL for a document
-router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+// Re-index chunks to fix missing original_file_name (admin endpoint)
+router.post('/reindex-filenames', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    const { s3Key } = req.body;
+    console.log('🔄 Starting filename re-indexing process...');
     
-    if (!s3Key) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'S3 key is required' 
-      });
+    // Get all chunks
+    const chunks = await getAllChunksForReindexing(10000);
+    console.log(`📊 Found ${chunks.length} chunks to check`);
+    
+    let updatedCount = 0;
+    let skippedCount = 0;
+    let errorCount = 0;
+    
+    const uploadItemRepo = AppDataSource.getRepository(UploadItem);
+    
+    for (const chunk of chunks) {
+      try {
+        // Skip if already has filename
+        if (chunk.original_file_name) {
+          skippedCount++;
+          continue;
+        }
+        
+        let originalFileName: string | undefined;
+        
+        // Try to get from UploadItem by doc_id (if it's a UUID)
+        if (chunk.doc_id && UUID_REGEX.test(chunk.doc_id)) {
+          const item = await uploadItemRepo.findOne({ where: { id: chunk.doc_id } });
+          if (item) {
+            originalFileName = item.originalFileName;
+          }
+        }
+        
+        // Try to get from UploadItem by s3_key
+        if (!originalFileName && chunk.s3_key) {
+          const item = await uploadItemRepo.findOne({ where: { objectKey: chunk.s3_key } });
+          if (item) {
+            originalFileName = item.originalFileName;
+          }
+        }
+        
+        // Fallback: extract from s3_key
+        if (!originalFileName && chunk.s3_key) {
+          originalFileName = extractFileNameFromS3Key(chunk.s3_key);
+        }
+        
+        // Fallback: extract from doc_id if it looks like a path
+        if (!originalFileName && chunk.doc_id && chunk.doc_id.includes('/')) {
+          originalFileName = extractFileNameFromS3Key(chunk.doc_id);
+        }
+        
+        if (originalFileName && chunk.s3_key) {
+          const s3Url = chunk.s3_url || generateS3Url(chunk.s3_key);
+          await updateChunkS3Url(chunk.chunk_id, s3Url, chunk.s3_key, originalFileName);
+          updatedCount++;
+          console.log(`✅ Updated chunk ${chunk.chunk_id} with filename: ${originalFileName}`);
+        } else {
+          skippedCount++;
+          console.log(`⚠️ Could not determine filename for chunk ${chunk.chunk_id}`);
+        }
+        
+      } catch (error) {
+        errorCount++;
+        console.error(`❌ Failed to update chunk ${chunk.chunk_id}:`, error);
+      }
     }
-
-    // Generate a presigned URL for download (valid for 1 hour)
-    const downloadUrl = await getS3DownloadUrl(s3Key, 3600);
     
-    console.log(`✅ Generated download URL for: ${s3Key}`);
+    console.log(`🎉 Filename re-indexing completed: ${updatedCount} updated, ${skippedCount} skipped, ${errorCount} errors`);
     
     return res.json({
       success: true,
+      message: 'Filename re-indexing completed',
+      data: {
+        totalChunks: chunks.length,
+        updated: updatedCount,
+        skipped: skippedCount,
+        errors: errorCount
+      }
+    });
+  } catch (error: any) {
+    console.error('Filename re-indexing error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to re-index filenames', 
+      error: error?.message 
+    });
+  }
+});
+
+// Generate download URL for a document
+router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { s3Key, fileName, docId, expiresIn = 3600 } = req.body;
+
+    if (!s3Key && !docId) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Either s3Key or docId is required to generate a download link' 
+      });
+    }
+
+    console.log('🔍 Download URL request:', { s3Key, fileName, docId });
+
+    const uploadItemRepo = AppDataSource.getRepository(UploadItem);
+
+    const ensureKeyExists = async (candidate?: string | null): Promise<string | undefined> => {
+      if (!candidate) return undefined;
+      try {
+        const exists = await s3ObjectExists(candidate);
+        if (exists) {
+          console.log(`✅ S3 key exists: ${candidate}`);
+          return candidate;
+        } else {
+          console.log(`❌ S3 key does not exist: ${candidate}`);
+          return undefined;
+        }
+      } catch (error) {
+        console.error(`⚠️ Error checking S3 key ${candidate}:`, error);
+        return undefined;
+      }
+    };
+
+    let resolvedKey: string | undefined;
+    let resolvedFileName: string | undefined = fileName;
+
+    // Step 1: Check if provided s3Key exists
+    if (s3Key) {
+      resolvedKey = await ensureKeyExists(s3Key);
+      if (resolvedKey) {
+        console.log(`✅ Using provided s3Key: ${resolvedKey}`);
+      }
+    }
+
+    // Step 2: Check if docId is a path and exists
+    if (!resolvedKey && docId && docId.includes('/')) {
+      resolvedKey = await ensureKeyExists(docId);
+      if (resolvedKey) {
+        console.log(`✅ Using docId as path: ${resolvedKey}`);
+      }
+    }
+
+    // Step 3: Extract UUIDs from s3Key and docId
+    const candidateIds = new Set<string>();
+    if (docId) {
+      if (UUID_REGEX.test(docId)) {
+        candidateIds.add(docId);
+      }
+      const extracted = extractUploadItemId(docId);
+      if (extracted) {
+        candidateIds.add(extracted);
+      }
+    }
+    if (s3Key) {
+      const extracted = extractUploadItemId(s3Key);
+      if (extracted) {
+        candidateIds.add(extracted);
+      }
+    }
+
+    console.log(`🔍 Candidate UUIDs to check:`, Array.from(candidateIds));
+
+    // Step 4: Look up UploadItem records by UUID and check their objectKeys
+    if (!resolvedKey && candidateIds.size > 0) {
+      for (const id of candidateIds) {
+        if (!UUID_REGEX.test(id)) continue;
+        
+        try {
+          const uploadItem = await uploadItemRepo.findOne({ where: { id } });
+          if (uploadItem) {
+            console.log(`📄 Found UploadItem for UUID ${id}, objectKey: ${uploadItem.objectKey}`);
+            
+            // Check if the UploadItem's objectKey exists
+            resolvedKey = await ensureKeyExists(uploadItem.objectKey);
+            if (resolvedKey) {
+              resolvedFileName = resolvedFileName || uploadItem.fileName || uploadItem.originalFileName || extractFileNameFromS3Key(uploadItem.objectKey);
+              console.log(`✅ Using UploadItem objectKey: ${resolvedKey}, filename: ${resolvedFileName}`);
+              break;
+            } else {
+              console.log(`⚠️ UploadItem objectKey does not exist: ${uploadItem.objectKey}`);
+            }
+          }
+        } catch (error) {
+          console.error(`⚠️ Error looking up UploadItem ${id}:`, error);
+        }
+      }
+    }
+
+    // Step 5: Search UploadItem by objectKey (if s3Key was provided but doesn't exist)
+    if (!resolvedKey && s3Key) {
+      try {
+        const uploadItem = await uploadItemRepo.findOne({ where: { objectKey: s3Key } });
+        if (uploadItem) {
+          console.log(`📄 Found UploadItem by objectKey: ${s3Key}`);
+          // Try the UploadItem's ID as a potential objectKey
+          const altKey = `documents/${uploadItem.id}-${uploadItem.originalFileName}`;
+          resolvedKey = await ensureKeyExists(altKey);
+          if (!resolvedKey && uploadItem.objectKey !== s3Key) {
+            resolvedKey = await ensureKeyExists(uploadItem.objectKey);
+          }
+          if (resolvedKey) {
+            resolvedFileName = resolvedFileName || uploadItem.fileName || uploadItem.originalFileName || extractFileNameFromS3Key(resolvedKey);
+            console.log(`✅ Using UploadItem's current objectKey: ${resolvedKey}`);
+          }
+        }
+      } catch (error) {
+        console.error(`⚠️ Error searching UploadItem by objectKey:`, error);
+      }
+    }
+
+    // Step 6: Final check - if docId is not a UUID, try it as a path
+    if (!resolvedKey && docId && !UUID_REGEX.test(docId) && docId.includes('/')) {
+      resolvedKey = await ensureKeyExists(docId);
+      if (resolvedKey) {
+        console.log(`✅ Using docId as final path check: ${resolvedKey}`);
+      }
+    }
+
+    // Step 7: If still no key found, try to extract filename from s3Key and use it
+    if (!resolvedKey && s3Key) {
+      const extractedFileName = extractFileNameFromS3Key(s3Key);
+      if (extractedFileName && !resolvedFileName) {
+        resolvedFileName = extractedFileName;
+        console.log(`📝 Extracted filename from s3Key: ${extractedFileName}`);
+      }
+    }
+
+    if (!resolvedKey) {
+      console.error(`❌ Could not find file for download:`, { s3Key, docId, candidateIds: Array.from(candidateIds) });
+      return res.status(404).json({
+        success: false,
+        message: 'The requested document is no longer available in storage. It may have been moved or deleted.'
+      });
+    }
+
+    // Final verification before generating URL
+    const finalExists = await s3ObjectExists(resolvedKey);
+    if (!finalExists) {
+      console.error(`❌ Final key check failed: ${resolvedKey} does not exist in S3`);
+      return res.status(404).json({
+        success: false,
+        message: 'The requested document is no longer available in storage. It may have been moved or deleted.'
+      });
+    }
+
+    const downloadUrl = await getS3DownloadUrl(resolvedKey, expiresIn, resolvedFileName);
+    console.log(`✅ Generated download URL for: ${resolvedKey}, filename: ${resolvedFileName || 'not provided'}`);
+
+    return res.json({
+      success: true,
       message: 'Download URL generated successfully',
-      data: { downloadUrl }
+      data: { downloadUrl, s3Key: resolvedKey, fileName: resolvedFileName }
     });
   } catch (error: any) {
     console.error('Error generating download URL:', error);

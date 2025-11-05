@@ -1,3 +1,5 @@
+import { generateS3Url } from './s3Service';
+
 const BASE_URL = process.env.OPENSEARCH_URL as string;
 const USER = process.env.OPENSEARCH_USERNAME as string | undefined;
 const PASS = process.env.OPENSEARCH_PASSWORD as string | undefined;
@@ -688,13 +690,19 @@ export async function getAllChunksForReindexing(size = 1000): Promise<SearchResu
 }
 
 // Update chunk with S3 URL (for re-indexing without requiring knn_vector)
-export async function updateChunkS3Url(chunkId: string, s3Url: string, s3Key: string): Promise<void> {
+export async function updateChunkS3Url(chunkId: string, s3Url: string, s3Key: string, originalFileName?: string): Promise<void> {
   try {
+    const updateDoc: any = {
+      s3_url: s3Url,
+      s3_key: s3Key
+    };
+    
+    if (originalFileName) {
+      updateDoc.original_file_name = originalFileName;
+    }
+
     const updateBody = {
-      doc: {
-        s3_url: s3Url,
-        s3_key: s3Key
-      }
+      doc: updateDoc
     };
 
     await request(`/${CHUNKS_INDEX}/_update/${encodeURIComponent(chunkId)}`, {
@@ -702,9 +710,84 @@ export async function updateChunkS3Url(chunkId: string, s3Url: string, s3Key: st
       body: JSON.stringify(updateBody)
     });
 
-    console.log(`✅ Updated chunk ${chunkId} with S3 URL`);
+    console.log(`✅ Updated chunk ${chunkId} with S3 URL${originalFileName ? ` and filename ${originalFileName}` : ''}`);
   } catch (error) {
     console.error(`❌ Failed to update chunk ${chunkId}:`, error);
+    throw error;
+  }
+}
+
+export async function updateDocumentS3KeyReferences(params: {
+  docId?: string;
+  oldKey?: string;
+  newKey: string;
+  originalFileName?: string | null;
+}): Promise<void> {
+  const should: any[] = [];
+
+  if (params.docId) {
+    should.push({ term: { doc_id: params.docId } });
+  }
+
+  if (params.oldKey) {
+    should.push({ term: { s3_key: params.oldKey } });
+    should.push({ term: { doc_id: params.oldKey } });
+  }
+
+  if (should.length === 0) {
+    console.log('ℹ️ updateDocumentS3KeyReferences skipped - no matching criteria provided');
+    return;
+  }
+
+  const s3Url = generateS3Url(params.newKey);
+  const fileName = params.originalFileName ?? (params.newKey.split('/').pop() || undefined);
+  const newDocId = params.docId ?? params.newKey;
+
+  const body = {
+    script: {
+      source: `
+        ctx._source.s3_key = params.newKey;
+        ctx._source.s3_url = params.newUrl;
+        if (params.fileName != null) {
+          ctx._source.original_file_name = params.fileName;
+        }
+        if (params.oldKey != null && ctx._source.doc_id == params.oldKey) {
+          ctx._source.doc_id = params.newDocId;
+        }
+      `,
+      params: {
+        newKey: params.newKey,
+        newUrl: s3Url,
+        fileName,
+        oldKey: params.oldKey,
+        newDocId
+      }
+    },
+    query: {
+      bool: {
+        should,
+        minimum_should_match: 1
+      }
+    }
+  };
+
+  try {
+    await request(`/${CHUNKS_INDEX}/_update_by_query`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    });
+    console.log('✅ Updated document S3 key references in OpenSearch', {
+      docId: params.docId,
+      oldKey: params.oldKey,
+      newKey: params.newKey
+    });
+  } catch (error) {
+    console.error('❌ Failed to update document S3 references:', {
+      docId: params.docId,
+      oldKey: params.oldKey,
+      newKey: params.newKey,
+      error
+    });
     throw error;
   }
 }

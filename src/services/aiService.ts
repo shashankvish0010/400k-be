@@ -42,6 +42,26 @@ export interface ImageAnalysisOptions {
   maxTokens?: number;
 }
 
+export interface DocumentSnippet {
+  chunk_id: string;
+  text: string;
+  score?: number;
+  page_number?: number;
+  section_title?: string;
+  clause_number?: string;
+}
+
+export interface DocumentMatch {
+  doc_id?: string;
+  original_file_name?: string;
+  s3_url?: string;
+  s3_key?: string;
+  bestScore: number;
+  totalMatches: number;
+  pageNumbers: number[];
+  topSnippets: DocumentSnippet[];
+}
+
 export interface ChatResponse {
   text: string;
   model: string;
@@ -63,6 +83,8 @@ export interface ChatResponse {
     clause_number?: string;
     source_context?: string;
   }>;
+  documentMatches?: DocumentMatch[];
+  llmContextChunkIds?: string[];
   // Raw provider response for debugging if needed
   raw?: unknown;
 }
@@ -749,6 +771,8 @@ class AIService implements AIProviderAdapter {
       maxResults?: number;
       minScore?: number;
       searchType?: 'vector' | 'text' | 'hybrid';
+      displayLimit?: number;
+      llmLimit?: number;
     } = {},
     chatOptions?: ChatRequestOptions
   ): Promise<ChatResponse> {
@@ -764,6 +788,20 @@ class AIService implements AIProviderAdapter {
     let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
     let searchResults: any[] = [];
     let searchResultsForSources: any[] = [];
+    let llmContextChunkIds: string[] = [];
+    let documentMatches: DocumentMatch[] = [];
+
+    const resolvedLlmLimit = typeof searchOptions.llmLimit === 'number' && Number.isFinite(searchOptions.llmLimit) && searchOptions.llmLimit > 0
+      ? Math.floor(searchOptions.llmLimit)
+      : 5;
+    const resolvedDisplayLimitCandidate = typeof searchOptions.displayLimit === 'number' && Number.isFinite(searchOptions.displayLimit) && searchOptions.displayLimit > 0
+      ? Math.floor(searchOptions.displayLimit)
+      : (typeof searchOptions.maxResults === 'number' && Number.isFinite(searchOptions.maxResults) && searchOptions.maxResults > 0
+        ? Math.floor(searchOptions.maxResults)
+        : 20);
+    const llmLimit = Math.max(1, resolvedLlmLimit);
+    const displayLimit = Math.max(llmLimit, resolvedDisplayLimitCandidate);
+    const searchLimit = Math.max(displayLimit, llmLimit);
 
     try {
       console.log('🧠 Generating embedding for user input...');
@@ -783,7 +821,9 @@ class AIService implements AIProviderAdapter {
         userInput: userInput.substring(0, 100) + '...',
         queryVectorLength: queryVector.length,
         searchOptions: {
-          size: searchOptions.maxResults || 5,
+          size: searchLimit,
+          displayLimit,
+          llmLimit,
           tenantId: searchOptions.tenantId,
           docId: searchOptions.docId,
           minScore: searchOptions.minScore
@@ -796,7 +836,7 @@ class AIService implements AIProviderAdapter {
           case 'vector':
             console.log('🔍 Executing vector search...');
             searchResults = await searchChunksByVector(queryVector, {
-              size: searchOptions.maxResults || 5,
+              size: searchLimit,
               tenantId: searchOptions.tenantId,
               docId: searchOptions.docId,
               minScore: searchOptions.minScore
@@ -806,7 +846,7 @@ class AIService implements AIProviderAdapter {
           case 'text':
             console.log('🔍 Executing text search...');
             searchResults = await searchChunksByText(userInput, {
-              size: searchOptions.maxResults || 5,
+              size: searchLimit,
               tenantId: searchOptions.tenantId,
               docId: searchOptions.docId,
               minScore: searchOptions.minScore
@@ -817,7 +857,7 @@ class AIService implements AIProviderAdapter {
           default:
             console.log('🔍 Executing hybrid search...');
             searchResults = await searchChunksHybrid(queryVector, userInput, {
-              size: searchOptions.maxResults || 5,
+              size: searchLimit,
               tenantId: searchOptions.tenantId,
               docId: searchOptions.docId,
               minScore: searchOptions.minScore
@@ -844,15 +884,97 @@ class AIService implements AIProviderAdapter {
         }))
       });
 
-      // Store search results in a separate variable to ensure they're not lost
-      searchResultsForSources = [...searchResults];
-      console.log('🔍 Stored search results for sources:', {
-        storedCount: searchResultsForSources.length,
-        sampleStored: searchResultsForSources[0] ? {
-          chunk_id: searchResultsForSources[0].chunk_id,
-          s3_url: searchResultsForSources[0].s3_url,
-          s3_key: searchResultsForSources[0].s3_key
-        } : null
+      const llmResults = searchResults.slice(0, llmLimit);
+      const displayResults = searchResults.slice(0, displayLimit);
+
+      // Persist results for downstream usage (LLM + UI)
+      searchResultsForSources = [...displayResults];
+      llmContextChunkIds = llmResults.map(result => result.chunk_id);
+
+      console.log('🔢 Result limits applied:', {
+        requestedSearchLimit: searchLimit,
+        llmLimit,
+        displayLimit,
+        totalRetrieved: searchResults.length,
+        llmResultCount: llmResults.length,
+        displayResultCount: displayResults.length,
+        llmChunkSample: llmContextChunkIds.slice(0, 5)
+      });
+
+      const documentMatchesMap = new Map<string, {
+        doc_id?: string;
+        original_file_name?: string;
+        s3_url?: string;
+        s3_key?: string;
+        bestScore: number;
+        totalMatches: number;
+        pageNumbersSet: Set<number>;
+        topSnippets: DocumentSnippet[];
+      }>();
+
+      for (const result of displayResults) {
+        const docKey = result?.doc_id || result?.s3_key || result?.original_file_name || result?.chunk_id;
+        if (!docKey) continue;
+
+        const entry = documentMatchesMap.get(docKey) ?? {
+          doc_id: result.doc_id,
+          original_file_name: result.original_file_name,
+          s3_url: result.s3_url,
+          s3_key: result.s3_key,
+          bestScore: typeof result.score === 'number' && Number.isFinite(result.score) ? result.score : 0,
+          totalMatches: 0,
+          pageNumbersSet: new Set<number>(),
+          topSnippets: [] as DocumentSnippet[]
+        };
+
+        entry.totalMatches += 1;
+
+        if (typeof result.score === 'number' && Number.isFinite(result.score) && result.score > entry.bestScore) {
+          entry.bestScore = result.score;
+        }
+
+        if (result.s3_url && !entry.s3_url) {
+          entry.s3_url = result.s3_url;
+        }
+
+        if (result.s3_key && !entry.s3_key) {
+          entry.s3_key = result.s3_key;
+        }
+
+        if (result.page_number !== undefined && result.page_number !== null) {
+          entry.pageNumbersSet.add(result.page_number);
+        }
+
+        if (entry.topSnippets.length < 3 && typeof result.text === 'string' && result.text.length > 0) {
+          entry.topSnippets.push({
+            chunk_id: result.chunk_id,
+            text: result.text,
+            score: result.score,
+            page_number: result.page_number,
+            section_title: result.section_title,
+            clause_number: result.clause_number
+          });
+        }
+
+        documentMatchesMap.set(docKey, entry);
+      }
+
+      documentMatches = Array.from(documentMatchesMap.values())
+        .map(entry => ({
+          doc_id: entry.doc_id,
+          original_file_name: entry.original_file_name,
+          s3_url: entry.s3_url,
+          s3_key: entry.s3_key,
+          bestScore: entry.bestScore,
+          totalMatches: entry.totalMatches,
+          pageNumbers: Array.from(entry.pageNumbersSet).sort((a, b) => a - b),
+          topSnippets: entry.topSnippets
+        }))
+        .sort((a, b) => (b.bestScore ?? 0) - (a.bestScore ?? 0));
+
+      console.log('📚 Aggregated document matches:', {
+        documentCount: documentMatches.length,
+        topDocument: documentMatches[0] || null
       });
 
       // Debug: Check if search results are empty
@@ -893,8 +1015,8 @@ class AIService implements AIProviderAdapter {
         });
       }
 
-      // Transform search results to RAG context format with enhanced source information
-      retrievedContexts = searchResults.map(result => ({
+      // Transform top-N results (LLM limit) to RAG context format with enhanced source information
+      retrievedContexts = llmResults.map(result => ({
         id: result.chunk_id,
         text: result.text,
         score: result.score,
@@ -1061,12 +1183,16 @@ When you have document context available:
 
     const responseWithSources: ChatResponse = {
       ...response,
-      sources
+      sources,
+      documentMatches,
+      llmContextChunkIds
     };
 
     console.log('🔍 Final response with sources:', {
       hasSources: !!responseWithSources.sources,
       sourcesLength: responseWithSources.sources?.length || 0,
+      documentMatchesCount: responseWithSources.documentMatches?.length || 0,
+      llmContextChunkIds: responseWithSources.llmContextChunkIds,
       responseKeys: Object.keys(responseWithSources)
     });
 

@@ -14,6 +14,9 @@ import {
   SearchFilters
 } from '../services/fileBrowserService';
 import { getS3DownloadUrl } from '../services/s3Service';
+import { AppDataSource } from '../Database/config/database';
+import { UploadItem } from '../Database/models/UploadItem';
+import { updateDocumentS3KeyReferences } from '../services/searchService';
 
 const router = Router();
 
@@ -251,6 +254,46 @@ router.post('/move', async (req: AuthenticatedRequest, res: Response): Promise<R
         message: 'Failed to move file'
       });
     }
+
+    const pathParts = newKey.split('/');
+    const newFileName = pathParts[pathParts.length - 1] || null;
+    const newFolderPath = pathParts.length > 1 ? `${pathParts.slice(0, -1).join('/')}/` : null;
+    const parentPath = newFolderPath
+      ? (() => {
+          const trimmed = newFolderPath.endsWith('/') ? newFolderPath.slice(0, -1) : newFolderPath;
+          const segments = trimmed.split('/').filter(Boolean);
+          if (segments.length <= 1) return null;
+          return `${segments.slice(0, -1).join('/')}/`;
+        })()
+      : null;
+
+    try {
+      const uploadItemRepo = AppDataSource.getRepository(UploadItem);
+      const uploadItem = await uploadItemRepo.findOne({ where: { objectKey: oldKey } });
+
+      if (uploadItem) {
+        uploadItem.objectKey = newKey;
+        uploadItem.fileName = newFileName;
+        uploadItem.folderPath = newFolderPath;
+        uploadItem.parentPath = parentPath;
+        await uploadItemRepo.save(uploadItem);
+
+        await updateDocumentS3KeyReferences({
+          docId: uploadItem.id,
+          oldKey,
+          newKey,
+          originalFileName: newFileName ?? uploadItem.originalFileName
+        });
+      } else {
+        await updateDocumentS3KeyReferences({
+          oldKey,
+          newKey,
+          originalFileName: newFileName
+        });
+      }
+    } catch (metaError) {
+      console.error('⚠️ Failed to update metadata after move:', metaError);
+    }
     
     return res.json({
       success: true,
@@ -336,7 +379,7 @@ router.get('/stats', async (req: AuthenticatedRequest, res: Response): Promise<R
  */
 router.post('/download-url', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    const { objectKey, expiresIn = 3600 } = req.body;
+    const { objectKey, expiresIn = 3600, fileName } = req.body;
     
     if (!objectKey) {
       return res.status(400).json({
@@ -345,7 +388,7 @@ router.post('/download-url', async (req: AuthenticatedRequest, res: Response): P
       });
     }
     
-    const downloadUrl = await getS3DownloadUrl(objectKey, parseInt(expiresIn));
+    const downloadUrl = await getS3DownloadUrl(objectKey, parseInt(expiresIn), fileName);
     
     return res.json({
       success: true,

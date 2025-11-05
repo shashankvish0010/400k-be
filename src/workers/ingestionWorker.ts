@@ -683,18 +683,52 @@ export class IngestionWorker {
         throw new Error(`Found ${invalidVectors.length} invalid vectors`);
       }
 
-    // Get original file name from database if itemId is available
+    // Get original file name from database
     let originalFileName: string | undefined;
-    if (itemId) {
-      try {
-        const repo = AppDataSource.getRepository(UploadItem);
-        const item = await repo.findOne({ where: { id: itemId } });
-        if (item) {
-          originalFileName = item.originalFileName;
-          console.log('📄 Retrieved original file name:', originalFileName);
+    try {
+      const repo = AppDataSource.getRepository(UploadItem);
+      let item: UploadItem | null = null;
+
+      if (itemId) {
+        item = await repo.findOne({ where: { id: itemId } });
+      }
+
+      if (!item) {
+        item = await repo.findOne({ where: { objectKey: key } });
+      }
+
+      if (item) {
+        originalFileName = item.originalFileName;
+        console.log('📄 Retrieved original file name from database:', originalFileName);
+      } else {
+        // Fallback: extract filename from S3 key
+        const keyParts = key.split('/');
+        const fileNameFromKey = keyParts[keyParts.length - 1];
+        if (fileNameFromKey && fileNameFromKey !== key) {
+          // Try to extract filename from UUID-filename pattern
+          const uuidMatch = fileNameFromKey.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-(.+)$/i);
+          if (uuidMatch && uuidMatch[1]) {
+            originalFileName = uuidMatch[1];
+            console.log('📄 Extracted original file name from S3 key:', originalFileName);
+          } else if (fileNameFromKey.includes('.')) {
+            // Use the key as filename if it looks like a file
+            originalFileName = fileNameFromKey;
+            console.log('📄 Using filename from S3 key:', originalFileName);
+          }
         }
-      } catch (error) {
-        console.warn('⚠️ Could not retrieve original file name from database:', error);
+      }
+    } catch (error) {
+      console.warn('⚠️ Could not retrieve original file name:', error);
+      // Last resort: extract from key
+      const keyParts = key.split('/');
+      const fileNameFromKey = keyParts[keyParts.length - 1];
+      if (fileNameFromKey && fileNameFromKey !== key) {
+        const uuidMatch = fileNameFromKey.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-(.+)$/i);
+        if (uuidMatch && uuidMatch[1]) {
+          originalFileName = uuidMatch[1];
+        } else if (fileNameFromKey.includes('.')) {
+          originalFileName = fileNameFromKey;
+        }
       }
     }
 
