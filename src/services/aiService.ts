@@ -801,29 +801,19 @@ class AIService implements AIProviderAdapter {
       searchType?: 'vector' | 'text' | 'hybrid';
       displayLimit?: number;
       llmLimit?: number;
-      querySpec?: import('../types/queryTransformation').QuerySpec;
       conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
     } = {},
-    chatOptions?: ChatRequestOptions,
-    querySpec?: import('../types/queryTransformation').QuerySpec
+    chatOptions?: ChatRequestOptions
   ): Promise<ChatResponse> {
-    // Use QuerySpec if provided, otherwise use searchOptions.querySpec
-    const effectiveQuerySpec = querySpec || searchOptions.querySpec;
+    // Use the user input directly (no query transformation in production)
+    const effectiveQuery = userInput;
     
-    // Use refined query from QuerySpec if available
-    const effectiveQuery = effectiveQuerySpec?.query_text || userInput;
-    
-    // Apply docId filter from QuerySpec if available
-    const effectiveDocId = effectiveQuerySpec?.doc_refs && effectiveQuerySpec.doc_refs.length > 0
-      ? effectiveQuerySpec.doc_refs[0]
-      : searchOptions.docId;
+    // Use docId from searchOptions
+    const effectiveDocId = searchOptions.docId;
 
     console.log('🤖 Starting chatWithSearch:', {
       userInput: userInput.substring(0, 100) + '...',
       effectiveQuery: effectiveQuery.substring(0, 100) + '...',
-      hasQuerySpec: !!effectiveQuerySpec,
-      intent: effectiveQuerySpec?.intent,
-      confidence: effectiveQuerySpec?.confidence,
       searchOptions: {
         ...searchOptions,
         docId: effectiveDocId,
@@ -853,14 +843,13 @@ class AIService implements AIProviderAdapter {
     const searchLimit = Math.max(displayLimit, llmLimit);
 
     try {
-      console.log('🧠 Generating embedding for refined query...');
-      // Generate embedding for the refined query (from QuerySpec if available)
+      console.log('🧠 Generating embedding for query...');
+      // Generate embedding for the user query
       const embedding = await this.embed(effectiveQuery);
       const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
       console.log('✅ Embedding generated:', {
         vectorLength: queryVector.length,
         model: Array.isArray(embedding) ? embedding[0].model : embedding.model,
-        usedRefinedQuery: effectiveQuery !== userInput,
       });
 
       // OpenSearch indices should exist - if they don't, it's a configuration error
@@ -876,16 +865,9 @@ class AIService implements AIProviderAdapter {
           displayLimit,
           llmLimit,
           tenantId: searchOptions.tenantId,
-          docId: effectiveDocId, // Use effective docId from QuerySpec
+          docId: effectiveDocId,
           minScore: searchOptions.minScore
         },
-        querySpec: effectiveQuerySpec ? {
-          intent: effectiveQuerySpec.intent,
-          confidence: effectiveQuerySpec.confidence,
-          hasParties: (effectiveQuerySpec.parties?.length || 0) > 0,
-          hasJurisdictions: (effectiveQuerySpec.jurisdictions?.length || 0) > 0,
-          hasTopics: (effectiveQuerySpec.topics?.length || 0) > 0,
-        } : null,
       });
       
       // Search based on type
@@ -896,32 +878,29 @@ class AIService implements AIProviderAdapter {
             searchResults = await searchChunksByVector(queryVector, {
               size: searchLimit,
               tenantId: searchOptions.tenantId,
-              docId: effectiveDocId, // Use effective docId from QuerySpec
+              docId: effectiveDocId,
               minScore: searchOptions.minScore,
-              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
             console.log('✅ Vector search completed, results:', searchResults.length);
             break;
           case 'text':
             console.log('🔍 Executing text search...');
-            searchResults = await searchChunksByText(effectiveQuery, { // Use refined query
+            searchResults = await searchChunksByText(effectiveQuery, {
               size: searchLimit,
               tenantId: searchOptions.tenantId,
-              docId: effectiveDocId, // Use effective docId from QuerySpec
+              docId: effectiveDocId,
               minScore: searchOptions.minScore,
-              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
             console.log('✅ Text search completed, results:', searchResults.length);
             break;
           case 'hybrid':
           default:
             console.log('🔍 Executing hybrid search...');
-            searchResults = await searchChunksHybrid(queryVector, effectiveQuery, { // Use refined query
+            searchResults = await searchChunksHybrid(queryVector, effectiveQuery, {
               size: searchLimit,
               tenantId: searchOptions.tenantId,
-              docId: effectiveDocId, // Use effective docId from QuerySpec
+              docId: effectiveDocId,
               minScore: searchOptions.minScore,
-              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
             console.log('✅ Hybrid search completed, results:', searchResults.length);
             break;
