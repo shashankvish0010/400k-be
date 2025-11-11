@@ -434,7 +434,11 @@ export interface RagContext {
   }>;
 }
 
-function buildRagMessages(userInput: string, ctx?: RagContext): ChatMessage[] {
+function buildRagMessages(
+  userInput: string, 
+  ctx?: RagContext,
+  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>
+): ChatMessage[] {
   const system = ctx?.systemPrompt
     || `You are a helpful legal assistant and personal document assistant. 
 
@@ -469,11 +473,28 @@ When you have document context available:
   const userWithContext = contextBlock
     ? `Context:\n${contextBlock}\n\nUser Question:\n${userInput}`
     : userInput;
-    
-  return [
+  
+  // Build messages array with conversation history
+  const messages: ChatMessage[] = [
     { role: 'system', content: system },
-    { role: 'user', content: userWithContext },
   ];
+  
+  // Add conversation history as separate messages if available
+  // Limit to last 20 messages (10 user + 10 assistant pairs) to avoid token limits
+  if (conversationHistory && conversationHistory.length > 0) {
+    const recentHistory = conversationHistory.slice(-20);
+    for (const msg of recentHistory) {
+      messages.push({
+        role: msg.type === 'user' ? 'user' : 'assistant',
+        content: msg.content
+      });
+    }
+  }
+  
+  // Add the current user message with RAG context
+  messages.push({ role: 'user', content: userWithContext });
+    
+  return messages;
 }
 
 class AIService implements AIProviderAdapter {
@@ -541,14 +562,21 @@ class AIService implements AIProviderAdapter {
   }
 
   // High-level helpers for RAG flows
-  async chatWithRag(userInput: string, rag: RagContext, options?: ChatRequestOptions): Promise<ChatResponse> {
+  async chatWithRag(
+    userInput: string, 
+    rag: RagContext, 
+    options?: ChatRequestOptions,
+    conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>
+  ): Promise<ChatResponse> {
     console.log('🔧 Building RAG messages...');
-    const messages = buildRagMessages(userInput, rag);
+    const messages = buildRagMessages(userInput, rag, conversationHistory);
     console.log('📋 RAG messages built:', {
       messageCount: messages.length,
       systemPrompt: messages[0]?.content?.substring(0, 200) + '...',
-      userMessageLength: messages[1]?.content?.length || 0,
-      hasContext: rag.retrievedContexts && rag.retrievedContexts.length > 0
+      lastMessageLength: messages[messages.length - 1]?.content?.length || 0,
+      hasContext: rag.retrievedContexts && rag.retrievedContexts.length > 0,
+      hasHistory: conversationHistory && conversationHistory.length > 0,
+      historyLength: conversationHistory?.length || 0
     });
     
     console.log('🚀 Calling LLM adapter...');
@@ -773,12 +801,33 @@ class AIService implements AIProviderAdapter {
       searchType?: 'vector' | 'text' | 'hybrid';
       displayLimit?: number;
       llmLimit?: number;
+      querySpec?: import('../types/queryTransformation').QuerySpec;
+      conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
     } = {},
-    chatOptions?: ChatRequestOptions
+    chatOptions?: ChatRequestOptions,
+    querySpec?: import('../types/queryTransformation').QuerySpec
   ): Promise<ChatResponse> {
+    // Use QuerySpec if provided, otherwise use searchOptions.querySpec
+    const effectiveQuerySpec = querySpec || searchOptions.querySpec;
+    
+    // Use refined query from QuerySpec if available
+    const effectiveQuery = effectiveQuerySpec?.query_text || userInput;
+    
+    // Apply docId filter from QuerySpec if available
+    const effectiveDocId = effectiveQuerySpec?.doc_refs && effectiveQuerySpec.doc_refs.length > 0
+      ? effectiveQuerySpec.doc_refs[0]
+      : searchOptions.docId;
+
     console.log('🤖 Starting chatWithSearch:', {
       userInput: userInput.substring(0, 100) + '...',
-      searchOptions,
+      effectiveQuery: effectiveQuery.substring(0, 100) + '...',
+      hasQuerySpec: !!effectiveQuerySpec,
+      intent: effectiveQuerySpec?.intent,
+      confidence: effectiveQuerySpec?.confidence,
+      searchOptions: {
+        ...searchOptions,
+        docId: effectiveDocId,
+      },
       timestamp: new Date().toISOString()
     });
 
@@ -804,13 +853,14 @@ class AIService implements AIProviderAdapter {
     const searchLimit = Math.max(displayLimit, llmLimit);
 
     try {
-      console.log('🧠 Generating embedding for user input...');
-      // Generate embedding for the user input
-      const embedding = await this.embed(userInput);
+      console.log('🧠 Generating embedding for refined query...');
+      // Generate embedding for the refined query (from QuerySpec if available)
+      const embedding = await this.embed(effectiveQuery);
       const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
       console.log('✅ Embedding generated:', {
         vectorLength: queryVector.length,
-        model: Array.isArray(embedding) ? embedding[0].model : embedding.model
+        model: Array.isArray(embedding) ? embedding[0].model : embedding.model,
+        usedRefinedQuery: effectiveQuery !== userInput,
       });
 
       // OpenSearch indices should exist - if they don't, it's a configuration error
@@ -818,16 +868,24 @@ class AIService implements AIProviderAdapter {
 
       console.log('🔍 Searching OpenSearch with type:', searchOptions.searchType || 'hybrid');
       console.log('🔍 Search parameters:', {
-        userInput: userInput.substring(0, 100) + '...',
+        originalInput: userInput.substring(0, 100) + '...',
+        effectiveQuery: effectiveQuery.substring(0, 100) + '...',
         queryVectorLength: queryVector.length,
         searchOptions: {
           size: searchLimit,
           displayLimit,
           llmLimit,
           tenantId: searchOptions.tenantId,
-          docId: searchOptions.docId,
+          docId: effectiveDocId, // Use effective docId from QuerySpec
           minScore: searchOptions.minScore
-        }
+        },
+        querySpec: effectiveQuerySpec ? {
+          intent: effectiveQuerySpec.intent,
+          confidence: effectiveQuerySpec.confidence,
+          hasParties: (effectiveQuerySpec.parties?.length || 0) > 0,
+          hasJurisdictions: (effectiveQuerySpec.jurisdictions?.length || 0) > 0,
+          hasTopics: (effectiveQuerySpec.topics?.length || 0) > 0,
+        } : null,
       });
       
       // Search based on type
@@ -838,29 +896,32 @@ class AIService implements AIProviderAdapter {
             searchResults = await searchChunksByVector(queryVector, {
               size: searchLimit,
               tenantId: searchOptions.tenantId,
-              docId: searchOptions.docId,
-              minScore: searchOptions.minScore
+              docId: effectiveDocId, // Use effective docId from QuerySpec
+              minScore: searchOptions.minScore,
+              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
             console.log('✅ Vector search completed, results:', searchResults.length);
             break;
           case 'text':
             console.log('🔍 Executing text search...');
-            searchResults = await searchChunksByText(userInput, {
+            searchResults = await searchChunksByText(effectiveQuery, { // Use refined query
               size: searchLimit,
               tenantId: searchOptions.tenantId,
-              docId: searchOptions.docId,
-              minScore: searchOptions.minScore
+              docId: effectiveDocId, // Use effective docId from QuerySpec
+              minScore: searchOptions.minScore,
+              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
             console.log('✅ Text search completed, results:', searchResults.length);
             break;
           case 'hybrid':
           default:
             console.log('🔍 Executing hybrid search...');
-            searchResults = await searchChunksHybrid(queryVector, userInput, {
+            searchResults = await searchChunksHybrid(queryVector, effectiveQuery, { // Use refined query
               size: searchLimit,
               tenantId: searchOptions.tenantId,
-              docId: searchOptions.docId,
-              minScore: searchOptions.minScore
+              docId: effectiveDocId, // Use effective docId from QuerySpec
+              minScore: searchOptions.minScore,
+              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
             console.log('✅ Hybrid search completed, results:', searchResults.length);
             break;
@@ -1074,8 +1135,9 @@ When you have document context available:
     };
 
     console.log('🎯 Calling LLM with RAG context...');
-    // Generate response with RAG
-    const response = await this.chatWithRag(userInput, ragContext, chatOptions);
+    // Generate response with RAG, including conversation history
+    const conversationHistory = searchOptions.conversationHistory;
+    const response = await this.chatWithRag(userInput, ragContext, chatOptions, conversationHistory);
     
     console.log('✅ LLM response generated:', {
       responseLength: response.text.length,

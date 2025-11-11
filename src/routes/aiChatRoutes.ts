@@ -2,9 +2,12 @@ import { Router, Request, Response } from 'express';
 import { authenticateToken } from '../middleware/auth';
 import aiService from '../services/aiService';
 import { validateAndFixIndexMapping } from '../services/searchService';
+import { createAndProcessQuery } from '../services/queryProcessorService';
+import { ConversationContext } from '../types/queryTransformation';
 import { AppDataSource } from '../Database/config/database';
 import { ChatSession } from '../Database/models/ChatSession';
 import { ChatMessage } from '../Database/models/ChatMessage';
+import { QueryProcessingState } from '../Database/models/QueryProcessingState';
 
 // Extend Request type to include user
 interface AuthenticatedRequest extends Request {
@@ -83,6 +86,23 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
 
     console.log('🎯 Starting chatWithSearch...');
     
+    // Retrieve conversation history for context
+    let conversationHistory: Array<{ type: 'user' | 'assistant'; content: string }> = [];
+    
+    if (sessionId) {
+      // Fetch recent messages (last 30 for better context)
+      const recentMessages = await messageRepo.find({
+        where: { session: { id: sessionId } },
+        order: { createdAt: 'ASC' }, // Get chronological order
+        take: 30,
+      });
+      
+      conversationHistory = recentMessages.map((msg) => ({
+        type: msg.type,
+        content: msg.content,
+      }));
+    }
+    
     let response;
     let effectiveSearchOptions = searchOptions;
     
@@ -101,6 +121,7 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
     } else {
       // Determine if we should search in specific documents
       let docIdFilter: string | undefined;
+      
       if (searchMode === 'document' && session.attachedDocuments && session.attachedDocuments.length > 0) {
         // For now, we'll search in the first attached document
         // TODO: Implement multi-document search in OpenSearch
@@ -133,7 +154,8 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
         tenantId: req.user?.tenantId,
         docId: docIdFilter,
         minScore: searchOptions.minScore ?? 0.7,
-        searchType: searchOptions.searchType || 'hybrid'
+        searchType: searchOptions.searchType || 'hybrid',
+        conversationHistory, // Pass conversation history for context
       };
 
       // Use RAG with search for context
@@ -348,6 +370,207 @@ router.post('/debug/test-ai-service', async (req: AuthenticatedRequest, res: Res
     return res.status(500).json({ 
       success: false, 
       message: 'Test AI service failed', 
+      error: error?.message 
+    });
+  }
+});
+
+// Async chat endpoint - returns processing ID immediately
+router.post('/send-async', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    console.log('🔵 Async AI Chat API Request received:', {
+      method: req.method,
+      url: req.url,
+      body: req.body,
+      user: req.user,
+      timestamp: new Date().toISOString()
+    });
+
+    const { message, searchOptions = {}, sessionId, searchMode = 'all' } = req.body;
+    
+    if (!message) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Message is required' 
+      });
+    }
+
+    const userId = req.user?.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'User not authenticated' });
+    }
+
+    // Get or create session
+    let session: ChatSession | undefined;
+    const sessionRepo = AppDataSource.getRepository(ChatSession);
+    const userRepo = AppDataSource.getRepository('User');
+
+    if (sessionId) {
+      const foundSession = await sessionRepo.findOne({
+        where: { 
+          id: sessionId,
+          user: { id: userId }
+        }
+      });
+
+      if (!foundSession) {
+        return res.status(404).json({ success: false, message: 'Chat session not found' });
+      }
+      session = foundSession;
+    } else {
+      // Create new session
+      const user = await userRepo.findOne({ where: { id: userId } });
+      if (!user) {
+        return res.status(404).json({ success: false, message: 'User not found' });
+      }
+
+      session = sessionRepo.create({
+        user,
+        title: message.substring(0, 50) + (message.length > 50 ? '...' : ''),
+        status: 'active',
+        messageCount: 0
+      });
+      session = await sessionRepo.save(session);
+    }
+
+    // Retrieve conversation context
+    const messageRepo = AppDataSource.getRepository(ChatMessage);
+    let conversationContext: ConversationContext | undefined;
+    let conversationHistory: Array<{ type: 'user' | 'assistant'; content: string }> = [];
+    
+    if (sessionId) {
+      const recentMessages = await messageRepo.find({
+        where: { session: { id: sessionId } },
+        order: { createdAt: 'ASC' },
+        take: 30,
+      });
+      
+      conversationHistory = recentMessages.map((msg) => ({
+        type: msg.type,
+        content: msg.content,
+      }));
+      
+      conversationContext = {
+        recentMessages: recentMessages.map((msg) => ({
+          type: msg.type,
+          content: msg.content,
+          createdAt: msg.createdAt,
+        })),
+        attachedDocuments: session.attachedDocuments || [],
+        activeDocuments: session.attachedDocuments || [],
+      };
+    } else if (session.attachedDocuments && session.attachedDocuments.length > 0) {
+      conversationContext = {
+        attachedDocuments: session.attachedDocuments,
+        activeDocuments: session.attachedDocuments,
+      };
+    }
+
+    // Determine docId filter
+    let docIdFilter: string | undefined;
+    if (searchMode === 'document' && session.attachedDocuments && session.attachedDocuments.length > 0) {
+      docIdFilter = session.attachedDocuments[0].docId;
+    }
+
+    const resolvedLlmLimit = typeof searchOptions.llmLimit === 'number' && Number.isFinite(searchOptions.llmLimit) && searchOptions.llmLimit > 0
+      ? Math.floor(searchOptions.llmLimit)
+      : 5;
+    const resolvedDisplayLimitCandidate = typeof searchOptions.displayLimit === 'number' && Number.isFinite(searchOptions.displayLimit) && searchOptions.displayLimit > 0
+      ? Math.floor(searchOptions.displayLimit)
+      : Math.max((typeof searchOptions.maxResults === 'number' && Number.isFinite(searchOptions.maxResults) && searchOptions.maxResults > 0
+          ? Math.floor(searchOptions.maxResults)
+          : 20), 5);
+    const llmLimit = Math.max(1, resolvedLlmLimit);
+    const displayLimit = Math.max(llmLimit, resolvedDisplayLimitCandidate);
+
+    const effectiveSearchOptions = {
+      ...searchOptions,
+      maxResults: displayLimit,
+      displayLimit,
+      llmLimit,
+      tenantId: req.user?.tenantId,
+      docId: docIdFilter,
+      minScore: searchOptions.minScore ?? 0.7,
+      searchType: searchOptions.searchType || 'hybrid',
+      conversationHistory, // Pass conversation history for context
+    };
+
+    // Create processing state and start async processing
+    const processing = await createAndProcessQuery(
+      userId,
+      message,
+      conversationContext,
+      effectiveSearchOptions,
+      session.id
+    );
+
+    return res.json({
+      success: true,
+      message: 'Query processing started',
+      data: {
+        processingId: processing.id,
+        status: processing.status,
+        sessionId: session.id,
+        createdAt: processing.createdAt,
+      }
+    });
+  } catch (error: any) {
+    console.error('❌ Async chat error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to start async processing', 
+      error: error?.message 
+    });
+  }
+});
+
+// Get processing status and result
+router.get('/status/:processingId', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { processingId } = req.params;
+    const userId = req.user?.userId || req.user?.id;
+    
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'User not authenticated' });
+    }
+
+    const processingRepo = AppDataSource.getRepository(QueryProcessingState);
+    const processing = await processingRepo.findOne({
+      where: { 
+        id: processingId,
+        user: { id: userId }
+      },
+      relations: ['session'],
+    });
+
+    if (!processing) {
+      return res.status(404).json({ 
+        success: false, 
+        message: 'Processing state not found' 
+      });
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        id: processing.id,
+        status: processing.status,
+        rawQuery: processing.rawQuery,
+        querySpec: processing.querySpec,
+        response: processing.response,
+        errorMessage: processing.errorMessage,
+        metadata: processing.metadata,
+        createdAt: processing.createdAt,
+        startedAt: processing.startedAt,
+        completedAt: processing.completedAt,
+        sessionId: processing.session?.id,
+      }
+    });
+  } catch (error: any) {
+    console.error('❌ Get processing status error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to get processing status', 
       error: error?.message 
     });
   }
