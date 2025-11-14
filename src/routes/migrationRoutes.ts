@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, Request, Response } from 'express';
 import { authenticateToken } from '../middleware/auth';
 import { AppDataSource } from '../Database/config/database';
 import { S3DocumentManifest } from '../Database/models/S3DocumentManifest';
@@ -19,7 +19,7 @@ interface AuthenticatedRequest extends Request {
  * GET /api/v1/migration/stats
  * Get overall migration statistics
  */
-router.get('/stats', async (req: AuthenticatedRequest, res) => {
+router.get('/stats', async (req: AuthenticatedRequest, res: Response) => {
   try {
     const manifestRepo = AppDataSource.getRepository(S3DocumentManifest);
 
@@ -57,9 +57,9 @@ router.get('/stats', async (req: AuthenticatedRequest, res) => {
  * POST /api/v1/migration/discover-recent
  * Trigger manual discovery of recent S3 files
  */
-router.post('/discover-recent', async (req: AuthenticatedRequest, res) => {
+router.post('/discover-recent', async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const hours = parseInt(req.body.hours || '24', 10);
+    const hours = parseInt((req.body?.hours || '24') as string, 10);
     const cutoffTime = new Date(Date.now() - hours * 60 * 60 * 1000);
 
     // This is a simplified version - full discovery logic is in the worker
