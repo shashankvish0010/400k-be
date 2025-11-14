@@ -124,19 +124,19 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     
     try {
       // Try using qpdf first (fastest, most reliable)
-      const { execFile } = await import('node:child_process');
-      const { promisify } = await import('node:util');
-      const run = promisify(execFile);
-      
-      await run('qpdf', [
-        fullPdfPath,
-        chunkPdfPath,
-        '--pages',
-        fullPdfPath,
-        `${startPage}-${endPage}`,
-        '--'
-      ]);
-      
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const run = promisify(execFile);
+    
+    await run('qpdf', [
+      fullPdfPath,
+      chunkPdfPath,
+      '--pages',
+      fullPdfPath,
+      `${startPage}-${endPage}`,
+      '--'
+    ]);
+    
       console.log(`✅ Extracted pages ${startPage}-${endPage} to chunk PDF using qpdf`);
       
       // Delete full PDF to free up space
@@ -181,10 +181,10 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           await fs.writeFile(chunkPdfPath, chunkPdfBytes);
           
           console.log(`✅ Extracted pages ${startPage}-${endPage} using pdf-lib fallback`);
-          
-          // Delete full PDF to free up space
-          await fs.unlink(fullPdfPath);
-          fullPdfPath = null;
+    
+    // Delete full PDF to free up space
+    await fs.unlink(fullPdfPath);
+    fullPdfPath = null;
           
         } catch (pdfLibError: any) {
           // pdf-lib also failed - last resort: use full PDF and extract text from relevant pages
@@ -211,10 +211,21 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     // Step 3a: Try normal text extraction first (fast, no OCR)
     console.log(`📝 Extracting text from chunk ${chunkIndex} (without OCR first)...`);
     try {
-      text = await pdftotextBuffer(chunkBuffer);
+      // Wrap pdftotext in an additional timeout layer for extra safety
+      const extractionPromise = pdftotextBuffer(chunkBuffer);
+      const timeoutPromise = new Promise<string>((_, reject) => 
+        setTimeout(() => reject(new Error('pdftotext extraction timeout after 90 seconds')), 90000)
+      );
+      text = await Promise.race([extractionPromise, timeoutPromise]);
     } catch (pdftotextError: any) {
-      // Fallback to pdf-parse if pdftotext is not available
-      console.warn(`⚠️ pdftotext not available, using pdf-parse fallback: ${pdftotextError.message}`);
+      const errorMsg = pdftotextError?.message || String(pdftotextError);
+      const isTimeout = errorMsg.includes('timeout') || errorMsg.includes('ETIMEDOUT');
+      
+      if (isTimeout) {
+        console.warn(`⚠️ pdftotext timed out, using pdf-parse fallback: ${errorMsg}`);
+      } else {
+        console.warn(`⚠️ pdftotext not available, using pdf-parse fallback: ${errorMsg}`);
+      }
       try {
         // Validate PDF buffer before parsing
         if (!chunkBuffer || chunkBuffer.length === 0) {
@@ -276,12 +287,24 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           text = ocrResult.text;
           console.log(`✅ OCR completed for chunk ${chunkIndex}, using OCR sidecar text: ${text.length} characters`);
         } else {
-          // Re-extract text after OCR
+        // Re-extract text after OCR
           try {
-            text = await pdftotextBuffer(processedPdfBuffer);
+            // Wrap pdftotext in an additional timeout layer for extra safety
+            const extractionPromise = pdftotextBuffer(processedPdfBuffer);
+            const timeoutPromise = new Promise<string>((_, reject) => 
+              setTimeout(() => reject(new Error('pdftotext extraction timeout after 90 seconds')), 90000)
+            );
+            text = await Promise.race([extractionPromise, timeoutPromise]);
           } catch (pdftotextError2: any) {
             // Fallback to pdf-parse
-            console.warn(`⚠️ pdftotext not available after OCR, using pdf-parse fallback: ${pdftotextError2.message}`);
+            const errorMsg2 = pdftotextError2?.message || String(pdftotextError2);
+            const isTimeout2 = errorMsg2.includes('timeout') || errorMsg2.includes('ETIMEDOUT');
+            
+            if (isTimeout2) {
+              console.warn(`⚠️ pdftotext timed out after OCR, using pdf-parse fallback: ${errorMsg2}`);
+            } else {
+              console.warn(`⚠️ pdftotext not available after OCR, using pdf-parse fallback: ${errorMsg2}`);
+            }
             try {
               // Validate PDF buffer before parsing
               if (!processedPdfBuffer || processedPdfBuffer.length === 0) {
@@ -324,7 +347,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
               text = '';
             }
           }
-          console.log(`✅ OCR completed for chunk ${chunkIndex}, extracted ${text.length} characters`);
+        console.log(`✅ OCR completed for chunk ${chunkIndex}, extracted ${text.length} characters`);
         }
         // Cleanup OCR temp directory
         try {
