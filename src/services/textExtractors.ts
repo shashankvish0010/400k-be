@@ -1,7 +1,7 @@
 export interface ExtractResult {
   text: string;
   pageCount?: number;
-  extractionMethod?: 'native' | 'ocr' | 'pdftotext';
+  extractionMethod?: 'native' | 'ocr';
   wordCount?: number;
 }
 
@@ -319,7 +319,7 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
     return { text: buffer.toString('utf8') };
   }
 
-  // PDF - New simple approach: pdftotext first, then OCR if word count < 100
+  // PDF - New simple approach: pdf-parse first, then OCR if word count < 100
   if (type === 'application/pdf' || ext === 'pdf' || contentType?.includes('pdf')) {
     console.log('📄 Starting PDF extraction with new approach');
     return await extractPdf(buffer);

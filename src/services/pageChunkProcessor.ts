@@ -6,7 +6,6 @@ import { GetObjectCommand } from '@aws-sdk/client-s3';
 import { s3Client } from './s3Service';
 import { splitPdfIntoChunks } from '../utils/qpdf';
 import { ocrPdfBuffer } from '../utils/ocrmypdf';
-import { pdftotextBuffer } from '../utils/pdftotext';
 import { chunkWithLegalStructure } from './chunkService';
 import aiService from './aiService';
 import { indexChunk } from './searchService';
@@ -208,65 +207,48 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     let processedPdfBuffer: Buffer = chunkBuffer;
     let text = '';
     
-    // Step 3a: Try normal text extraction first (fast, no OCR)
-    console.log(`📝 Extracting text from chunk ${chunkIndex} (without OCR first)...`);
+    // Step 3a: Try normal text extraction first (fast, no OCR) using pdf-parse
+    console.log(`📝 Extracting text from chunk ${chunkIndex} using pdf-parse (without OCR first)...`);
     try {
-      // Wrap pdftotext in an additional timeout layer for extra safety
-      const extractionPromise = pdftotextBuffer(chunkBuffer);
-      const timeoutPromise = new Promise<string>((_, reject) => 
-        setTimeout(() => reject(new Error('pdftotext extraction timeout after 90 seconds')), 90000)
-      );
-      text = await Promise.race([extractionPromise, timeoutPromise]);
-    } catch (pdftotextError: any) {
-      const errorMsg = pdftotextError?.message || String(pdftotextError);
-      const isTimeout = errorMsg.includes('timeout') || errorMsg.includes('ETIMEDOUT');
+      // Validate PDF buffer before parsing
+      if (!chunkBuffer || chunkBuffer.length === 0) {
+        throw new Error('PDF buffer is empty or null');
+      }
       
-      if (isTimeout) {
-        console.warn(`⚠️ pdftotext timed out, using pdf-parse fallback: ${errorMsg}`);
+      // Check if buffer starts with PDF header
+      const pdfHeader = chunkBuffer.subarray(0, 4).toString();
+      if (pdfHeader !== '%PDF') {
+        throw new Error('Invalid PDF header - buffer may be corrupted');
+      }
+      
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const pdfParse = require('pdf-parse');
+      // Suppress pdf-parse warnings (it uses console.log and console.warn for font/format warnings)
+      const originalWarn = console.warn;
+      const originalLog = console.log;
+      console.warn = () => {};
+      console.log = () => {};
+      
+      // Wrap in timeout to prevent hanging on corrupted PDFs
+      const parsePromise = pdfParse(chunkBuffer);
+      const timeoutPromise = new Promise((_, reject) => 
+        setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
+      );
+      
+      const res = await Promise.race([parsePromise, timeoutPromise]) as any;
+      console.warn = originalWarn;
+      console.log = originalLog;
+      text = String(res?.text || '');
+      console.log(`✅ pdf-parse extraction completed: ${text.length} characters`);
+    } catch (pdfParseError: any) {
+      const errorMsg = pdfParseError?.message || String(pdfParseError);
+      // Check for the specific "getBytes" error
+      if (errorMsg.includes('getBytes') || errorMsg.includes('Cannot read properties of null')) {
+        console.error(`❌ pdf-parse encountered corrupted PDF structure: ${errorMsg}`);
       } else {
-        console.warn(`⚠️ pdftotext not available, using pdf-parse fallback: ${errorMsg}`);
+        console.error(`❌ pdf-parse failed: ${errorMsg}`);
       }
-      try {
-        // Validate PDF buffer before parsing
-        if (!chunkBuffer || chunkBuffer.length === 0) {
-          throw new Error('PDF buffer is empty or null');
-        }
-        
-        // Check if buffer starts with PDF header
-        const pdfHeader = chunkBuffer.subarray(0, 4).toString();
-        if (pdfHeader !== '%PDF') {
-          throw new Error('Invalid PDF header - buffer may be corrupted');
-        }
-        
-        // eslint-disable-next-line @typescript-eslint/no-var-requires
-        const pdfParse = require('pdf-parse');
-        // Suppress pdf-parse warnings (it uses console.log and console.warn for font/format warnings)
-        const originalWarn = console.warn;
-        const originalLog = console.log;
-        console.warn = () => {};
-        console.log = () => {};
-        
-        // Wrap in timeout to prevent hanging on corrupted PDFs
-        const parsePromise = pdfParse(chunkBuffer);
-        const timeoutPromise = new Promise((_, reject) => 
-          setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
-        );
-        
-        const res = await Promise.race([parsePromise, timeoutPromise]) as any;
-        console.warn = originalWarn;
-        console.log = originalLog;
-        text = String(res?.text || '');
-        console.log(`✅ pdf-parse extraction completed: ${text.length} characters`);
-      } catch (pdfParseError: any) {
-        const errorMsg = pdfParseError?.message || String(pdfParseError);
-        // Check for the specific "getBytes" error
-        if (errorMsg.includes('getBytes') || errorMsg.includes('Cannot read properties of null')) {
-          console.error(`❌ pdf-parse encountered corrupted PDF structure: ${errorMsg}`);
-        } else {
-          console.error(`❌ pdf-parse failed: ${errorMsg}`);
-        }
-        text = ''; // Will trigger OCR fallback
-      }
+      text = ''; // Will trigger OCR fallback
     }
     
     // Step 3b: Check text quality (characters per page threshold)
@@ -287,68 +269,51 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           text = ocrResult.text;
           console.log(`✅ OCR completed for chunk ${chunkIndex}, using OCR sidecar text: ${text.length} characters`);
         } else {
-        // Re-extract text after OCR
+        // Re-extract text after OCR using pdf-parse
           try {
-            // Wrap pdftotext in an additional timeout layer for extra safety
-            const extractionPromise = pdftotextBuffer(processedPdfBuffer);
-            const timeoutPromise = new Promise<string>((_, reject) => 
-              setTimeout(() => reject(new Error('pdftotext extraction timeout after 90 seconds')), 90000)
-            );
-            text = await Promise.race([extractionPromise, timeoutPromise]);
-          } catch (pdftotextError2: any) {
-            // Fallback to pdf-parse
-            const errorMsg2 = pdftotextError2?.message || String(pdftotextError2);
-            const isTimeout2 = errorMsg2.includes('timeout') || errorMsg2.includes('ETIMEDOUT');
+            // Validate PDF buffer before parsing
+            if (!processedPdfBuffer || processedPdfBuffer.length === 0) {
+              throw new Error('PDF buffer is empty or null');
+            }
             
-            if (isTimeout2) {
-              console.warn(`⚠️ pdftotext timed out after OCR, using pdf-parse fallback: ${errorMsg2}`);
+            // Check if buffer starts with PDF header
+            const pdfHeader = processedPdfBuffer.subarray(0, 4).toString();
+            if (pdfHeader !== '%PDF') {
+              throw new Error('Invalid PDF header - buffer may be corrupted');
+            }
+            
+            // eslint-disable-next-line @typescript-eslint/no-var-requires
+            const pdfParse = require('pdf-parse');
+            // Suppress pdf-parse warnings (it uses console.log and console.warn for font/format warnings)
+            const originalWarn = console.warn;
+            const originalLog = console.log;
+            console.warn = () => {};
+            console.log = () => {};
+            
+            // Wrap in timeout to prevent hanging on corrupted PDFs
+            const parsePromise = pdfParse(processedPdfBuffer);
+            const timeoutPromise = new Promise((_, reject) => 
+              setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
+            );
+            
+            const res = await Promise.race([parsePromise, timeoutPromise]) as any;
+            console.warn = originalWarn;
+            console.log = originalLog;
+            text = String(res?.text || '');
+            console.log(`✅ pdf-parse extraction after OCR completed: ${text.length} characters`);
+          } catch (pdfParseError2: any) {
+            const errorMsg = pdfParseError2?.message || String(pdfParseError2);
+            // Check for the specific "getBytes" error
+            if (errorMsg.includes('getBytes') || errorMsg.includes('Cannot read properties of null')) {
+              console.error(`❌ pdf-parse encountered corrupted PDF structure after OCR: ${errorMsg}`);
             } else {
-              console.warn(`⚠️ pdftotext not available after OCR, using pdf-parse fallback: ${errorMsg2}`);
+              console.error(`❌ pdf-parse failed after OCR: ${errorMsg}`);
             }
-            try {
-              // Validate PDF buffer before parsing
-              if (!processedPdfBuffer || processedPdfBuffer.length === 0) {
-                throw new Error('PDF buffer is empty or null');
-              }
-              
-              // Check if buffer starts with PDF header
-              const pdfHeader = processedPdfBuffer.subarray(0, 4).toString();
-              if (pdfHeader !== '%PDF') {
-                throw new Error('Invalid PDF header - buffer may be corrupted');
-              }
-              
-              // eslint-disable-next-line @typescript-eslint/no-var-requires
-              const pdfParse = require('pdf-parse');
-              // Suppress pdf-parse warnings (it uses console.log and console.warn for font/format warnings)
-              const originalWarn = console.warn;
-              const originalLog = console.log;
-              console.warn = () => {};
-              console.log = () => {};
-              
-              // Wrap in timeout to prevent hanging on corrupted PDFs
-              const parsePromise = pdfParse(processedPdfBuffer);
-              const timeoutPromise = new Promise((_, reject) => 
-                setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
-              );
-              
-              const res = await Promise.race([parsePromise, timeoutPromise]) as any;
-              console.warn = originalWarn;
-              console.log = originalLog;
-              text = String(res?.text || '');
-              console.log(`✅ pdf-parse extraction after OCR completed: ${text.length} characters`);
-            } catch (pdfParseError2: any) {
-              const errorMsg = pdfParseError2?.message || String(pdfParseError2);
-              // Check for the specific "getBytes" error
-              if (errorMsg.includes('getBytes') || errorMsg.includes('Cannot read properties of null')) {
-                console.error(`❌ pdf-parse encountered corrupted PDF structure after OCR: ${errorMsg}`);
-              } else {
-                console.error(`❌ pdf-parse failed after OCR: ${errorMsg}`);
-              }
-              text = '';
-            }
+            text = '';
           }
-        console.log(`✅ OCR completed for chunk ${chunkIndex}, extracted ${text.length} characters`);
         }
+        console.log(`✅ OCR completed for chunk ${chunkIndex}, extracted ${text.length} characters`);
+        
         // Cleanup OCR temp directory
         try {
           await fs.rm(ocrResult.workdir, { recursive: true, force: true });
