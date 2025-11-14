@@ -778,9 +778,25 @@ export class IngestionWorker {
       const memUsage = process.memoryUsage();
       const rssMB = Math.round(memUsage.rss / 1024 / 1024);
       
-      if (rssMB > 400) {
-        console.warn(`⚠️ Memory ${rssMB}MB, deferring processing`);
-        throw new Error('Memory threshold exceeded');
+      if (rssMB > 800) { // 80% of 1GB dyno limit
+        console.warn(`⚠️ Memory too high (${rssMB}MB), deferring processing to prevent OOM`);
+        
+        // Update item status if itemId is provided
+        if (itemId) {
+          try {
+            const repo = AppDataSource.getRepository(UploadItem);
+            const item = await repo.findOne({ where: { id: itemId } });
+            if (item) {
+              item.errorMessage = `Memory threshold exceeded (${rssMB}MB) - processing deferred`;
+              await repo.save(item);
+            }
+          } catch (dbError: any) {
+            console.error('❌ Error updating item status:', dbError.message);
+          }
+        }
+        
+        // Don't throw - return gracefully to allow worker to continue
+        return;
       }
     
     console.log(`📊 Starting processing with ${rssMB}MB memory used`);
@@ -1051,6 +1067,30 @@ export class IngestionWorker {
       console.log('🎉 Document processing completed successfully');
       
     } catch (error: any) {
+      const errorMsg = error?.message || String(error);
+      
+      // Use general corrupted PDF detection - catches all PDF-related errors
+      if (isCorruptedPdfError(error)) {
+        console.warn(`⚠️ Document has corrupted PDF structure (non-fatal): ${errorMsg}`);
+        
+        // Update item status if itemId is provided
+        if (itemId) {
+          try {
+            const repo = AppDataSource.getRepository(UploadItem);
+            const item = await repo.findOne({ where: { id: itemId } });
+            if (item) {
+              item.errorMessage = getCorruptedPdfMessage(error);
+              await repo.save(item);
+            }
+          } catch (dbError: any) {
+            console.error('❌ Error updating item status:', dbError.message);
+          }
+        }
+        
+        // Don't throw - allow worker to continue processing other messages
+        return;
+      }
+      
       console.error('❌ Document processing error:', error);
       
       // Check if we should retry

@@ -295,9 +295,19 @@ export async function indexChunk(doc: {
   });
 
   try {
+    // Validate dates before indexing to prevent OpenSearch errors
+    const { filterValidDates } = await import('../utils/dateValidator');
+    const docToIndex = { ...doc };
+    if (docToIndex.dates && Array.isArray(docToIndex.dates)) {
+      docToIndex.dates = filterValidDates(docToIndex.dates);
+      if (docToIndex.dates.length === 0) {
+        delete docToIndex.dates; // Remove empty array
+      }
+    }
+    
     const response = await request(`/${CHUNKS_INDEX}/_doc/${encodeURIComponent(doc.chunk_id)}`, {
       method: 'PUT',
-      body: JSON.stringify(doc),
+      body: JSON.stringify(docToIndex),
     });
     
     console.log('✅ Chunk indexed successfully:', {

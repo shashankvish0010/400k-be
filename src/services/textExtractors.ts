@@ -44,12 +44,30 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
       const pdfParse = require('pdf-parse');
       
       // Wrap in timeout to prevent hanging on corrupted PDFs
-      const parsePromise = pdfParse(buffer);
+      let parseResolved = false;
+      const parsePromise = pdfParse(buffer).then((res: any) => {
+        parseResolved = true;
+        return res;
+      }).catch((err: any) => {
+        parseResolved = true;
+        throw err;
+      });
+      
       const timeoutPromise = new Promise((_, reject) => 
-        setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
+        setTimeout(() => {
+          if (!parseResolved) {
+            reject(new Error('pdf-parse timeout after 30 seconds'));
+          }
+        }, 30000)
       );
       
-      const res = await Promise.race([parsePromise, timeoutPromise]) as any;
+      // Wrap Promise.race in try/catch to catch any errors
+      let res: any;
+      try {
+        res = await Promise.race([parsePromise, timeoutPromise]);
+      } catch (raceError: any) {
+        throw raceError;
+      }
       nativeText = String(res?.text || '');
       const words = nativeText.trim().split(/\s+/).filter((word: string) => word.length > 0);
       wordCount = words.length;
@@ -73,8 +91,10 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
       }
     } catch (pdfParseError: any) {
       const errorMsg = pdfParseError?.message || String(pdfParseError);
-      // Check for the specific "getBytes" error
-      if (errorMsg.includes('getBytes') || errorMsg.includes('Cannot read properties of null')) {
+      
+      // Use general corrupted PDF detection
+      const { isCorruptedPdfError } = await import('../utils/pdfErrorHandler');
+      if (isCorruptedPdfError(pdfParseError)) {
         console.warn('⚠️ pdf-parse encountered corrupted PDF structure, falling back to OCR:', errorMsg);
       } else {
         console.warn('⚠️ pdf-parse failed, falling back to OCR:', errorMsg);

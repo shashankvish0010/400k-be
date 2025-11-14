@@ -85,14 +85,21 @@ Be concise - extract only clear, unambiguous entities.`;
     } catch (parseError) {
       console.warn('⚠️ Failed to parse entity extraction response, using fallback');
       // Fallback to pattern-based extraction
-      entities = extractEntitiesFallback(text);
+      entities = await extractEntitiesFallback(text);
     }
 
-    // Clean up empty arrays
+    // Clean up empty arrays and validate dates
+    const { filterValidDates } = await import('../utils/dateValidator');
     const cleaned: ExtractedEntities = {};
     if (entities.judiciary && entities.judiciary.length > 0) cleaned.judiciary = entities.judiciary;
     if (entities.parties && entities.parties.length > 0) cleaned.parties = entities.parties;
-    if (entities.dates && entities.dates.length > 0) cleaned.dates = entities.dates;
+    if (entities.dates && entities.dates.length > 0) {
+      // Filter out invalid dates (e.g., 2021-02-30)
+      const validDates = filterValidDates(entities.dates);
+      if (validDates.length > 0) {
+        cleaned.dates = validDates;
+      }
+    }
     if (entities.jurisdictions && entities.jurisdictions.length > 0) cleaned.jurisdictions = entities.jurisdictions;
     if (entities.case_names && entities.case_names.length > 0) cleaned.case_names = entities.case_names;
     if (entities.topics && entities.topics.length > 0) cleaned.topics = entities.topics;
@@ -103,7 +110,7 @@ Be concise - extract only clear, unambiguous entities.`;
   } catch (error) {
     console.error('❌ Entity extraction failed:', error);
     // Fallback to pattern-based extraction
-    return extractEntitiesFallback(text);
+    return await extractEntitiesFallback(text);
   }
 }
 
@@ -111,7 +118,7 @@ Be concise - extract only clear, unambiguous entities.`;
  * Fallback pattern-based entity extraction
  * Used when LLM extraction fails
  */
-function extractEntitiesFallback(text: string): ExtractedEntities {
+async function extractEntitiesFallback(text: string): Promise<ExtractedEntities> {
   const entities: ExtractedEntities = {};
 
   // Extract court names
@@ -159,7 +166,12 @@ function extractEntitiesFallback(text: string): ExtractedEntities {
     }
   }
   if (dates.length > 0) {
-    entities.dates = [...new Set(dates)].slice(0, 5); // Limit to 5 most relevant
+    // Filter out invalid dates (e.g., 2021-02-30)
+    const { filterValidDates } = await import('../utils/dateValidator');
+    const validDates = filterValidDates([...new Set(dates)]);
+    if (validDates.length > 0) {
+      entities.dates = validDates.slice(0, 5); // Limit to 5 most relevant
+    }
   }
 
   // Extract jurisdictions (country/state mentions)

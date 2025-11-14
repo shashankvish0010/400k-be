@@ -1211,19 +1211,25 @@ When you have document context available:
 - Provide thorough explanations and detailed analysis based on the context
 - Extract and present all relevant information from the context in a comprehensive manner
 - Be helpful and positive in your responses
+- If the context is related to the question (even if not perfectly matching), you MUST answer based on it - do NOT call the function
 
-IMPORTANT: If the provided context does NOT contain any relevant information to answer the user's question, you MUST call the "no_relevant_documents" function. Do NOT generate a response saying "no documents found" - instead, call the function.`,
+CRITICAL: Only call the "no_relevant_documents" function if the provided context is COMPLETELY UNRELATED to the user's question (e.g., context is about contracts but question is about case law, or context mentions different parties/topics entirely). If the context is even remotely related to the question topic, you MUST answer based on it.`,
       retrievedContexts
     };
 
     console.log('🎯 Calling LLM with RAG context...');
+    
+    // Only provide the function if we have contexts but they might be irrelevant
+    // If we have high-scoring contexts, don't provide the function at all
+    const hasHighScoreContexts = retrievedContexts.some(ctx => (ctx.score || 0) > 0.7);
+    const shouldProvideFunction = !hasHighScoreContexts && retrievedContexts.length > 0;
     
     // Define function for LLM to call when no relevant documents are found
     const noRelevantDocsFunction = {
       type: 'function' as const,
       function: {
         name: 'no_relevant_documents',
-        description: 'Call this function when the provided document context does not contain any relevant information to answer the user\'s question. This will trigger a search for similar files and show a processing message.',
+        description: 'ONLY call this function if the provided document context is COMPLETELY UNRELATED to the user\'s question (e.g., context is about contracts but question is about case law, or context mentions completely different parties/topics). If the context is even remotely related to the question topic, you MUST answer based on it instead of calling this function. This function triggers a search for similar files.',
         parameters: {
           type: 'object',
           properties: {
@@ -1241,16 +1247,18 @@ IMPORTANT: If the provided context does NOT contain any relevant information to 
       }
     };
 
-    // Add function calling support to the chat request
+    // Add function calling support to the chat request (only if we should provide it)
     const functionCallingOptions = {
       ...chatOptions,
-      functions: [noRelevantDocsFunction],
-      functionCall: 'auto' as const
+      functions: shouldProvideFunction ? [noRelevantDocsFunction] : [], // Only provide function if contexts might be irrelevant
+      functionCall: shouldProvideFunction ? ('auto' as const) : undefined // Disable function calling if we have high-score contexts
     };
 
     // Generate response with RAG, including conversation history and function calling
     const conversationHistory = searchOptions.conversationHistory;
-    const response = await this.chatWithRagAndFunctions(userInput, ragContext, functionCallingOptions, conversationHistory, noRelevantDocsFunction);
+    const response = shouldProvideFunction 
+      ? await this.chatWithRagAndFunctions(userInput, ragContext, functionCallingOptions, conversationHistory, noRelevantDocsFunction)
+      : await this.chatWithRag(userInput, ragContext, { ...chatOptions }, conversationHistory); // Use regular RAG without function calling
     
     console.log('✅ LLM response generated:', {
       responseLength: response.text.length,
