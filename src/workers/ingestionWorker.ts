@@ -225,13 +225,8 @@ export class IngestionWorker {
       // Handle custom INGEST_OBJECT messages
       else if (body.type === 'INGEST_OBJECT') {
         console.log('🔄 Processing custom ingest message...');
-        await this.processObject(body);
-      }
-      // Handle large PDF processing
-      else if (body.type === 'PROCESS_LARGE_PDF') {
-        console.log('🔄 Processing large PDF message...');
         
-        // Check file size before processing (500MB limit)
+        // Check file size before processing (100MB limit)
         const key = body.key || '';
         const bucket = body.bucket || BUCKET;
         const fileSizeBytes = await getS3ObjectSize(key);
@@ -240,8 +235,47 @@ export class IngestionWorker {
           const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
           console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
           
-          if (fileSizeMB > 500) {
-            console.warn(`⚠️ File exceeds 500MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+          if (fileSizeMB > 100) {
+            console.warn(`⚠️ File exceeds 100MB limit (${fileSizeMB}MB), skipping processing`);
+            
+            // Update item status if itemId is provided
+            if (body.itemId) {
+              try {
+                const repo = AppDataSource.getRepository(UploadItem);
+                const item = await repo.findOne({ where: { id: body.itemId } });
+                if (item) {
+                  item.errorMessage = `File size (${fileSizeMB}MB) exceeds 100MB processing limit`;
+                  await repo.save(item);
+                  console.log(`✅ Upload item marked with size limit error`);
+                }
+              } catch (dbError: any) {
+                console.error('❌ Error updating item status:', dbError.message);
+              }
+            }
+            
+            // DO NOT delete message - leave it in queue for manual handling
+            console.log('⚠️ Large file message kept in queue (not deleted) - requires manual handling');
+            return;
+          }
+        }
+        
+        await this.processObject(body);
+      }
+      // Handle large PDF processing
+      else if (body.type === 'PROCESS_LARGE_PDF') {
+        console.log('🔄 Processing large PDF message...');
+        
+        // Check file size before processing (100MB limit)
+        const key = body.key || '';
+        const bucket = body.bucket || BUCKET;
+        const fileSizeBytes = await getS3ObjectSize(key);
+        
+        if (fileSizeBytes !== null) {
+          const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
+          console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
+          
+          if (fileSizeMB > 100) {
+            console.warn(`⚠️ File exceeds 100MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
             
             // Update job status to LARGEFILE if itemId exists
             if (body.itemId) {
@@ -256,7 +290,7 @@ export class IngestionWorker {
                 });
                 if (job) {
                   job.status = ProcessingStatus.LARGEFILE;
-                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 500MB processing limit`;
+                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 100MB processing limit`;
                   await jobRepo.save(job);
                   console.log(`✅ Job ${job.jobId} marked as LARGEFILE`);
                 }
@@ -265,9 +299,8 @@ export class IngestionWorker {
               }
             }
             
-            // Delete message to prevent retry (file marked in DB)
-            await deleteMessage(receipt);
-            console.log('✅ Large file message deleted from queue (job marked as LARGEFILE)');
+            // DO NOT delete message - leave it in queue for manual handling
+            console.log('⚠️ Large file message kept in queue (not deleted) - requires manual handling');
             return;
           }
         }
@@ -278,7 +311,7 @@ export class IngestionWorker {
       else if (body.type === 'PROCESS_MANY_PAGES_PDF') {
         console.log('🔄 Processing many pages PDF message...');
         
-        // Check file size before processing (500MB limit)
+        // Check file size before processing (100MB limit)
         const key = body.key || '';
         const bucket = body.bucket || BUCKET;
         const fileSizeBytes = await getS3ObjectSize(key);
@@ -287,8 +320,8 @@ export class IngestionWorker {
           const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
           console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
           
-          if (fileSizeMB > 500) {
-            console.warn(`⚠️ File exceeds 500MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+          if (fileSizeMB > 100) {
+            console.warn(`⚠️ File exceeds 100MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
             
             // Update job status to LARGEFILE if itemId exists
             if (body.itemId) {
@@ -303,7 +336,7 @@ export class IngestionWorker {
                 });
                 if (job) {
                   job.status = ProcessingStatus.LARGEFILE;
-                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 500MB processing limit`;
+                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 100MB processing limit`;
                   await jobRepo.save(job);
                   console.log(`✅ Job ${job.jobId} marked as LARGEFILE`);
                 }
@@ -312,9 +345,8 @@ export class IngestionWorker {
               }
             }
             
-            // Delete message to prevent retry (file marked in DB)
-            await deleteMessage(receipt);
-            console.log('✅ Large file message deleted from queue (job marked as LARGEFILE)');
+            // DO NOT delete message - leave it in queue for manual handling
+            console.log('⚠️ Large file message kept in queue (not deleted) - requires manual handling');
             return;
           }
         }
@@ -341,7 +373,7 @@ export class IngestionWorker {
         } else {
           console.log('🔄 Processing document split message...');
           
-          // Check file size before processing (500MB limit)
+          // Check file size before processing (100MB limit)
           const bucket = body.bucket || BUCKET;
           const fileSizeBytes = await getS3ObjectSize(key);
           
@@ -349,8 +381,8 @@ export class IngestionWorker {
             const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
             console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
             
-            if (fileSizeMB > 500) {
-              console.warn(`⚠️ File exceeds 500MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+            if (fileSizeMB > 100) {
+              console.warn(`⚠️ File exceeds 100MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
               
               // Update job status to LARGEFILE if jobId exists
               if (body.jobId) {
@@ -359,7 +391,7 @@ export class IngestionWorker {
                   const job = await jobRepo.findOne({ where: { jobId: body.jobId } });
                   if (job) {
                     job.status = ProcessingStatus.LARGEFILE;
-                    job.errorMessage = `File size (${fileSizeMB}MB) exceeds 500MB processing limit`;
+                    job.errorMessage = `File size (${fileSizeMB}MB) exceeds 100MB processing limit`;
                     await jobRepo.save(job);
                     console.log(`✅ Job ${body.jobId} marked as LARGEFILE`);
                   }
@@ -368,9 +400,8 @@ export class IngestionWorker {
                 }
               }
               
-              // Delete message to prevent retry (file marked in DB)
-              await deleteMessage(receipt);
-              console.log('✅ Large file message deleted from queue (job marked as LARGEFILE)');
+              // DO NOT delete message - leave it in queue for manual handling
+              console.log('⚠️ Large file message kept in queue (not deleted) - requires manual handling');
               return;
             }
           }
@@ -1166,7 +1197,15 @@ export class IngestionWorker {
       if (result.success) {
         console.log(`✅ Document split successfully: ${result.totalChunks} chunks created`);
       } else {
-        throw new Error(result.error || 'Document splitting failed');
+        // Check if this is a LARGEFILE error (don't throw, just return)
+        const errorMsg = result.error || 'Document splitting failed';
+        if (errorMsg.includes('exceeds 100MB processing limit')) {
+          console.warn(`⚠️ File exceeds 100MB limit, job marked as LARGEFILE - message kept in queue`);
+          // Return gracefully without throwing - message will not be deleted
+          return;
+        }
+        // For other errors, throw to trigger retry logic
+        throw new Error(errorMsg);
       }
       
     } catch (error: any) {

@@ -136,8 +136,20 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     const fileSizeMB = Math.round(stats.size / 1024 / 1024);
     console.log(`📄 Downloaded PDF: ${fileSizeMB}MB for chunk ${chunkIndex}`);
     
-    if (fileSizeMB > 500) {
-      console.warn(`⚠️ Very large PDF (${fileSizeMB}MB) - using aggressive memory management`);
+    if (fileSizeMB > 100) {
+      console.warn(`⚠️ File exceeds 100MB limit (${fileSizeMB}MB), skipping chunk processing`);
+      await updateChunkProgress(jobId, chunkIndex, 'failed', 0, `File size (${fileSizeMB}MB) exceeds 100MB processing limit`);
+      return {
+        success: false,
+        chunkIndex,
+        textLength: 0,
+        chunksIndexed: 0,
+        error: `File size (${fileSizeMB}MB) exceeds 100MB processing limit`
+      };
+    }
+    
+    if (fileSizeMB > 50) {
+      console.warn(`⚠️ Large PDF (${fileSizeMB}MB) - using aggressive memory management`);
     }
     
     logMemoryUsage(`after downloading PDF for chunk ${chunkIndex}`);

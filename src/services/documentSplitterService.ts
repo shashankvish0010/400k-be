@@ -207,6 +207,61 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
     throw new Error(`Document splitting is only supported for PDF files. File ${key} is of type ${contentType}. Use INGEST_OBJECT for text files, PROCESS_IMAGE for images, etc.`);
   }
   
+  // Check file size before processing (100MB limit)
+  try {
+    const { getS3ObjectSize } = await import('./s3Service');
+    const fileSizeBytes = await getS3ObjectSize(key);
+    
+    if (fileSizeBytes !== null) {
+      const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
+      console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
+      
+      if (fileSizeMB > 100) {
+        console.warn(`⚠️ File exceeds 100MB limit (${fileSizeMB}MB), marking job as LARGEFILE`);
+        
+        // Create a LARGEFILE job record
+        const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
+        const largeFileJob = jobRepo.create({
+          jobId,
+          itemId,
+          tenantId,
+          userId,
+          s3Bucket: bucket,
+          s3Key: key,
+          status: ProcessingStatus.LARGEFILE,
+          totalChunks: 0,
+          completedChunks: 0,
+          failedChunks: 0,
+          totalPages: 0,
+          pagesPerChunk,
+          errorMessage: `File size (${fileSizeMB}MB) exceeds 100MB processing limit`,
+          contentType,
+          fileSizeBytes,
+          startedAt: new Date(),
+          completedAt: new Date()
+        });
+        
+        try {
+          await jobRepo.save(largeFileJob);
+          console.log(`✅ Created LARGEFILE job record: ${jobId}`);
+        } catch (dbError: any) {
+          console.error('❌ Failed to save LARGEFILE job record:', dbError.message);
+        }
+        
+        return {
+          success: false,
+          jobId,
+          totalChunks: 0,
+          totalPages: 0,
+          error: `File size (${fileSizeMB}MB) exceeds 100MB processing limit`
+        };
+      }
+    }
+  } catch (sizeCheckError: any) {
+    console.warn(`⚠️ Could not check file size, proceeding anyway: ${sizeCheckError.message}`);
+    // Continue processing if size check fails
+  }
+  
   try {
     // Step 1: Get page count (downloads PDF and parses it)
     let totalPages: number;
