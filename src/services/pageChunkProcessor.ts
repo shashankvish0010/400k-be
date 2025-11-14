@@ -144,7 +144,8 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       
     } catch (qpdfError: any) {
       // qpdf not available or failed - use fallback
-      console.warn(`⚠️ qpdf not available (${qpdfError.message}), using fallback method...`);
+      const qpdfErrorMsg = qpdfError?.message || String(qpdfError);
+      console.warn(`⚠️ qpdf not available (${qpdfErrorMsg.substring(0, 200)}), using fallback method...`);
       
       if (isSinglePage) {
         // For single-page chunks, just use the full PDF directly
@@ -187,7 +188,16 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           
         } catch (pdfLibError: any) {
           // pdf-lib also failed - last resort: use full PDF and extract text from relevant pages
-          console.warn(`⚠️ pdf-lib fallback also failed (${pdfLibError.message}), using full PDF with page-range text extraction`);
+          const pdfLibErrorMsg = pdfLibError?.message || String(pdfLibError);
+          const isCorrupted = pdfLibErrorMsg.includes('Trying to parse invalid object') ||
+                             pdfLibErrorMsg.includes('Invalid object ref') ||
+                             pdfLibErrorMsg.includes('Failed to parse PDF document');
+          
+          if (isCorrupted) {
+            console.warn(`⚠️ pdf-lib fallback failed due to corrupted PDF (${pdfLibErrorMsg.substring(0, 200)}), using full PDF with page-range text extraction`);
+          } else {
+            console.warn(`⚠️ pdf-lib fallback also failed (${pdfLibErrorMsg.substring(0, 200)}), using full PDF with page-range text extraction`);
+          }
           
           // Use full PDF but we'll extract text only from the relevant pages
           if (fullPdfPath) {
@@ -242,11 +252,18 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       console.log(`✅ pdf-parse extraction completed: ${text.length} characters`);
     } catch (pdfParseError: any) {
       const errorMsg = pdfParseError?.message || String(pdfParseError);
-      // Check for the specific "getBytes" error
-      if (errorMsg.includes('getBytes') || errorMsg.includes('Cannot read properties of null')) {
-        console.error(`❌ pdf-parse encountered corrupted PDF structure: ${errorMsg}`);
+      // Check for various PDF parsing errors
+      const isCorrupted = errorMsg.includes('getBytes') || 
+                         errorMsg.includes('Cannot read properties of null') ||
+                         errorMsg.includes('Invalid PDF structure') ||
+                         errorMsg.includes('Trying to parse invalid object') ||
+                         errorMsg.includes('Invalid object ref') ||
+                         errorMsg.includes('Failed to parse PDF document');
+      
+      if (isCorrupted) {
+        console.warn(`⚠️ pdf-parse encountered corrupted PDF structure for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
       } else {
-        console.error(`❌ pdf-parse failed: ${errorMsg}`);
+        console.warn(`⚠️ pdf-parse failed for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
       }
       text = ''; // Will trigger OCR fallback
     }
@@ -303,11 +320,18 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             console.log(`✅ pdf-parse extraction after OCR completed: ${text.length} characters`);
           } catch (pdfParseError2: any) {
             const errorMsg = pdfParseError2?.message || String(pdfParseError2);
-            // Check for the specific "getBytes" error
-            if (errorMsg.includes('getBytes') || errorMsg.includes('Cannot read properties of null')) {
-              console.error(`❌ pdf-parse encountered corrupted PDF structure after OCR: ${errorMsg}`);
+            // Check for various PDF parsing errors
+            const isCorrupted = errorMsg.includes('getBytes') || 
+                               errorMsg.includes('Cannot read properties of null') ||
+                               errorMsg.includes('Invalid PDF structure') ||
+                               errorMsg.includes('Trying to parse invalid object') ||
+                               errorMsg.includes('Invalid object ref') ||
+                               errorMsg.includes('Failed to parse PDF document');
+            
+            if (isCorrupted) {
+              console.warn(`⚠️ pdf-parse encountered corrupted PDF structure after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
             } else {
-              console.error(`❌ pdf-parse failed after OCR: ${errorMsg}`);
+              console.warn(`⚠️ pdf-parse failed after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
             }
             text = '';
           }
@@ -375,60 +399,197 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       language: entities.language || []
     });
     
-    // Step 7: Generate embeddings
-    console.log(`🧠 Generating embeddings for chunk ${chunkIndex}...`);
-    const chunkTexts = textChunks.map(c => c.text);
-    const embedRes = await aiService.embed(chunkTexts);
-    const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
-    const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+    // Step 7: Generate embeddings in batches to avoid token limit
+    console.log(`🧠 Generating embeddings for chunk ${chunkIndex} (${textChunks.length} chunks)...`);
     
-    console.log(`✅ Generated ${vectors.length} embeddings for chunk ${chunkIndex}`);
+    // OpenAI has a max of 300,000 tokens per request
+    // Estimate: ~4 characters per token, so ~750,000 characters max per batch
+    // Use a conservative batch size to stay well under the limit
+    const MAX_TOKENS_PER_BATCH = 250000; // Conservative limit (300k max, leave buffer)
+    const ESTIMATED_CHARS_PER_TOKEN = 4;
+    const MAX_CHARS_PER_BATCH = MAX_TOKENS_PER_BATCH * ESTIMATED_CHARS_PER_TOKEN;
     
-    // Step 8: Get S3 URL for the original document
+    const EMBEDDING_BATCH_SIZE = parseInt(process.env.EMBEDDING_BATCH_SIZE || '50', 10);
+    let allVectors: number[][] = [];
+    let modelVersion: string | undefined;
+    let indexedCount = 0;
+    
+    // Get S3 URL once (reused for all batches)
     const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
     
-    // Step 9: Index to OpenSearch with enriched entities
-    console.log(`💾 Indexing ${textChunks.length} text chunks for page chunk ${chunkIndex}...`);
-    const now = new Date().toISOString();
-    
-    // Index chunks in parallel
-    const indexingPromises = textChunks.map(async (textChunkData, i) => {
-      const chunk_id = uuidv4();
+    // Process embeddings in batches
+    for (let i = 0; i < textChunks.length; i += EMBEDDING_BATCH_SIZE) {
+      const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textChunks.length);
+      const batch = textChunks.slice(i, batchEnd);
       
-      await indexChunk({
-        chunk_id,
-        doc_id: itemId || jobId,
-        original_file_name: key.split('/').pop(),
-        s3_url: s3Url,
-        s3_key: key,
-        text: textChunkData.text,
-        page_start: startPage, // This chunk's start page
-        page_end: endPage,     // This chunk's end page
-        page_number: startPage, // Approximate page number
-        section_title: textChunkData.sectionTitle,
-        clause_number: textChunkData.clauseNumber,
-        source_context: textChunkData.sourceContext,
-        start_index: textChunkData.startIndex,
-        end_index: textChunkData.endIndex,
-        knn_vector: vectors[i],
-        model_version: String(modelVersion || ''),
-        created_at: now,
-        // Add enriched entity fields
-        judiciary: entities.judiciary,
-        parties: entities.parties,
-        dates: entities.dates,
-        jurisdictions: entities.jurisdictions,
-        case_names: entities.case_names,
-        topics: entities.topics,
-        case_numbers: entities.case_numbers,
-        language: entities.language
-      });
-    });
+      // Check if batch exceeds token limit by character count
+      const batchChars = batch.reduce((sum, c) => sum + c.text.length, 0);
+      if (batchChars > MAX_CHARS_PER_BATCH) {
+        // If batch is too large, process chunks individually
+        console.warn(`⚠️ Batch too large (${batchChars} chars), processing ${batch.length} chunks individually...`);
+        for (const singleChunk of batch) {
+          try {
+            const embedRes = await aiService.embed([singleChunk.text]);
+            const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
+            if (!modelVersion) {
+              modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+            }
+            
+            // Index immediately
+            const chunk_id = uuidv4();
+            const now = new Date().toISOString();
+            await indexChunk({
+              chunk_id,
+              doc_id: itemId || jobId,
+              original_file_name: key.split('/').pop(),
+              s3_url: s3Url,
+              s3_key: key,
+              text: singleChunk.text,
+              page_start: startPage,
+              page_end: endPage,
+              page_number: startPage,
+              section_title: singleChunk.sectionTitle,
+              clause_number: singleChunk.clauseNumber,
+              source_context: singleChunk.sourceContext,
+              start_index: singleChunk.startIndex,
+              end_index: singleChunk.endIndex,
+              knn_vector: vector,
+              model_version: String(modelVersion || ''),
+              created_at: now,
+              tenant_id: tenantId,
+              judiciary: entities.judiciary || [],
+              parties: entities.parties || [],
+              dates: entities.dates || [],
+              jurisdictions: entities.jurisdictions || [],
+              case_names: entities.case_names || [],
+              topics: entities.topics || [],
+              case_numbers: entities.case_numbers || [],
+              language: entities.language || []
+            });
+            indexedCount++;
+          } catch (embedError: any) {
+            const errorMsg = embedError?.message || String(embedError);
+            console.error(`❌ Failed to embed chunk ${i} in page chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+            // Continue with next chunk - don't fail entire batch
+          }
+        }
+        continue;
+      }
+      
+      try {
+        // Generate embeddings for this batch
+        const batchTexts = batch.map(c => c.text);
+        const embedRes = await aiService.embed(batchTexts);
+        const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
+        if (!modelVersion) {
+          modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+        }
+        allVectors.push(...vectors);
+        
+        // Index each chunk in this batch
+        const now = new Date().toISOString();
+        for (let j = 0; j < batch.length; j++) {
+          const chunkData = batch[j];
+          const chunk_id = uuidv4();
+          
+          await indexChunk({
+            chunk_id,
+            doc_id: itemId || jobId,
+            original_file_name: key.split('/').pop(),
+            s3_url: s3Url,
+            s3_key: key,
+            text: chunkData.text,
+            page_start: startPage,
+            page_end: endPage,
+            page_number: startPage,
+            section_title: chunkData.sectionTitle,
+            clause_number: chunkData.clauseNumber,
+            source_context: chunkData.sourceContext,
+            start_index: chunkData.startIndex,
+            end_index: chunkData.endIndex,
+            knn_vector: vectors[j],
+            model_version: String(modelVersion || ''),
+            created_at: now,
+            tenant_id: tenantId,
+            judiciary: entities.judiciary || [],
+            parties: entities.parties || [],
+            dates: entities.dates || [],
+            jurisdictions: entities.jurisdictions || [],
+            case_names: entities.case_names || [],
+            topics: entities.topics || [],
+            case_numbers: entities.case_numbers || [],
+            language: entities.language || []
+          });
+          indexedCount++;
+        }
+        
+        // Free memory after each batch
+        optimizeMemory();
+        
+      } catch (batchError: any) {
+        const errorMsg = batchError?.message || String(batchError);
+        const isTokenLimit = errorMsg.includes('max_tokens_per_request') || 
+                            errorMsg.includes('300000') ||
+                            errorMsg.includes('token');
+        
+        if (isTokenLimit) {
+          console.warn(`⚠️ Batch ${i}-${batchEnd} exceeded token limit, processing chunks individually...`);
+          // Retry each chunk individually
+          for (const singleChunk of batch) {
+            try {
+              const embedRes = await aiService.embed([singleChunk.text]);
+              const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
+              if (!modelVersion) {
+                modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+              }
+              
+              // Index immediately
+              const chunk_id = uuidv4();
+              const now = new Date().toISOString();
+              await indexChunk({
+                chunk_id,
+                doc_id: itemId || jobId,
+                original_file_name: key.split('/').pop(),
+                s3_url: s3Url,
+                s3_key: key,
+                text: singleChunk.text,
+                page_start: startPage,
+                page_end: endPage,
+                page_number: startPage,
+                section_title: singleChunk.sectionTitle,
+                clause_number: singleChunk.clauseNumber,
+                source_context: singleChunk.sourceContext,
+                start_index: singleChunk.startIndex,
+                end_index: singleChunk.endIndex,
+                knn_vector: vector,
+                model_version: String(modelVersion || ''),
+                created_at: now,
+                tenant_id: tenantId,
+                judiciary: entities.judiciary || [],
+                parties: entities.parties || [],
+                dates: entities.dates || [],
+                jurisdictions: entities.jurisdictions || [],
+                case_names: entities.case_names || [],
+                topics: entities.topics || [],
+                case_numbers: entities.case_numbers || [],
+                language: entities.language || []
+              });
+              indexedCount++;
+            } catch (embedError: any) {
+              console.error(`❌ Failed to embed individual chunk in page chunk ${chunkIndex}: ${embedError?.message?.substring(0, 200)}`);
+              // Continue with next chunk
+            }
+          }
+        } else {
+          console.error(`❌ Failed to embed batch ${i}-${batchEnd} in page chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+          // Continue with next batch - don't fail entire chunk processing
+        }
+      }
+    }
     
-    await Promise.all(indexingPromises);
-    console.log(`✅ Indexed ${textChunks.length} text chunks for page chunk ${chunkIndex}`);
+    console.log(`✅ Generated and indexed ${indexedCount} embeddings for chunk ${chunkIndex} (out of ${textChunks.length} chunks)`);
     
-    // Step 9: Update chunk progress
+    // Step 8: Update chunk progress
     await updateChunkProgress(jobId, chunkIndex, 'completed', text.length);
     
     // Step 10: Cleanup

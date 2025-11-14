@@ -1034,12 +1034,33 @@ export class IngestionWorker {
         console.log(`✅ Page chunk ${chunkIndex} processed successfully: ${result.chunksIndexed} chunks indexed`);
         this.processingStats.totalChunks += result.chunksIndexed;
       } else {
-        throw new Error(result.error || 'Page chunk processing failed');
+        // Don't throw - log the error and continue processing other chunks
+        const errorMsg = result.error || 'Page chunk processing failed';
+        console.warn(`⚠️ Page chunk ${chunkIndex} processing failed (non-fatal): ${errorMsg}`);
+        // Update stats but don't throw - allow worker to continue
+        this.processingStats.totalFailed += 1;
       }
       
     } catch (error: any) {
-      console.error(`❌ Page chunk ${chunkIndex} processing error:`, error);
-      throw error;
+      const errorMsg = error?.message || String(error);
+      // Check if it's a corrupted PDF error - these should be handled gracefully
+      const isCorruptedPdf = errorMsg.includes('Invalid PDF structure') ||
+                            errorMsg.includes('Trying to parse invalid object') ||
+                            errorMsg.includes('Invalid object ref') ||
+                            errorMsg.includes('Failed to parse PDF document') ||
+                            errorMsg.includes('getBytes') ||
+                            errorMsg.includes('Cannot read properties of null');
+      
+      if (isCorruptedPdf) {
+        console.warn(`⚠️ Page chunk ${chunkIndex} has corrupted PDF structure (non-fatal): ${errorMsg.substring(0, 200)}`);
+        // Don't throw - allow worker to continue processing other chunks
+        this.processingStats.totalFailed += 1;
+      } else {
+        // For other errors, log but still don't throw to prevent worker from stopping
+        console.error(`❌ Page chunk ${chunkIndex} processing error (non-fatal): ${errorMsg.substring(0, 200)}`);
+        this.processingStats.totalFailed += 1;
+      }
+      // Don't re-throw - allow worker to continue processing other messages
     }
   }
 
