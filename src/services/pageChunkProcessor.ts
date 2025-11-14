@@ -274,8 +274,12 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       console.log = () => {};
       // Suppress pdf-parse internal errors that might be logged
       console.error = (message?: any, ...optionalParams: any[]) => {
-        // Only suppress pdf-parse worker errors, log others
-        if (typeof message === 'string' && message.includes('pdf.worker.js')) {
+        // Suppress pdf-parse worker errors and FormatError messages
+        const msgStr = String(message || '');
+        if (msgStr.includes('pdf.worker.js') || 
+            msgStr.includes('FormatError') || 
+            msgStr.includes('Bad encoding') ||
+            msgStr.includes('flate stream')) {
           return;
         }
         originalError(message, ...optionalParams);
@@ -289,6 +293,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         return res;
       }).catch((err: any) => {
         parseResolved = true;
+        // Ensure all errors are properly caught, including FormatError
         throw err;
       });
       
@@ -300,7 +305,14 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         }, 30000)
       );
       
-      const res = await Promise.race([parsePromise, timeoutPromise]) as any;
+      // Wrap Promise.race in additional try/catch to catch any errors that might escape
+      let res: any;
+      try {
+        res = await Promise.race([parsePromise, timeoutPromise]);
+      } catch (raceError: any) {
+        // Re-throw to be caught by outer catch block
+        throw raceError;
+      }
       console.warn = originalWarn;
       console.log = originalLog;
       console.error = originalError;
@@ -313,6 +325,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     } catch (pdfParseError: any) {
       const errorMsg = pdfParseError?.message || String(pdfParseError);
       const errorStack = pdfParseError?.stack || '';
+      const errorName = pdfParseError?.name || '';
       
       // Check for various PDF parsing errors including worker thread errors
       const isCorrupted = errorMsg.includes('getBytes') || 
@@ -323,7 +336,13 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
                          errorMsg.includes('Failed to parse PDF document') ||
                          errorMsg.includes('pdf.worker.js') ||
                          errorStack.includes('pdf.worker.js') ||
-                         errorMsg.includes('timeout');
+                         errorMsg.includes('timeout') ||
+                         errorName === 'FormatError' ||
+                         errorMsg.includes('FormatError') ||
+                         errorMsg.includes('Bad encoding') ||
+                         errorMsg.includes('flate stream') ||
+                         errorMsg.includes('flate') ||
+                         errorStack.includes('FormatError');
       
       if (isCorrupted) {
         console.warn(`⚠️ pdf-parse encountered corrupted PDF structure or worker error for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
@@ -378,8 +397,12 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             console.log = () => {};
             // Suppress pdf-parse internal errors that might be logged
             console.error = (message?: any, ...optionalParams: any[]) => {
-              // Only suppress pdf-parse worker errors, log others
-              if (typeof message === 'string' && message.includes('pdf.worker.js')) {
+              // Suppress pdf-parse worker errors and FormatError messages
+              const msgStr = String(message || '');
+              if (msgStr.includes('pdf.worker.js') || 
+                  msgStr.includes('FormatError') || 
+                  msgStr.includes('Bad encoding') ||
+                  msgStr.includes('flate stream')) {
                 return;
               }
               originalError(message, ...optionalParams);
@@ -392,6 +415,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
               return res;
             }).catch((err: any) => {
               parseResolved2 = true;
+              // Ensure all errors are properly caught, including FormatError
               throw err;
             });
             
@@ -403,7 +427,14 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
               }, 30000)
             );
             
-            const res = await Promise.race([parsePromise, timeoutPromise]) as any;
+            // Wrap Promise.race in additional try/catch to catch any errors that might escape
+            let res: any;
+            try {
+              res = await Promise.race([parsePromise, timeoutPromise]);
+            } catch (raceError: any) {
+              // Re-throw to be caught by outer catch block
+              throw raceError;
+            }
             console.warn = originalWarn;
             console.log = originalLog;
             console.error = originalError;
@@ -412,8 +443,9 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           } catch (pdfParseError2: any) {
             const errorMsg = pdfParseError2?.message || String(pdfParseError2);
             const errorStack = pdfParseError2?.stack || '';
+            const errorName = pdfParseError2?.name || '';
             
-            // Check for various PDF parsing errors including worker thread errors
+            // Check for various PDF parsing errors including FormatError
             const isCorrupted = errorMsg.includes('getBytes') || 
                                errorMsg.includes('Cannot read properties of null') ||
                                errorMsg.includes('Invalid PDF structure') ||
@@ -422,7 +454,13 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
                                errorMsg.includes('Failed to parse PDF document') ||
                                errorMsg.includes('pdf.worker.js') ||
                                errorStack.includes('pdf.worker.js') ||
-                               errorMsg.includes('timeout');
+                               errorMsg.includes('timeout') ||
+                               errorName === 'FormatError' ||
+                               errorMsg.includes('FormatError') ||
+                               errorMsg.includes('Bad encoding') ||
+                               errorMsg.includes('flate stream') ||
+                               errorMsg.includes('flate') ||
+                               errorStack.includes('FormatError');
             
             if (isCorrupted) {
               console.warn(`⚠️ pdf-parse encountered corrupted PDF structure or worker error after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
