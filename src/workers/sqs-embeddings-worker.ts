@@ -38,6 +38,25 @@ function setupGracefulShutdown() {
 
 // Handle unhandled promise rejections to prevent worker crashes
 process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
+  // Check if this is a pdf-parse FormatError (corrupted PDF)
+  const errorMsg = String(reason?.message || reason || '');
+  const errorStack = String(reason?.stack || '');
+  const errorName = String(reason?.name || '');
+  
+  const isPdfError = errorMsg.includes('pdf') ||
+                     errorMsg.includes('FormatError') ||
+                     errorMsg.includes('Bad encoding') ||
+                     errorMsg.includes('flate stream') ||
+                     errorMsg.includes('pdf.worker.js') ||
+                     errorStack.includes('pdf.worker.js') ||
+                     errorName === 'FormatError';
+  
+  if (isPdfError) {
+    // Suppress pdf-parse worker errors - they're handled in the processing code
+    console.warn('⚠️ Suppressed unhandled pdf-parse error (corrupted PDF):', errorMsg.substring(0, 200));
+    return; // Don't log as error, just continue
+  }
+  
   console.error('❌ Unhandled Promise Rejection:', reason);
   if (reason?.stack) {
     console.error('Stack:', reason.stack);

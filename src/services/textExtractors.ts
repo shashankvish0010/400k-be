@@ -22,6 +22,11 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
     bufferStart: buffer.subarray(0, 20).toString('hex')
   });
   
+  // Variables for console suppression (declared outside try block)
+  let originalWarn: typeof console.warn | undefined;
+  let originalLog: typeof console.log | undefined;
+  let originalError: typeof console.error | undefined;
+  
   try {
     // Step 1: Try pdf-parse for "born-digital" text
     console.log('🔍 Attempting pdf-parse extraction...');
@@ -42,6 +47,26 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
       
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const pdfParse = require('pdf-parse');
+      
+      // Suppress pdf-parse warnings and errors during execution
+      originalWarn = console.warn;
+      originalLog = console.log;
+      originalError = console.error;
+      console.warn = () => {};
+      console.log = () => {};
+      console.error = (message?: any, ...optionalParams: any[]) => {
+        // Suppress pdf-parse worker errors and FormatError messages
+        const msgStr = String(message || '');
+        if (msgStr.includes('pdf.worker.js') || 
+            msgStr.includes('FormatError') || 
+            msgStr.includes('Bad encoding') ||
+            msgStr.includes('flate stream')) {
+          return;
+        }
+        if (originalError) {
+          originalError(message, ...optionalParams);
+        }
+      };
       
       // Wrap in timeout to prevent hanging on corrupted PDFs
       let parseResolved = false;
@@ -66,8 +91,18 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
       try {
         res = await Promise.race([parsePromise, timeoutPromise]);
       } catch (raceError: any) {
+        // Restore console functions before throwing
+        if (originalWarn) console.warn = originalWarn;
+        if (originalLog) console.log = originalLog;
+        if (originalError) console.error = originalError;
         throw raceError;
       }
+      
+      // Restore console functions after successful parsing
+      if (originalWarn) console.warn = originalWarn;
+      if (originalLog) console.log = originalLog;
+      if (originalError) console.error = originalError;
+      
       nativeText = String(res?.text || '');
       const words = nativeText.trim().split(/\s+/).filter((word: string) => word.length > 0);
       wordCount = words.length;
@@ -90,14 +125,19 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
         };
       }
     } catch (pdfParseError: any) {
+      // Restore console functions in case of error
+      if (originalWarn) console.warn = originalWarn;
+      if (originalLog) console.log = originalLog;
+      if (originalError) console.error = originalError;
+      
       const errorMsg = pdfParseError?.message || String(pdfParseError);
       
       // Use general corrupted PDF detection
       const { isCorruptedPdfError } = await import('../utils/pdfErrorHandler');
       if (isCorruptedPdfError(pdfParseError)) {
-        console.warn('⚠️ pdf-parse encountered corrupted PDF structure, falling back to OCR:', errorMsg);
+        console.warn('⚠️ pdf-parse encountered corrupted PDF structure, falling back to OCR:', errorMsg.substring(0, 200));
       } else {
-        console.warn('⚠️ pdf-parse failed, falling back to OCR:', errorMsg);
+        console.warn('⚠️ pdf-parse failed, falling back to OCR:', errorMsg.substring(0, 200));
       }
     }
     

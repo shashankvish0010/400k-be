@@ -35,13 +35,47 @@ async function checkPdfHasText(pdfPath: string): Promise<boolean> {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const pdfParse = require('pdf-parse');
     
+    // Suppress pdf-parse errors during execution
+    const originalError = console.error;
+    console.error = (message?: any, ...optionalParams: any[]) => {
+      const msgStr = String(message || '');
+      if (msgStr.includes('pdf.worker.js') || 
+          msgStr.includes('FormatError') || 
+          msgStr.includes('Bad encoding') ||
+          msgStr.includes('flate stream')) {
+        return;
+      }
+      originalError(message, ...optionalParams);
+    };
+    
     // Wrap in timeout to prevent hanging on corrupted PDFs
-    const parsePromise = pdfParse(pdfBuffer);
+    let parseResolved = false;
+    const parsePromise = pdfParse(pdfBuffer).then((res: any) => {
+      parseResolved = true;
+      return res;
+    }).catch((err: any) => {
+      parseResolved = true;
+      throw err;
+    });
+    
     const timeoutPromise = new Promise((_, reject) => 
-      setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
+      setTimeout(() => {
+        if (!parseResolved) {
+          reject(new Error('pdf-parse timeout after 30 seconds'));
+        }
+      }, 30000)
     );
     
-    const data = await Promise.race([parsePromise, timeoutPromise]) as any;
+    let data: any;
+    try {
+      data = await Promise.race([parsePromise, timeoutPromise]);
+    } catch (raceError: any) {
+      console.error = originalError; // Restore before throwing
+      throw raceError;
+    }
+    
+    // Restore console.error
+    console.error = originalError;
     const text = String(data?.text || '').trim();
     
     // Consider PDF to have text if it has more than 50 words
