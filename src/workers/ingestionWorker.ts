@@ -1044,12 +1044,16 @@ export class IngestionWorker {
     } catch (error: any) {
       const errorMsg = error?.message || String(error);
       // Check if it's a corrupted PDF error - these should be handled gracefully
+      const errorStack = error?.stack || '';
       const isCorruptedPdf = errorMsg.includes('Invalid PDF structure') ||
                             errorMsg.includes('Trying to parse invalid object') ||
                             errorMsg.includes('Invalid object ref') ||
                             errorMsg.includes('Failed to parse PDF document') ||
                             errorMsg.includes('getBytes') ||
-                            errorMsg.includes('Cannot read properties of null');
+                            errorMsg.includes('Cannot read properties of null') ||
+                            errorMsg.includes('pdf.worker.js') ||
+                            errorStack.includes('pdf.worker.js') ||
+                            errorMsg.includes('pdf-parse');
       
       if (isCorruptedPdf) {
         console.warn(`⚠️ Page chunk ${chunkIndex} has corrupted PDF structure (non-fatal): ${errorMsg.substring(0, 200)}`);

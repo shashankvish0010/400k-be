@@ -236,32 +236,60 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       // Suppress pdf-parse warnings (it uses console.log and console.warn for font/format warnings)
       const originalWarn = console.warn;
       const originalLog = console.log;
+      const originalError = console.error;
       console.warn = () => {};
       console.log = () => {};
+      // Suppress pdf-parse internal errors that might be logged
+      console.error = (message?: any, ...optionalParams: any[]) => {
+        // Only suppress pdf-parse worker errors, log others
+        if (typeof message === 'string' && message.includes('pdf.worker.js')) {
+          return;
+        }
+        originalError(message, ...optionalParams);
+      };
       
       // Wrap in timeout to prevent hanging on corrupted PDFs
-      const parsePromise = pdfParse(chunkBuffer);
+      // Note: Promise.race doesn't cancel pdf-parse, but it will timeout the operation
+      let parseResolved = false;
+      const parsePromise = pdfParse(chunkBuffer).then((res: any) => {
+        parseResolved = true;
+        return res;
+      }).catch((err: any) => {
+        parseResolved = true;
+        throw err;
+      });
+      
       const timeoutPromise = new Promise((_, reject) => 
-        setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
+        setTimeout(() => {
+          if (!parseResolved) {
+            reject(new Error('pdf-parse timeout after 30 seconds'));
+          }
+        }, 30000)
       );
       
       const res = await Promise.race([parsePromise, timeoutPromise]) as any;
       console.warn = originalWarn;
       console.log = originalLog;
+      console.error = originalError;
       text = String(res?.text || '');
       console.log(`✅ pdf-parse extraction completed: ${text.length} characters`);
     } catch (pdfParseError: any) {
       const errorMsg = pdfParseError?.message || String(pdfParseError);
-      // Check for various PDF parsing errors
+      const errorStack = pdfParseError?.stack || '';
+      
+      // Check for various PDF parsing errors including worker thread errors
       const isCorrupted = errorMsg.includes('getBytes') || 
                          errorMsg.includes('Cannot read properties of null') ||
                          errorMsg.includes('Invalid PDF structure') ||
                          errorMsg.includes('Trying to parse invalid object') ||
                          errorMsg.includes('Invalid object ref') ||
-                         errorMsg.includes('Failed to parse PDF document');
+                         errorMsg.includes('Failed to parse PDF document') ||
+                         errorMsg.includes('pdf.worker.js') ||
+                         errorStack.includes('pdf.worker.js') ||
+                         errorMsg.includes('timeout');
       
       if (isCorrupted) {
-        console.warn(`⚠️ pdf-parse encountered corrupted PDF structure for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+        console.warn(`⚠️ pdf-parse encountered corrupted PDF structure or worker error for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
       } else {
         console.warn(`⚠️ pdf-parse failed for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
       }
@@ -304,32 +332,59 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             // Suppress pdf-parse warnings (it uses console.log and console.warn for font/format warnings)
             const originalWarn = console.warn;
             const originalLog = console.log;
+            const originalError = console.error;
             console.warn = () => {};
             console.log = () => {};
+            // Suppress pdf-parse internal errors that might be logged
+            console.error = (message?: any, ...optionalParams: any[]) => {
+              // Only suppress pdf-parse worker errors, log others
+              if (typeof message === 'string' && message.includes('pdf.worker.js')) {
+                return;
+              }
+              originalError(message, ...optionalParams);
+            };
             
             // Wrap in timeout to prevent hanging on corrupted PDFs
-            const parsePromise = pdfParse(processedPdfBuffer);
+            let parseResolved2 = false;
+            const parsePromise = pdfParse(processedPdfBuffer).then((res: any) => {
+              parseResolved2 = true;
+              return res;
+            }).catch((err: any) => {
+              parseResolved2 = true;
+              throw err;
+            });
+            
             const timeoutPromise = new Promise((_, reject) => 
-              setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
+              setTimeout(() => {
+                if (!parseResolved2) {
+                  reject(new Error('pdf-parse timeout after 30 seconds'));
+                }
+              }, 30000)
             );
             
             const res = await Promise.race([parsePromise, timeoutPromise]) as any;
             console.warn = originalWarn;
             console.log = originalLog;
+            console.error = originalError;
             text = String(res?.text || '');
             console.log(`✅ pdf-parse extraction after OCR completed: ${text.length} characters`);
           } catch (pdfParseError2: any) {
             const errorMsg = pdfParseError2?.message || String(pdfParseError2);
-            // Check for various PDF parsing errors
+            const errorStack = pdfParseError2?.stack || '';
+            
+            // Check for various PDF parsing errors including worker thread errors
             const isCorrupted = errorMsg.includes('getBytes') || 
                                errorMsg.includes('Cannot read properties of null') ||
                                errorMsg.includes('Invalid PDF structure') ||
                                errorMsg.includes('Trying to parse invalid object') ||
                                errorMsg.includes('Invalid object ref') ||
-                               errorMsg.includes('Failed to parse PDF document');
+                               errorMsg.includes('Failed to parse PDF document') ||
+                               errorMsg.includes('pdf.worker.js') ||
+                               errorStack.includes('pdf.worker.js') ||
+                               errorMsg.includes('timeout');
             
             if (isCorrupted) {
-              console.warn(`⚠️ pdf-parse encountered corrupted PDF structure after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+              console.warn(`⚠️ pdf-parse encountered corrupted PDF structure or worker error after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
             } else {
               console.warn(`⚠️ pdf-parse failed after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
             }
@@ -437,7 +492,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             
             // Index immediately
             const chunk_id = uuidv4();
-            const now = new Date().toISOString();
+    const now = new Date().toISOString();
             await indexChunk({
               chunk_id,
               doc_id: itemId || jobId,
@@ -490,14 +545,14 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         const now = new Date().toISOString();
         for (let j = 0; j < batch.length; j++) {
           const chunkData = batch[j];
-          const chunk_id = uuidv4();
-          
-          await indexChunk({
-            chunk_id,
-            doc_id: itemId || jobId,
-            original_file_name: key.split('/').pop(),
-            s3_url: s3Url,
-            s3_key: key,
+      const chunk_id = uuidv4();
+      
+      await indexChunk({
+        chunk_id,
+        doc_id: itemId || jobId,
+        original_file_name: key.split('/').pop(),
+        s3_url: s3Url,
+        s3_key: key,
             text: chunkData.text,
             page_start: startPage,
             page_end: endPage,
@@ -508,8 +563,8 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             start_index: chunkData.startIndex,
             end_index: chunkData.endIndex,
             knn_vector: vectors[j],
-            model_version: String(modelVersion || ''),
-            created_at: now,
+        model_version: String(modelVersion || ''),
+        created_at: now,
             tenant_id: tenantId,
             judiciary: entities.judiciary || [],
             parties: entities.parties || [],
