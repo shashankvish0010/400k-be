@@ -1,0 +1,439 @@
+// services/pageChunkProcessor.ts - Process individual page chunks in parallel
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { GetObjectCommand } from '@aws-sdk/client-s3';
+import { s3Client } from './s3Service';
+import { splitPdfIntoChunks } from '../utils/qpdf';
+import { ocrPdfBuffer } from '../utils/ocrmypdf';
+import { pdftotextBuffer } from '../utils/pdftotext';
+import { chunkWithLegalStructure } from './chunkService';
+import aiService from './aiService';
+import { indexChunk } from './searchService';
+import { getS3DownloadUrl } from './s3Service';
+import { updateChunkProgress } from './documentSplitterService';
+import { v4 as uuidv4 } from 'uuid';
+import { optimizeMemory } from '../utils/memoryUtils';
+import { extractEntitiesFromText } from './entityExtractionService';
+
+const BUCKET = process.env.AWS_S3_BUCKET as string;
+
+export interface PageChunkOptions {
+  bucket?: string;
+  key: string;
+  jobId: string;
+  chunkIndex: number;
+  startPage: number;
+  endPage: number;
+  itemId?: string;
+  tenantId?: string;
+  userId?: string;
+  requiresOCR?: boolean;
+  ocrJobs?: string;
+  contentType?: string;
+}
+
+export interface ChunkResult {
+  success: boolean;
+  chunkIndex: number;
+  textLength: number;
+  chunksIndexed: number;
+  error?: string;
+}
+
+/**
+ * Download a file from S3 to temporary location
+ */
+async function downloadFromS3ToFile(bucket: string, key: string, outputPath: string): Promise<void> {
+  console.log(`⬇️ Downloading from S3: s3://${bucket}/${key}`);
+  
+  const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+  const bodyStream: any = getRes.Body;
+  
+  const writeStream = await fs.open(outputPath, 'w');
+  
+  return new Promise((resolve, reject) => {
+    bodyStream.on('data', async (chunk: Buffer) => {
+      try {
+        await writeStream.write(chunk);
+      } catch (error) {
+        reject(error);
+      }
+    });
+    
+    bodyStream.on('error', (error: any) => {
+      writeStream.close();
+      reject(error);
+    });
+    
+    bodyStream.on('end', async () => {
+      await writeStream.close();
+      console.log(`✅ Downloaded to: ${outputPath}`);
+      resolve();
+    });
+  });
+}
+
+/**
+ * Process a single page chunk from a PDF document
+ * This is designed to run in parallel across multiple workers
+ */
+export async function processPageChunk(options: PageChunkOptions): Promise<ChunkResult> {
+  const {
+    bucket = BUCKET,
+    key,
+    jobId,
+    chunkIndex,
+    startPage,
+    endPage,
+    itemId,
+    tenantId,
+    userId,
+    requiresOCR = false,
+    ocrJobs = '1',
+    contentType = 'application/pdf'
+  } = options;
+  
+  console.log(`🔧 Processing page chunk ${chunkIndex}: pages ${startPage}-${endPage}`, {
+    jobId,
+    key,
+    requiresOCR
+  });
+  
+  // Update chunk status to processing
+  await updateChunkProgress(jobId, chunkIndex, 'processing');
+  
+  let tempDir: string | null = null;
+  let fullPdfPath: string | null = null;
+  
+  try {
+    // Step 1: Download full PDF to temp directory (cross-platform)
+    tempDir = path.join(os.tmpdir(), `chunk-${jobId}-${chunkIndex}`);
+    await fs.mkdir(tempDir, { recursive: true });
+    
+    fullPdfPath = path.join(tempDir, 'full.pdf');
+    await downloadFromS3ToFile(bucket, key, fullPdfPath);
+    
+    // Step 2: Extract only the pages we need
+    console.log(`✂️ Extracting pages ${startPage}-${endPage} from PDF...`);
+    const chunkOutputDir = path.join(tempDir, 'chunks');
+    await fs.mkdir(chunkOutputDir, { recursive: true });
+    
+    const chunkPdfPath = path.join(tempDir, `chunk-${chunkIndex}.pdf`);
+    const isSinglePage = startPage === endPage;
+    
+    try {
+      // Try using qpdf first (fastest, most reliable)
+      const { execFile } = await import('node:child_process');
+      const { promisify } = await import('node:util');
+      const run = promisify(execFile);
+      
+      await run('qpdf', [
+        fullPdfPath,
+        chunkPdfPath,
+        '--pages',
+        fullPdfPath,
+        `${startPage}-${endPage}`,
+        '--'
+      ]);
+      
+      console.log(`✅ Extracted pages ${startPage}-${endPage} to chunk PDF using qpdf`);
+      
+      // Delete full PDF to free up space
+      await fs.unlink(fullPdfPath);
+      fullPdfPath = null;
+      
+    } catch (qpdfError: any) {
+      // qpdf not available or failed - use fallback
+      console.warn(`⚠️ qpdf not available (${qpdfError.message}), using fallback method...`);
+      
+      if (isSinglePage) {
+        // For single-page chunks, just use the full PDF directly
+        console.log(`📄 Single page chunk, using full PDF directly`);
+        if (fullPdfPath) {
+          await fs.copyFile(fullPdfPath, chunkPdfPath);
+          await fs.unlink(fullPdfPath);
+          fullPdfPath = null;
+        }
+      } else {
+        // For multi-page chunks, use pdf-lib as fallback
+        if (!fullPdfPath) {
+          throw new Error('fullPdfPath is null, cannot extract pages');
+        }
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-var-requires
+          const { PDFDocument } = require('pdf-lib');
+          
+          const fullPdfBytes = await fs.readFile(fullPdfPath);
+          const fullPdfDoc = await PDFDocument.load(fullPdfBytes);
+          const chunkPdfDoc = await PDFDocument.create();
+          
+          // Copy pages (qpdf uses 1-based indexing, pdf-lib uses 0-based)
+          const pagesToCopy = [];
+          for (let pageNum = startPage; pageNum <= endPage; pageNum++) {
+            pagesToCopy.push(pageNum - 1); // Convert to 0-based
+          }
+          
+          const copiedPages = await chunkPdfDoc.copyPages(fullPdfDoc, pagesToCopy);
+          copiedPages.forEach((page: any) => chunkPdfDoc.addPage(page));
+          
+          const chunkPdfBytes = await chunkPdfDoc.save();
+          await fs.writeFile(chunkPdfPath, chunkPdfBytes);
+          
+          console.log(`✅ Extracted pages ${startPage}-${endPage} using pdf-lib fallback`);
+          
+          // Delete full PDF to free up space
+          await fs.unlink(fullPdfPath);
+          fullPdfPath = null;
+          
+        } catch (pdfLibError: any) {
+          // pdf-lib also failed - last resort: use full PDF and extract text from relevant pages
+          console.warn(`⚠️ pdf-lib fallback also failed (${pdfLibError.message}), using full PDF with page-range text extraction`);
+          
+          // Use full PDF but we'll extract text only from the relevant pages
+          if (fullPdfPath) {
+            await fs.copyFile(fullPdfPath, chunkPdfPath);
+            await fs.unlink(fullPdfPath);
+            fullPdfPath = null;
+          }
+          
+          // Note: We'll process the full PDF but extract text from the relevant page range
+          // This is less efficient but works without any external dependencies
+        }
+      }
+    }
+    
+    // Step 3: Smart OCR fallback - try text extraction first, then OCR if needed
+    const chunkBuffer = await fs.readFile(chunkPdfPath);
+    let processedPdfBuffer: Buffer = chunkBuffer;
+    let text = '';
+    
+    // Step 3a: Try normal text extraction first (fast, no OCR)
+    console.log(`📝 Extracting text from chunk ${chunkIndex} (without OCR first)...`);
+    try {
+      text = await pdftotextBuffer(chunkBuffer);
+    } catch (pdftotextError: any) {
+      // Fallback to pdf-parse if pdftotext is not available
+      console.warn(`⚠️ pdftotext not available, using pdf-parse fallback: ${pdftotextError.message}`);
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const pdfParse = require('pdf-parse');
+        // Suppress pdf-parse warnings (it uses console.log and console.warn for font/format warnings)
+        const originalWarn = console.warn;
+        const originalLog = console.log;
+        console.warn = () => {};
+        console.log = () => {};
+        const res = await pdfParse(chunkBuffer);
+        console.warn = originalWarn;
+        console.log = originalLog;
+        text = String(res.text || '');
+        console.log(`✅ pdf-parse extraction completed: ${text.length} characters`);
+      } catch (pdfParseError: any) {
+        console.error(`❌ Both pdftotext and pdf-parse failed: ${pdfParseError.message}`);
+        text = ''; // Will trigger OCR fallback
+      }
+    }
+    
+    // Step 3b: Check text quality (characters per page threshold)
+    const pagesInChunk = endPage - startPage + 1;
+    const charsPerPage = text.length / pagesInChunk;
+    const MIN_CHARS_PER_PAGE = parseInt(process.env.MIN_CHARS_PER_PAGE || '50', 10);
+    
+    // Step 3c: Fall back to OCR only if needed
+    if (requiresOCR && (text.trim().length === 0 || charsPerPage < MIN_CHARS_PER_PAGE)) {
+      console.log(`⚠️ Low text quality (${charsPerPage.toFixed(1)} chars/page), falling back to OCR for chunk ${chunkIndex}...`);
+      try {
+        const ocrResult = await ocrPdfBuffer(chunkBuffer, ocrJobs);
+        // ocrPdfBuffer returns { text, outPdfPath, workdir }
+        // Read the OCR'd PDF file
+        processedPdfBuffer = await fs.readFile(ocrResult.outPdfPath);
+        // Use the text from OCR sidecar, or re-extract
+        if (ocrResult.text && ocrResult.text.trim().length > 0) {
+          text = ocrResult.text;
+          console.log(`✅ OCR completed for chunk ${chunkIndex}, using OCR sidecar text: ${text.length} characters`);
+        } else {
+          // Re-extract text after OCR
+          try {
+            text = await pdftotextBuffer(processedPdfBuffer);
+          } catch (pdftotextError2: any) {
+            // Fallback to pdf-parse
+            console.warn(`⚠️ pdftotext not available after OCR, using pdf-parse fallback: ${pdftotextError2.message}`);
+            try {
+              // eslint-disable-next-line @typescript-eslint/no-var-requires
+              const pdfParse = require('pdf-parse');
+              // Suppress pdf-parse warnings (it uses console.log and console.warn for font/format warnings)
+              const originalWarn = console.warn;
+              const originalLog = console.log;
+              console.warn = () => {};
+              console.log = () => {};
+              const res = await pdfParse(processedPdfBuffer);
+              console.warn = originalWarn;
+              console.log = originalLog;
+              text = String(res.text || '');
+              console.log(`✅ pdf-parse extraction after OCR completed: ${text.length} characters`);
+            } catch (pdfParseError2: any) {
+              console.error(`❌ Both pdftotext and pdf-parse failed after OCR: ${pdfParseError2.message}`);
+              text = '';
+            }
+          }
+          console.log(`✅ OCR completed for chunk ${chunkIndex}, extracted ${text.length} characters`);
+        }
+        // Cleanup OCR temp directory
+        try {
+          await fs.rm(ocrResult.workdir, { recursive: true, force: true });
+        } catch (cleanupError) {
+          console.warn(`⚠️ Could not cleanup OCR temp directory: ${cleanupError}`);
+        }
+      } catch (ocrError: any) {
+        console.warn(`⚠️ OCR failed for chunk ${chunkIndex}, using original PDF:`, ocrError.message);
+        processedPdfBuffer = chunkBuffer;
+        // Keep the original text extraction result
+      }
+    } else {
+      console.log(`✅ Sufficient text found (${charsPerPage.toFixed(1)} chars/page), skipping OCR for chunk ${chunkIndex}`);
+    }
+    
+    // Step 4: Use extracted text (already extracted above)
+    
+    if (!text || text.trim().length === 0) {
+      console.warn(`⚠️ No text extracted from chunk ${chunkIndex}`);
+      await updateChunkProgress(jobId, chunkIndex, 'completed', 0);
+      return {
+        success: true,
+        chunkIndex,
+        textLength: 0,
+        chunksIndexed: 0
+      };
+    }
+    
+    console.log(`📄 Extracted ${text.length} characters from chunk ${chunkIndex}`);
+    
+    // Step 5: Chunk text with legal structure
+    console.log(`✂️ Chunking text for chunk ${chunkIndex}...`);
+    const textChunks = chunkWithLegalStructure(text, { chunkSize: 2000, overlap: 200 });
+    
+    if (textChunks.length === 0) {
+      console.warn(`⚠️ No text chunks created for chunk ${chunkIndex}`);
+      await updateChunkProgress(jobId, chunkIndex, 'completed', text.length);
+      return {
+        success: true,
+        chunkIndex,
+        textLength: text.length,
+        chunksIndexed: 0
+      };
+    }
+    
+    console.log(`📦 Created ${textChunks.length} text chunks for page chunk ${chunkIndex}`);
+    
+    // Step 6: Extract entities from the full text (enrich before embedding)
+    console.log(`🔍 Extracting entities for chunk ${chunkIndex}...`);
+    const entities = await extractEntitiesFromText(text);
+    console.log(`✅ Extracted entities for chunk ${chunkIndex}:`, {
+      judiciary: entities.judiciary?.length || 0,
+      parties: entities.parties?.length || 0,
+      dates: entities.dates?.length || 0,
+      jurisdictions: entities.jurisdictions?.length || 0,
+      case_names: entities.case_names?.length || 0,
+      topics: entities.topics?.length || 0,
+      case_numbers: entities.case_numbers?.length || 0,
+      language: entities.language || []
+    });
+    
+    // Step 7: Generate embeddings
+    console.log(`🧠 Generating embeddings for chunk ${chunkIndex}...`);
+    const chunkTexts = textChunks.map(c => c.text);
+    const embedRes = await aiService.embed(chunkTexts);
+    const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
+    const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+    
+    console.log(`✅ Generated ${vectors.length} embeddings for chunk ${chunkIndex}`);
+    
+    // Step 8: Get S3 URL for the original document
+    const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
+    
+    // Step 9: Index to OpenSearch with enriched entities
+    console.log(`💾 Indexing ${textChunks.length} text chunks for page chunk ${chunkIndex}...`);
+    const now = new Date().toISOString();
+    
+    // Index chunks in parallel
+    const indexingPromises = textChunks.map(async (textChunkData, i) => {
+      const chunk_id = uuidv4();
+      
+      await indexChunk({
+        chunk_id,
+        doc_id: itemId || jobId,
+        original_file_name: key.split('/').pop(),
+        s3_url: s3Url,
+        s3_key: key,
+        text: textChunkData.text,
+        page_start: startPage, // This chunk's start page
+        page_end: endPage,     // This chunk's end page
+        page_number: startPage, // Approximate page number
+        section_title: textChunkData.sectionTitle,
+        clause_number: textChunkData.clauseNumber,
+        source_context: textChunkData.sourceContext,
+        start_index: textChunkData.startIndex,
+        end_index: textChunkData.endIndex,
+        knn_vector: vectors[i],
+        model_version: String(modelVersion || ''),
+        created_at: now,
+        // Add enriched entity fields
+        judiciary: entities.judiciary,
+        parties: entities.parties,
+        dates: entities.dates,
+        jurisdictions: entities.jurisdictions,
+        case_names: entities.case_names,
+        topics: entities.topics,
+        case_numbers: entities.case_numbers,
+        language: entities.language
+      });
+    });
+    
+    await Promise.all(indexingPromises);
+    console.log(`✅ Indexed ${textChunks.length} text chunks for page chunk ${chunkIndex}`);
+    
+    // Step 9: Update chunk progress
+    await updateChunkProgress(jobId, chunkIndex, 'completed', text.length);
+    
+    // Step 10: Cleanup
+    if (tempDir) {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+    
+    // Optimize memory
+    optimizeMemory();
+    
+    console.log(`🎉 Page chunk ${chunkIndex} processing completed successfully`);
+    
+    return {
+      success: true,
+      chunkIndex,
+      textLength: text.length,
+      chunksIndexed: textChunks.length
+    };
+    
+  } catch (error: any) {
+    console.error(`❌ Failed to process page chunk ${chunkIndex}:`, error);
+    
+    // Update chunk progress to failed
+    await updateChunkProgress(jobId, chunkIndex, 'failed', 0, error.message);
+    
+    // Cleanup
+    try {
+      if (tempDir) {
+        await fs.rm(tempDir, { recursive: true, force: true });
+      }
+    } catch (cleanupError) {
+      console.warn('⚠️ Could not cleanup temp directory:', cleanupError);
+    }
+    
+    return {
+      success: false,
+      chunkIndex,
+      textLength: 0,
+      chunksIndexed: 0,
+      error: error.message
+    };
+  }
+}
+

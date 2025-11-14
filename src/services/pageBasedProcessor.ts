@@ -1,6 +1,7 @@
 // services/pageBasedProcessor.ts - Process PDFs with many pages using chunking
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 import { splitPdfBufferIntoChunks } from '../utils/qpdf';
 import { ocrPdfBuffer } from '../utils/ocrmypdf';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
@@ -8,6 +9,7 @@ import { s3Client } from './s3Service';
 import { chunkWithLegalStructure } from './chunkService';
 import aiService from './aiService';
 import { indexChunk } from './searchService';
+import { extractEntitiesFromText } from './entityExtractionService';
 import { v4 as uuidv4 } from 'uuid';
 import { optimizeMemory } from '../utils/memoryUtils';
 
@@ -19,7 +21,7 @@ interface PageBasedProcessingOptions {
   itemId?: string;
   tenantId?: string;
   userId?: string;
-  pagesPerChunk?: number; // Default: 50 pages per chunk
+  pagesPerChunk?: number; // Default: 20 pages per chunk
   ocrJobs?: string; // OCR threads (default: '1' for low memory)
 }
 
@@ -31,7 +33,7 @@ interface ProcessingResult {
 }
 
 /**
- * Download a file from S3 to /tmp directory
+ * Download a file from S3 to temp directory
  * This avoids loading the entire file into memory
  */
 async function downloadFromS3ToFile(bucket: string, key: string, outputPath: string): Promise<void> {
@@ -40,42 +42,59 @@ async function downloadFromS3ToFile(bucket: string, key: string, outputPath: str
   const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
   const bodyStream: any = getRes.Body;
   
-  // Stream to file to avoid memory issues
-  const writeStream = await fs.open(outputPath, 'w');
+  // Collect all chunks into a buffer, then write to file (cross-platform compatible)
+  const chunks: Buffer[] = [];
   
   return new Promise((resolve, reject) => {
-    bodyStream.on('data', async (chunk: Buffer) => {
-      try {
-        await writeStream.write(chunk);
-      } catch (error) {
-        reject(error);
-      }
+    bodyStream.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
     });
     
     bodyStream.on('error', (error: any) => {
-      writeStream.close();
       reject(error);
     });
     
     bodyStream.on('end', async () => {
-      await writeStream.close();
-      // console.log(`✅ Downloaded to: ${outputPath}`);
-      resolve();
+      try {
+        // Write all chunks to file as binary
+        const buffer = Buffer.concat(chunks);
+        await fs.writeFile(outputPath, buffer);
+        // console.log(`✅ Downloaded to: ${outputPath}`);
+        resolve();
+      } catch (error) {
+        reject(error);
+      }
     });
   });
 }
 
 /**
  * Get page count of a PDF using pdf-parse
+ * Suppresses warnings from pdf-parse to keep logs clean
  */
 async function getPdfPageCount(buffer: Buffer): Promise<number> {
+  // Validate PDF magic bytes first
+  const pdfHeader = buffer.slice(0, 4).toString();
+  if (pdfHeader !== '%PDF') {
+    return 0; // Not a PDF
+  }
+  
   try {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const pdfParse = require('pdf-parse');
-    const res = await pdfParse(buffer);
-    return res.numpages || 0;
+    // Suppress pdf-parse warnings
+    const originalWarn = console.warn;
+    console.warn = () => {}; // Suppress warnings
+    
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const pdfParse = require('pdf-parse');
+      const res = await pdfParse(buffer);
+      return res.numpages || 0;
+    } finally {
+      // Restore console.warn
+      console.warn = originalWarn;
+    }
   } catch (error) {
-    console.warn('⚠️ Could not get page count:', error);
+    // Don't log warnings here - let caller handle errors
     return 0;
   }
 }
@@ -91,7 +110,7 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
     itemId,
     tenantId,
     userId,
-    pagesPerChunk = 50,
+    pagesPerChunk = 20,
     ocrJobs = '1' // Single thread for low memory usage
   } = options;
   
@@ -101,8 +120,8 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
   let inputFilePath: string | null = null;
   
   try {
-    // Step 1: Download file from S3 to /tmp/in.pdf
-    inputFilePath = '/tmp/in.pdf';
+    // Step 1: Download file from S3 to temp file (cross-platform)
+    inputFilePath = path.join(os.tmpdir(), `pdf-${uuidv4()}.pdf`);
     await downloadFromS3ToFile(bucket, key, inputFilePath);
     
     // Check file size
@@ -226,11 +245,25 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
       throw new Error('No text extracted from any chunks');
     }
     
-    // Step 6: Chunk the text for indexing
+    // Step 6: Extract entities from full text (enrichment before embedding)
+    console.log('🔍 Extracting entities from document...');
+    const entities = await extractEntitiesFromText(combinedText);
+    console.log('✅ Extracted entities:', {
+      judiciary: entities.judiciary?.length || 0,
+      parties: entities.parties?.length || 0,
+      dates: entities.dates?.length || 0,
+      jurisdictions: entities.jurisdictions?.length || 0,
+      case_names: entities.case_names?.length || 0,
+      topics: entities.topics?.length || 0,
+      case_numbers: entities.case_numbers?.length || 0,
+      language: entities.language || []
+    });
+    
+    // Step 7: Chunk the text for indexing
     const textChunks = chunkWithLegalStructure(combinedText, { chunkSize: 2000, overlap: 200 });
     console.log(`📦 Text chunks: ${textChunks.length}`);
     
-    // Step 7: Generate embeddings and index
+    // Step 8: Generate embeddings and index
     
     // Process embeddings in batches to avoid memory issues
     const EMBEDDING_BATCH_SIZE = 10;

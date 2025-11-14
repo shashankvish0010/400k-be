@@ -1,7 +1,7 @@
-import { SQSClient, SendMessageCommand, ReceiveMessageCommand, DeleteMessageCommand } from '@aws-sdk/client-sqs';
+import { SQSClient, SendMessageCommand, ReceiveMessageCommand, DeleteMessageCommand, GetQueueAttributesCommand } from '@aws-sdk/client-sqs';
 
 const SQS_REGION = (process.env.AWS_REGION as string) || (process.env.SQS_REGION as string);
-const SQS_QUEUE_URL = process.env.SQS_QUEUE_URL as string;
+export const SQS_QUEUE_URL = process.env.SQS_QUEUE_URL as string;
 
 if (!SQS_QUEUE_URL) {
   // eslint-disable-next-line no-console
@@ -17,7 +17,7 @@ export const sqsClient = new SQSClient({
 });
 
 export interface IngestMessageBody {
-  type: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF' | 'PROCESS_MANY_PAGES_PDF' | 'PROCESS_IMAGE';
+  type: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF' | 'PROCESS_MANY_PAGES_PDF' | 'PROCESS_IMAGE' | 'SPLIT_DOCUMENT' | 'PROCESS_PAGE_CHUNK';
   bucket: string;
   key: string;
   itemId?: string;
@@ -30,6 +30,13 @@ export interface IngestMessageBody {
   ocrJobs?: string;
   // For page-based processing
   pageCount?: number;
+  // For page chunk processing (parallel)
+  jobId?: string; // Processing job ID
+  chunkIndex?: number; // Chunk index (0-based)
+  startPage?: number; // Start page for this chunk
+  endPage?: number; // End page for this chunk
+  totalChunks?: number; // Total number of chunks
+  fileSizeBytes?: number; // File size in bytes
   // For image processing
   imageType?: string;
   // Retry mechanism
@@ -130,5 +137,36 @@ export const deleteMessage = async (receiptHandle: string) => {
   } catch (error) {
     console.error('❌ Failed to delete SQS message:', error);
     throw error;
+  }
+};
+
+/**
+ * Get approximate number of messages in the SQS queue (pending documents)
+ */
+export const getQueueMessageCount = async (): Promise<number> => {
+  if (!SQS_QUEUE_URL) {
+    console.warn('⚠️ SQS queue URL not configured. Cannot get queue attributes.');
+    return 0;
+  }
+  
+  try {
+    const command = new GetQueueAttributesCommand({
+      QueueUrl: SQS_QUEUE_URL,
+      AttributeNames: ['ApproximateNumberOfMessages', 'ApproximateNumberOfMessagesNotVisible']
+    });
+    
+    const response = await sqsClient.send(command);
+    const visible = parseInt(response.Attributes?.ApproximateNumberOfMessages || '0', 10);
+    const inFlight = parseInt(response.Attributes?.ApproximateNumberOfMessagesNotVisible || '0', 10);
+    
+    // Total pending = visible messages + messages being processed
+    const totalPending = visible + inFlight;
+    
+    console.log(`📊 SQS Queue Status: ${visible} visible, ${inFlight} in-flight, ${totalPending} total pending`);
+    
+    return totalPending;
+  } catch (error) {
+    console.error('❌ Failed to get queue message count:', error);
+    return 0;
   }
 };

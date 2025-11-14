@@ -85,6 +85,21 @@ export interface ChatResponse {
   }>;
   documentMatches?: DocumentMatch[];
   llmContextChunkIds?: string[];
+  // Similar files found when no RAG context is available
+  similarFiles?: Array<{
+    name: string;
+    objectKey: string;
+    folderPath: string;
+    size: number;
+    lastModified: Date;
+    contentType: string;
+  }>;
+  // Processing information when no context is found
+  processingInfo?: {
+    pendingCount: number;
+    processingCount: number;
+    totalRemaining: number;
+  };
   // Raw provider response for debugging if needed
   raw?: unknown;
 }
@@ -134,6 +149,12 @@ class OpenAIAdapter implements AIProviderAdapter {
     }
     if (supportsAdvancedControls && options?.text) {
       requestBody.text = options.text;
+    }
+
+    // Add function calling support (tools)
+    if ((options as any)?.tools && Array.isArray((options as any).tools)) {
+      requestBody.tools = (options as any).tools;
+      requestBody.tool_choice = (options as any).functionCall === 'auto' ? 'auto' : undefined;
     }
 
     console.log('🔍 OpenAI API Request Debug:', {
@@ -585,6 +606,52 @@ class AIService implements AIProviderAdapter {
     return response;
   }
 
+  // RAG with function calling support
+  async chatWithRagAndFunctions(
+    userInput: string, 
+    rag: RagContext, 
+    options?: ChatRequestOptions & { functions?: any[]; functionCall?: string },
+    conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
+    noRelevantDocsFunction?: any
+  ): Promise<ChatResponse & { functionCalled?: { name: string; arguments: any } }> {
+    console.log('🔧 Building RAG messages with function calling...');
+    const messages = buildRagMessages(userInput, rag, conversationHistory);
+    
+    // Add function definitions to the request
+    const requestOptions: any = { ...options };
+    if (options?.functions) {
+      requestOptions.tools = options.functions.map((f: any) => ({
+        type: 'function',
+        function: f.function
+      }));
+    }
+
+    // Call the adapter with function calling support
+    const response = await this.chat(messages, requestOptions);
+    
+    // Check if a function was called
+    const rawResponse = response.raw as any;
+    const toolCalls = rawResponse?.choices?.[0]?.message?.tool_calls;
+    
+    if (toolCalls && toolCalls.length > 0) {
+      const toolCall = toolCalls[0];
+      if (toolCall.function?.name === 'no_relevant_documents') {
+        console.log('🔔 LLM called no_relevant_documents function');
+        const functionArgs = JSON.parse(toolCall.function.arguments || '{}');
+        return {
+          ...response,
+          text: '', // Empty text to trigger custom handling
+          functionCalled: {
+            name: 'no_relevant_documents',
+            arguments: functionArgs
+          }
+        };
+      }
+    }
+    
+    return response;
+  }
+
   async streamWithRag(userInput: string, rag: RagContext, options?: ChatRequestOptions): Promise<Readable> {
     const messages = buildRagMessages(userInput, rag);
     return this.chatStream(messages, options);
@@ -801,19 +868,29 @@ class AIService implements AIProviderAdapter {
       searchType?: 'vector' | 'text' | 'hybrid';
       displayLimit?: number;
       llmLimit?: number;
+      querySpec?: import('../types/queryTransformation').QuerySpec;
       conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
     } = {},
-    chatOptions?: ChatRequestOptions
+    chatOptions?: ChatRequestOptions,
+    querySpec?: import('../types/queryTransformation').QuerySpec
   ): Promise<ChatResponse> {
-    // Use the user input directly (no query transformation in production)
-    const effectiveQuery = userInput;
+    // Use QuerySpec if provided, otherwise use searchOptions.querySpec
+    const effectiveQuerySpec = querySpec || searchOptions.querySpec;
     
-    // Use docId from searchOptions
-    const effectiveDocId = searchOptions.docId;
+    // Use refined query from QuerySpec if available
+    const effectiveQuery = effectiveQuerySpec?.query_text || userInput;
+    
+    // Apply docId filter from QuerySpec if available
+    const effectiveDocId = effectiveQuerySpec?.doc_refs && effectiveQuerySpec.doc_refs.length > 0
+      ? effectiveQuerySpec.doc_refs[0]
+      : searchOptions.docId;
 
     console.log('🤖 Starting chatWithSearch:', {
       userInput: userInput.substring(0, 100) + '...',
       effectiveQuery: effectiveQuery.substring(0, 100) + '...',
+      hasQuerySpec: !!effectiveQuerySpec,
+      intent: effectiveQuerySpec?.intent,
+      confidence: effectiveQuerySpec?.confidence,
       searchOptions: {
         ...searchOptions,
         docId: effectiveDocId,
@@ -843,13 +920,14 @@ class AIService implements AIProviderAdapter {
     const searchLimit = Math.max(displayLimit, llmLimit);
 
     try {
-      console.log('🧠 Generating embedding for query...');
-      // Generate embedding for the user query
+      console.log('🧠 Generating embedding for refined query...');
+      // Generate embedding for the refined query (from QuerySpec if available)
       const embedding = await this.embed(effectiveQuery);
       const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
       console.log('✅ Embedding generated:', {
         vectorLength: queryVector.length,
         model: Array.isArray(embedding) ? embedding[0].model : embedding.model,
+        usedRefinedQuery: effectiveQuery !== userInput,
       });
 
       // OpenSearch indices should exist - if they don't, it's a configuration error
@@ -865,9 +943,16 @@ class AIService implements AIProviderAdapter {
           displayLimit,
           llmLimit,
           tenantId: searchOptions.tenantId,
-          docId: effectiveDocId,
+          docId: effectiveDocId, // Use effective docId from QuerySpec
           minScore: searchOptions.minScore
         },
+        querySpec: effectiveQuerySpec ? {
+          intent: effectiveQuerySpec.intent,
+          confidence: effectiveQuerySpec.confidence,
+          hasParties: (effectiveQuerySpec.parties?.length || 0) > 0,
+          hasJurisdictions: (effectiveQuerySpec.jurisdictions?.length || 0) > 0,
+          hasTopics: (effectiveQuerySpec.topics?.length || 0) > 0,
+        } : null,
       });
       
       // Search based on type
@@ -878,29 +963,32 @@ class AIService implements AIProviderAdapter {
             searchResults = await searchChunksByVector(queryVector, {
               size: searchLimit,
               tenantId: searchOptions.tenantId,
-              docId: effectiveDocId,
+              docId: effectiveDocId, // Use effective docId from QuerySpec
               minScore: searchOptions.minScore,
+              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
             console.log('✅ Vector search completed, results:', searchResults.length);
             break;
           case 'text':
             console.log('🔍 Executing text search...');
-            searchResults = await searchChunksByText(effectiveQuery, {
+            searchResults = await searchChunksByText(effectiveQuery, { // Use refined query
               size: searchLimit,
               tenantId: searchOptions.tenantId,
-              docId: effectiveDocId,
+              docId: effectiveDocId, // Use effective docId from QuerySpec
               minScore: searchOptions.minScore,
+              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
             console.log('✅ Text search completed, results:', searchResults.length);
             break;
           case 'hybrid':
           default:
             console.log('🔍 Executing hybrid search...');
-            searchResults = await searchChunksHybrid(queryVector, effectiveQuery, {
+            searchResults = await searchChunksHybrid(queryVector, effectiveQuery, { // Use refined query
               size: searchLimit,
               tenantId: searchOptions.tenantId,
-              docId: effectiveDocId,
+              docId: effectiveDocId, // Use effective docId from QuerySpec
               minScore: searchOptions.minScore,
+              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
             console.log('✅ Hybrid search completed, results:', searchResults.length);
             break;
@@ -1095,6 +1183,19 @@ class AIService implements AIProviderAdapter {
       });
     }
 
+    // If no contexts were retrieved, return early without calling LLM
+    // This allows the route handler to customize the response with processing message and S3 search
+    if (retrievedContexts.length === 0) {
+      console.log('⚠️ No contexts retrieved from search, returning empty response for custom handling');
+      return {
+        text: '', // Empty text - will be customized in route handler
+        model: 'none',
+        sources: [],
+        documentMatches: [],
+        llmContextChunkIds: []
+      };
+    }
+
     // Build RAG context
     const ragContext: RagContext = {
       systemPrompt: `You are a helpful legal assistant and personal document assistant. 
@@ -1109,14 +1210,47 @@ When you have document context available:
 - The provided S3 URLs are presigned download links for accessing full documents
 - Provide thorough explanations and detailed analysis based on the context
 - Extract and present all relevant information from the context in a comprehensive manner
-- Be helpful and positive in your responses`,
+- Be helpful and positive in your responses
+
+IMPORTANT: If the provided context does NOT contain any relevant information to answer the user's question, you MUST call the "no_relevant_documents" function. Do NOT generate a response saying "no documents found" - instead, call the function.`,
       retrievedContexts
     };
 
     console.log('🎯 Calling LLM with RAG context...');
-    // Generate response with RAG, including conversation history
+    
+    // Define function for LLM to call when no relevant documents are found
+    const noRelevantDocsFunction = {
+      type: 'function' as const,
+      function: {
+        name: 'no_relevant_documents',
+        description: 'Call this function when the provided document context does not contain any relevant information to answer the user\'s question. This will trigger a search for similar files and show a processing message.',
+        parameters: {
+          type: 'object',
+          properties: {
+            reason: {
+              type: 'string',
+              description: 'Brief reason why the documents are not relevant (e.g., "No documents mention CAPTK", "Documents are about different topic")'
+            },
+            query: {
+              type: 'string',
+              description: 'The user\'s original query for searching similar files'
+            }
+          },
+          required: ['reason', 'query']
+        }
+      }
+    };
+
+    // Add function calling support to the chat request
+    const functionCallingOptions = {
+      ...chatOptions,
+      functions: [noRelevantDocsFunction],
+      functionCall: 'auto' as const
+    };
+
+    // Generate response with RAG, including conversation history and function calling
     const conversationHistory = searchOptions.conversationHistory;
-    const response = await this.chatWithRag(userInput, ragContext, chatOptions, conversationHistory);
+    const response = await this.chatWithRagAndFunctions(userInput, ragContext, functionCallingOptions, conversationHistory, noRelevantDocsFunction);
     
     console.log('✅ LLM response generated:', {
       responseLength: response.text.length,
@@ -1195,13 +1329,21 @@ When you have document context available:
         originalFileName = filename.replace(/^[a-f0-9-]+-/, '');
       }
 
+      // Sanitize text to remove null bytes and other problematic characters for PostgreSQL JSONB
+      // PostgreSQL JSONB cannot contain null bytes (\u0000)
+      const sanitizedText = result.text
+        ? result.text.replace(/\u0000/g, '') // Remove null bytes
+          .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '') // Remove other control characters
+          .trim()
+        : '';
+
       return {
         chunk_id: result.chunk_id,
         doc_id: result.doc_id,
         original_file_name: originalFileName,
         s3_url: s3Url,
         s3_key: s3Key,
-        text: result.text,
+        text: sanitizedText,
         score: result.score,
         page_number: result.page_number,
         section_title: result.section_title,

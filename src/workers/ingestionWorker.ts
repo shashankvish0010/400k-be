@@ -11,6 +11,7 @@ import { generateS3Url } from '../services/s3Service';
 import { v4 as uuidv4 } from 'uuid';
 import pLimit from 'p-limit';
 import { optimizeMemory } from '../utils/memoryUtils';
+import { extractEntitiesFromText } from '../services/entityExtractionService';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
@@ -30,9 +31,21 @@ const limit = pLimit(MAX_CONCURRENT_PROCESSING);
 async function streamToText(stream: any, contentType: string, fileName?: string): Promise<string> {
   return new Promise(async (resolve, reject) => {
     try {
-      // For PDFs, we need to use the existing extractText function but with streaming
-      if (contentType === 'application/pdf' || (fileName && fileName.toLowerCase().endsWith('.pdf'))) {
-        // Convert stream to buffer for PDF processing (pdf-parse requires buffer)
+      const fileNameLower = (fileName || '').toLowerCase();
+      const contentTypeLower = (contentType || '').toLowerCase();
+      
+      // Files that need binary buffer processing (not plain text)
+      const needsBinaryProcessing = 
+        contentTypeLower === 'application/pdf' || fileNameLower.endsWith('.pdf') ||
+        contentTypeLower === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' ||
+        contentTypeLower === 'application/vnd.ms-excel' ||
+        fileNameLower.endsWith('.xlsx') || fileNameLower.endsWith('.xls') ||
+        contentTypeLower === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' ||
+        fileNameLower.endsWith('.docx') ||
+        contentTypeLower.startsWith('image/');
+      
+      if (needsBinaryProcessing) {
+        // Convert stream to buffer for binary file processing
         const chunks: Buffer[] = [];
         stream.on('data', (chunk: Buffer) => chunks.push(chunk));
         stream.on('error', reject);
@@ -47,7 +60,7 @@ async function streamToText(stream: any, contentType: string, fileName?: string)
           }
         });
       } else {
-        // For other file types, read as text directly
+        // For plain text files (TXT, CSV, etc.), read as text directly
         let text = '';
         stream.setEncoding('utf8');
         stream.on('data', (chunk: string) => text += chunk);
@@ -217,17 +230,42 @@ export class IngestionWorker {
         console.log('🔄 Processing image message...');
         await this.processImage(body);
       }
+      // Handle document splitting (PDFs only)
+      else if (body.type === 'SPLIT_DOCUMENT') {
+        // Validate this is a PDF before attempting to split
+        const contentType = body.contentType || '';
+        const key = body.key || '';
+        const isPdf = contentType === 'application/pdf' || key.toLowerCase().endsWith('.pdf');
+        
+        if (!isPdf) {
+          console.warn(`⚠️ SPLIT_DOCUMENT message received for non-PDF file: ${key} (${contentType}). Redirecting to INGEST_OBJECT.`);
+          // Redirect to standard processing instead
+          body.type = 'INGEST_OBJECT';
+          await this.processObject(body);
+        } else {
+          console.log('🔄 Processing document split message...');
+          await this.splitDocument(body);
+        }
+      }
+      // Handle page chunk processing
+      else if (body.type === 'PROCESS_PAGE_CHUNK') {
+        console.log('🔄 Processing page chunk message...');
+        await this.processPageChunk(body);
+      }
       else {
         console.log('⚠️ Skipping unknown message type:', body.type || 'unknown');
+        // Delete unknown message types to prevent queue buildup
         await deleteMessage(receipt);
+        console.log('✅ Unknown message type deleted from queue');
         return;
       }
       
       const processingTime = Date.now() - startTime;
       console.log(`✅ Message processed successfully in ${processingTime}ms`);
       
+      // Delete message after successful processing
       await deleteMessage(receipt);
-      console.log('🗑️ Message deleted from queue');
+      console.log('✅ Message deleted from queue');
       
     } catch (err: any) {
       const processingTime = Date.now() - startTime;
@@ -315,7 +353,7 @@ export class IngestionWorker {
         itemId,
         tenantId,
         userId: createdByUserId,
-        pagesPerChunk: pagesPerChunk || 50,
+        pagesPerChunk: pagesPerChunk || 20,
         ocrJobs: ocrJobs || '1'
       });
       
@@ -407,7 +445,7 @@ export class IngestionWorker {
         itemId,
         tenantId,
         userId: createdByUserId,
-        pagesPerChunk: pagesPerChunk || 50,
+        pagesPerChunk: pagesPerChunk || 20,
         ocrJobs: ocrJobs || '1'
       });
       
@@ -658,6 +696,20 @@ export class IngestionWorker {
       chunksWithClauses: chunksWithMetadata.filter(c => c.clauseNumber).length
     });
 
+    // Extract entities from full text (enrich before embedding)
+    console.log('🔍 Extracting entities from document...');
+    const entities = await extractEntitiesFromText(extract.text);
+    console.log('✅ Extracted entities:', {
+      judiciary: entities.judiciary?.length || 0,
+      parties: entities.parties?.length || 0,
+      dates: entities.dates?.length || 0,
+      jurisdictions: entities.jurisdictions?.length || 0,
+      case_names: entities.case_names?.length || 0,
+      topics: entities.topics?.length || 0,
+      case_numbers: entities.case_numbers?.length || 0,
+      language: entities.language || []
+    });
+
     // Embeddings (batch)
     console.log('🧠 Generating embeddings...');
     try {
@@ -779,6 +831,15 @@ export class IngestionWorker {
           knn_vector: vectors[i],
           model_version: String(modelVersion || ''),
           created_at: now,
+          // Add enriched entity fields
+          judiciary: entities.judiciary,
+          parties: entities.parties,
+          dates: entities.dates,
+          jurisdictions: entities.jurisdictions,
+          case_names: entities.case_names,
+          topics: entities.topics,
+          case_numbers: entities.case_numbers,
+          language: entities.language
         });
         console.log(`✅ Successfully indexed chunk ${i + 1}/${chunksWithMetadata.length}`);
       } catch (chunkError) {
@@ -865,6 +926,111 @@ export class IngestionWorker {
         console.log(`🗑️ File ${key} removed from processing after ${maxRetries} failed attempts`);
         return;
       }
+    }
+  }
+
+  private async splitDocument(body: any): Promise<void> {
+    const { bucket, key, itemId, tenantId, createdByUserId, pagesPerChunk, requiresOCR, ocrJobs, contentType, fileSizeBytes } = body;
+    
+    console.log('🔪 Starting document splitting:', {
+      bucket,
+      key,
+      itemId,
+      pagesPerChunk,
+      requiresOCR
+    });
+    
+    try {
+      const { splitDocumentIntoPageChunks } = await import('../services/documentSplitterService');
+      
+      const result = await splitDocumentIntoPageChunks({
+        bucket: bucket || BUCKET,
+        key,
+        itemId,
+        tenantId,
+        userId: createdByUserId,
+        pagesPerChunk: pagesPerChunk || 20,
+        requiresOCR: requiresOCR || false,
+        ocrJobs: ocrJobs || '1',
+        contentType,
+        fileSizeBytes
+      });
+      
+      if (result.success) {
+        console.log(`✅ Document split successfully: ${result.totalChunks} chunks created`);
+      } else {
+        throw new Error(result.error || 'Document splitting failed');
+      }
+      
+    } catch (error: any) {
+      console.error('❌ Document splitting error:', error);
+      
+      // Update item status if itemId is provided
+      if (itemId) {
+        const repo = AppDataSource.getRepository(UploadItem);
+        const item = await repo.findOne({ where: { id: itemId } });
+        if (item) {
+          item.errorMessage = `Document splitting failed: ${error.message}`;
+          await repo.save(item);
+        }
+      }
+      
+      throw error;
+    }
+  }
+
+  private async processPageChunk(body: any): Promise<void> {
+    const { 
+      bucket, 
+      key, 
+      jobId, 
+      chunkIndex, 
+      startPage, 
+      endPage, 
+      itemId, 
+      tenantId, 
+      createdByUserId, 
+      requiresOCR, 
+      ocrJobs, 
+      contentType 
+    } = body;
+    
+    console.log(`🔧 Processing page chunk ${chunkIndex}:`, {
+      jobId,
+      key,
+      startPage,
+      endPage,
+      requiresOCR
+    });
+    
+    try {
+      const { processPageChunk } = await import('../services/pageChunkProcessor');
+      
+      const result = await processPageChunk({
+        bucket: bucket || BUCKET,
+        key,
+        jobId,
+        chunkIndex,
+        startPage,
+        endPage,
+        itemId,
+        tenantId,
+        userId: createdByUserId,
+        requiresOCR: requiresOCR || false,
+        ocrJobs: ocrJobs || '1',
+        contentType
+      });
+      
+      if (result.success) {
+        console.log(`✅ Page chunk ${chunkIndex} processed successfully: ${result.chunksIndexed} chunks indexed`);
+        this.processingStats.totalChunks += result.chunksIndexed;
+      } else {
+        throw new Error(result.error || 'Page chunk processing failed');
+      }
+      
+    } catch (error: any) {
+      console.error(`❌ Page chunk ${chunkIndex} processing error:`, error);
+      throw error;
     }
   }
 

@@ -1,6 +1,7 @@
 // services/imageProcessor.ts - Process image files with GPT-4o vision
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
@@ -143,9 +144,9 @@ export async function processImageWithGPT4o(options: ImageProcessingOptions): Pr
   let tempFilePath: string | null = null;
   
   try {
-    // Step 1: Download image from S3
+    // Step 1: Download image from S3 (cross-platform)
     const fileExtension = path.extname(key).toLowerCase();
-    tempFilePath = `/tmp/image${fileExtension}`;
+    tempFilePath = path.join(os.tmpdir(), `image-${uuidv4()}${fileExtension}`);
     await downloadImageFromS3(bucket, key, tempFilePath);
     
     // Check file size
@@ -159,7 +160,7 @@ export async function processImageWithGPT4o(options: ImageProcessingOptions): Pr
     
     if (!isSupportedFormat(tempFilePath)) {
       console.log('🔄 Converting unsupported format to JPEG...');
-      const jpegPath = `/tmp/image_converted.jpg`;
+      const jpegPath = path.join(os.tmpdir(), `image-${uuidv4()}_converted.jpg`);
       await convertImageToJpeg(tempFilePath, jpegPath);
       finalImagePath = jpegPath;
       finalMimeType = 'image/jpeg';

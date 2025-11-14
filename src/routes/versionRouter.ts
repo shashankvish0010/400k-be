@@ -8,6 +8,8 @@ import translationRoutes from "./translationRoutes";
 import userRoutes from "./userRoutes";
 import dashboardRoutes from "./dashboardRoutes";
 import fileBrowserRoutes from "./fileBrowserRoutes";
+import processingJobRoutes from "./processingJobRoutes";
+import migrationRoutes from "./migrationRoutes";
 
 const router = Router();
 
@@ -21,5 +23,7 @@ router.use('/translation', translationRoutes);
 router.use('/users', userRoutes);
 router.use('/dashboard', dashboardRoutes);
 router.use('/files', fileBrowserRoutes);
+router.use('/processing-jobs', processingJobRoutes);
+router.use('/migration', migrationRoutes);
 
 export default router; 

@@ -106,45 +106,51 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
       if (ext.endsWith('.tif') || ext.endsWith('.tiff')) return 'image/tiff';
       if (ext.endsWith('.jpg') || ext.endsWith('.jpeg')) return 'image/jpeg';
       if (ext.endsWith('.png')) return 'image/png';
+      if (ext.endsWith('.txt')) return 'text/plain';
+      if (ext.endsWith('.csv')) return 'text/csv';
+      if (ext.endsWith('.doc') || ext.endsWith('.docx')) return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
       return 'application/octet-stream';
     })();
     
-    // Determine if this is a large file that needs special processing
-    // Use chunked processing for:
-    // 1. Files > 100MB (size-based)
-    // 2. Files that require OCR (user-specified)
-    // 3. PDFs with > 50 pages (page-based chunking)
-    const isLargeFile = fileSizeMB > 100 || requiresOCR;
+    // Determine file type
+    const isPdf = detectedContentType === 'application/pdf' || objectKey.toLowerCase().endsWith('.pdf');
     const isImageFile = detectedContentType.startsWith('image/');
-    const needsChunkedProcessing = isLargeFile;
+    const isTextFile = detectedContentType === 'text/plain' || detectedContentType === 'text/csv' || objectKey.toLowerCase().match(/\.(txt|csv)$/);
+    const isLargeFile = fileSizeMB > 100 || requiresOCR;
     
-    console.log(`📤 Processing: ${fileSizeMB}MB, OCR: ${requiresOCR}`);
+    // Only use page-level pipeline for large PDFs (never for text files, images, or CSV)
+    const usePageLevelPipeline = isLargeFile && isPdf && !isTextFile && !isImageFile;
+    
+    console.log(`📤 Processing: ${fileSizeMB}MB, OCR: ${requiresOCR}, Type: ${detectedContentType}, PDF: ${isPdf}, Text: ${isTextFile}, Image: ${isImageFile}, UsePageLevel: ${usePageLevelPipeline}`);
     
     // Determine processing type based on file characteristics
-    let processingType: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF' | 'PROCESS_MANY_PAGES_PDF' | 'PROCESS_IMAGE' = 'INGEST_OBJECT';
+    let processingType: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF' | 'PROCESS_MANY_PAGES_PDF' | 'PROCESS_IMAGE' | 'SPLIT_DOCUMENT' = 'INGEST_OBJECT';
     
     if (isImageFile) {
+      // Images use GPT-4 Vision
       processingType = 'PROCESS_IMAGE';
-    } else if (isLargeFile) {
-      processingType = 'PROCESS_LARGE_PDF';
-    } else if (detectedContentType === 'application/pdf') {
-      // For PDFs, we'll check page count in the worker
-      // If > 50 pages, use PROCESS_MANY_PAGES_PDF
+    } else if (isPdf && usePageLevelPipeline) {
+      // Large PDFs use synchronous page-by-page OCR pipeline (downloads, splits, processes)
       processingType = 'PROCESS_MANY_PAGES_PDF';
+    } else {
+      // Everything else (small PDFs, TXT, CSV, DOCX) uses standard processing
+      // TXT and CSV can be read directly, no splitting needed
+      processingType = 'INGEST_OBJECT';
     }
     
     // Queue for processing
     await enqueueIngest({
-      type: processingType,
+      type: processingType as any,
       bucket: process.env.AWS_S3_BUCKET as string,
       key: objectKey,
       contentType: detectedContentType,
       tenantId: req.user?.tenantId,
       createdByUserId: req.user?.userId,
       requiresOCR,
-      pagesPerChunk: 50, // Process 50 pages at a time
-      ocrJobs: '1', // Single thread for low memory
+      pagesPerChunk: 20, // Process 20 pages at a time
+      ocrJobs: '1', // Single thread for low memory per worker
       imageType: isImageFile ? detectedContentType : undefined,
+      fileSizeBytes: fileSize,
       retryCount: 0, // Start with 0 retries
       maxRetries: 3 // Maximum 3 attempts
     });
@@ -153,13 +159,19 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     
     return res.json({
       success: true,
-      message: isLargeFile 
-        ? 'Large file queued for processing. This may take several minutes.'
-        : 'File queued for processing',
+      message: usePageLevelPipeline
+        ? 'Large file queued for parallel processing. Multiple workers will process this file simultaneously.'
+        : isLargeFile 
+          ? 'File queued for processing. This may take several minutes.'
+          : 'File queued for processing',
       data: {
         objectKey,
-        processingType: isLargeFile ? 'large-pdf-ocr' : 'standard',
-        estimatedTime: isLargeFile ? `${Math.ceil(fileSizeMB / 10)} minutes` : '1-2 minutes'
+        processingType: usePageLevelPipeline ? 'page-level-parallel' : isLargeFile ? 'large-pdf-ocr' : 'standard',
+        estimatedTime: usePageLevelPipeline 
+          ? `${Math.ceil(fileSizeMB / 50)} minutes (with 10 workers)` 
+          : isLargeFile 
+            ? `${Math.ceil(fileSizeMB / 10)} minutes` 
+            : '1-2 minutes'
       }
     });
     

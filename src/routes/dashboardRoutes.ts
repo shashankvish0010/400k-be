@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { authenticateToken } from '../middleware/auth';
 import { ingestionWorker } from '../workers/ingestionWorker';
+import { getQueueMessageCount } from '../services/sqsService';
 
 const router = Router();
 
@@ -23,6 +24,40 @@ router.get('/worker-health', (req, res) => {
     message: 'Worker health status retrieved',
     data: health
   });
+});
+
+// Get document processing statistics
+// Only shows pending documents from SQS queue
+router.get('/processing-stats', async (req: any, res) => {
+  try {
+    // Count pending documents from SQS queue
+    // This is the approximate number of messages waiting to be processed
+    const pendingDocuments = await getQueueMessageCount();
+    
+    const stats = {
+      pendingDocuments,
+      // Keep these for backward compatibility but set to 0
+      totalDocuments: 0,
+      processedDocuments: 0,
+      progressPercentage: 0
+    };
+    
+    console.log('📊 Processing Stats:', stats);
+    
+    res.json({
+      success: true,
+      message: 'Processing statistics retrieved',
+      data: stats
+    });
+    
+  } catch (error: any) {
+    console.error('❌ Failed to get processing stats:', error);
+    res.status(500).json({
+      success: false,
+      message: 'Failed to get processing statistics',
+      error: error.message
+    });
+  }
 });
 
 export default router; 

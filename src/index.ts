@@ -43,9 +43,16 @@ app.use((req: Request, res: Response, next: any) => {
 
 // Initialize database connection
 AppDataSource.initialize()
-  .then(() => {
+  .then(async () => {
     console.log('✅ Database connection established successfully');
     // Note: SQS worker runs on separate dyno via npm run dev:worker
+    
+    // Optionally start S3 discovery worker
+    if (process.env.ENABLE_S3_DISCOVERY_WORKER === 'true') {
+      const { s3DiscoveryWorker } = await import('./workers/s3DiscoveryWorker');
+      await s3DiscoveryWorker.start();
+      console.log('✅ S3 Discovery Worker started');
+    }
   })
   .catch((error: any) => {
     console.error('❌ Error during database connection:', error);

@@ -123,13 +123,13 @@ export async function getPdfPageCount(pdfPath: string): Promise<number> {
  * 
  * @param inputPath - Path to input PDF file
  * @param outputDir - Directory to save split PDFs
- * @param pagesPerChunk - Number of pages per chunk (default: 50)
+ * @param pagesPerChunk - Number of pages per chunk (default: 20)
  * @returns Array of output file paths
  */
 export async function splitPdfIntoChunks(
   inputPath: string,
   outputDir: string,
-  pagesPerChunk: number = 50
+  pagesPerChunk: number = 20
 ): Promise<string[]> {
   // console.log(`📄 Splitting PDF into chunks of ${pagesPerChunk} pages...`);
   
@@ -229,7 +229,7 @@ export async function splitPdfIntoChunks(
  */
 export async function splitPdfBufferIntoChunks(
   buffer: Buffer,
-  pagesPerChunk: number = 50
+  pagesPerChunk: number = 20
 ): Promise<{ chunks: string[]; workdir: string }> {
   const workdir = await fs.mkdtemp(path.join(os.tmpdir(), 'pdf-split-'));
   const inputPath = path.join(workdir, 'input.pdf');

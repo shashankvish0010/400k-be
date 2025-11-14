@@ -1,0 +1,380 @@
+// services/documentSplitterService.ts - Split documents into page-level chunks for parallel processing
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { GetObjectCommand } from '@aws-sdk/client-s3';
+import { s3Client } from './s3Service';
+import { getPdfPageCount } from '../utils/qpdf';
+import { AppDataSource } from '../Database/config/database';
+import { DocumentProcessingJob, ProcessingStatus, ChunkProgress } from '../Database/models/DocumentProcessingJob';
+import { v4 as uuidv4 } from 'uuid';
+
+const BUCKET = process.env.AWS_S3_BUCKET as string;
+
+export interface SplitDocumentOptions {
+  bucket?: string;
+  key: string;
+  itemId?: string;
+  tenantId?: string;
+  userId?: string;
+  pagesPerChunk?: number; // Default: 20 pages per chunk
+  requiresOCR?: boolean;
+  ocrJobs?: string; // OCR threads (default: '1' for low memory)
+  contentType?: string;
+  fileSizeBytes?: number;
+}
+
+export interface SplitResult {
+  success: boolean;
+  jobId: string;
+  totalChunks: number;
+  totalPages: number;
+  error?: string;
+}
+
+/**
+ * Download PDF and get page count using pdf-parse
+ * Validates that the file is actually a PDF before attempting to parse
+ */
+async function getPageCountFromPdf(bucket: string, key: string): Promise<number> {
+  // Validate file extension first
+  const keyLower = key.toLowerCase();
+  if (!keyLower.endsWith('.pdf')) {
+    throw new Error(`File ${key} is not a PDF file. Only PDF files can be split.`);
+  }
+  
+  try {
+    console.log(`⬇️ Downloading PDF to get page count: s3://${bucket}/${key}`);
+    
+    const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+    const bodyStream: any = getRes.Body;
+    
+    // Collect all chunks into a buffer
+    const chunks: Buffer[] = [];
+    
+    await new Promise<void>((resolve, reject) => {
+      bodyStream.on('data', (chunk: Buffer) => {
+        chunks.push(chunk);
+      });
+      
+      bodyStream.on('error', (error: any) => {
+        reject(error);
+      });
+      
+      bodyStream.on('end', () => {
+        resolve();
+      });
+    });
+    
+    // Validate PDF magic bytes before parsing
+    const buffer = Buffer.concat(chunks);
+    const pdfHeader = buffer.slice(0, 4).toString();
+    if (pdfHeader !== '%PDF') {
+      throw new Error(`File ${key} does not appear to be a valid PDF (missing PDF header)`);
+    }
+    
+    // Suppress pdf-parse warnings by temporarily overriding console.warn
+    const originalWarn = console.warn;
+    console.warn = () => {}; // Suppress warnings
+    
+    try {
+      // Get page count using pdf-parse
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const pdfParse = require('pdf-parse');
+      const res = await pdfParse(buffer);
+      const pageCount = res.numpages || 0;
+      
+      if (pageCount === 0) {
+        throw new Error('PDF has no pages or could not parse page count');
+      }
+      
+      console.log(`📄 Document has ${pageCount} pages`);
+      
+      return pageCount;
+    } finally {
+      // Restore console.warn
+      console.warn = originalWarn;
+    }
+    
+  } catch (error: any) {
+    console.error('❌ Failed to get page count:', error.message || error);
+    throw error;
+  }
+}
+
+/**
+ * Split a document into page-level chunks for parallel processing
+ * This creates a processing job and enqueues chunk messages to SQS
+ * 
+ * NOTE: This function ONLY works with PDF files. Other file types should use
+ * different processing methods (INGEST_OBJECT for text files, PROCESS_IMAGE for images, etc.)
+ */
+export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions): Promise<SplitResult> {
+  const {
+    bucket = BUCKET,
+    key,
+    itemId,
+    tenantId,
+    userId,
+    pagesPerChunk = 20,
+    requiresOCR = false,
+    ocrJobs = '1',
+    contentType = 'application/pdf',
+    fileSizeBytes
+  } = options;
+  
+  const jobId = uuidv4();
+  
+  console.log('🔪 Starting document splitting:', {
+    jobId,
+    key,
+    pagesPerChunk,
+    requiresOCR
+  });
+  
+  // Validate that this is a PDF file
+  const keyLower = key.toLowerCase();
+  const isPdf = contentType === 'application/pdf' || keyLower.endsWith('.pdf');
+  
+  if (!isPdf) {
+    throw new Error(`Document splitting is only supported for PDF files. File ${key} is of type ${contentType}. Use INGEST_OBJECT for text files, PROCESS_IMAGE for images, etc.`);
+  }
+  
+  try {
+    // Step 1: Get page count (downloads PDF and parses it)
+    const totalPages = await getPageCountFromPdf(bucket, key);
+    
+    if (totalPages === 0) {
+      throw new Error('Document has no pages');
+    }
+    
+    // Step 2: Calculate chunks
+    const totalChunks = Math.ceil(totalPages / pagesPerChunk);
+    console.log(`📊 Will create ${totalChunks} chunks (${pagesPerChunk} pages per chunk)`);
+    
+    // Step 3: Create chunk progress array
+    const chunkProgress: ChunkProgress[] = [];
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      const startPage = chunkIndex * pagesPerChunk + 1;
+      const endPage = Math.min((chunkIndex + 1) * pagesPerChunk, totalPages);
+      
+      chunkProgress.push({
+        chunkIndex,
+        status: 'pending',
+        startPage,
+        endPage
+      });
+    }
+    
+    // Step 4: Create processing job in database
+    const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
+    const job = jobRepo.create({
+      jobId,
+      itemId,
+      tenantId,
+      userId,
+      s3Bucket: bucket,
+      s3Key: key,
+      status: ProcessingStatus.SPLITTING,
+      totalChunks,
+      completedChunks: 0,
+      failedChunks: 0,
+      totalPages,
+      pagesPerChunk,
+      chunkProgress,
+      requiresOCR,
+      ocrJobs,
+      contentType,
+      fileSizeBytes,
+      startedAt: new Date()
+    });
+    
+    await jobRepo.save(job);
+    console.log(`✅ Created processing job: ${jobId}`);
+    
+    // Step 5: Update job status to PROCESSING
+    job.status = ProcessingStatus.PROCESSING;
+    await jobRepo.save(job);
+    
+    // Step 6: Process chunks directly (synchronously) instead of enqueueing to SQS
+    console.log(`🔄 Processing ${totalChunks} chunks directly...`);
+    
+    const { processPageChunk } = await import('./pageChunkProcessor');
+    
+    // Process chunks sequentially to avoid memory issues
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      const startPage = chunkIndex * pagesPerChunk + 1;
+      const endPage = Math.min((chunkIndex + 1) * pagesPerChunk, totalPages);
+      
+      console.log(`📄 Processing chunk ${chunkIndex + 1}/${totalChunks} (pages ${startPage}-${endPage})...`);
+      
+      try {
+        const chunkResult = await processPageChunk({
+          bucket,
+          key,
+          jobId,
+          chunkIndex,
+          startPage,
+          endPage,
+          itemId,
+          tenantId,
+          userId,
+          requiresOCR,
+          ocrJobs,
+          contentType
+        });
+        
+        if (chunkResult.success) {
+          console.log(`  ✅ Chunk ${chunkIndex + 1}/${totalChunks} processed: ${chunkResult.textLength} chars, ${chunkResult.chunksIndexed} indexed`);
+        } else {
+          console.warn(`  ⚠️ Chunk ${chunkIndex + 1}/${totalChunks} failed: ${chunkResult.error}`);
+        }
+      } catch (chunkError: any) {
+        console.error(`  ❌ Chunk ${chunkIndex + 1}/${totalChunks} error:`, chunkError.message);
+        // Update chunk status to failed
+        await updateChunkProgress(jobId, chunkIndex, 'failed', 0, chunkError.message);
+      }
+    }
+    
+    // Step 7: Check final job status
+    const finalJob = await jobRepo.findOne({ where: { jobId } });
+    if (finalJob) {
+      const completedChunks = finalJob.completedChunks || 0;
+      const failedChunks = finalJob.failedChunks || 0;
+      
+      if (failedChunks === totalChunks) {
+        finalJob.status = ProcessingStatus.FAILED;
+        finalJob.errorMessage = 'All chunks failed';
+      } else if (completedChunks === totalChunks) {
+        finalJob.status = ProcessingStatus.COMPLETED;
+      } else {
+        finalJob.status = ProcessingStatus.COMPLETED;
+        finalJob.errorMessage = `Completed with ${failedChunks} failed chunks`;
+      }
+      
+      finalJob.completedAt = new Date();
+      if (finalJob.startedAt) {
+        finalJob.processingTimeSeconds = Math.round((finalJob.completedAt.getTime() - finalJob.startedAt.getTime()) / 1000);
+      }
+      await jobRepo.save(finalJob);
+    }
+    
+    console.log(`🎉 Document processing completed: ${totalChunks} chunks processed`);
+    
+    return {
+      success: true,
+      jobId,
+      totalChunks,
+      totalPages
+    };
+    
+  } catch (error: any) {
+    console.error('❌ Document splitting failed:', error);
+    
+    // Update job status to FAILED if it was created
+    try {
+      const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
+      const job = await jobRepo.findOne({ where: { jobId } });
+      if (job) {
+        job.status = ProcessingStatus.FAILED;
+        job.errorMessage = error.message;
+        await jobRepo.save(job);
+      }
+    } catch (updateError) {
+      console.error('❌ Failed to update job status:', updateError);
+    }
+    
+    return {
+      success: false,
+      jobId,
+      totalChunks: 0,
+      totalPages: 0,
+      error: error.message
+    };
+  }
+}
+
+/**
+ * Update chunk progress in the processing job
+ */
+export async function updateChunkProgress(
+  jobId: string,
+  chunkIndex: number,
+  status: 'processing' | 'completed' | 'failed',
+  textLength?: number,
+  error?: string
+): Promise<void> {
+  try {
+    const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
+    const job = await jobRepo.findOne({ where: { jobId } });
+    
+    if (!job) {
+      console.warn(`⚠️ Job ${jobId} not found for chunk progress update`);
+      return;
+    }
+    
+    // Update chunk progress
+    if (job.chunkProgress && job.chunkProgress[chunkIndex]) {
+      job.chunkProgress[chunkIndex].status = status;
+      if (textLength !== undefined) {
+        job.chunkProgress[chunkIndex].textLength = textLength;
+      }
+      if (error) {
+        job.chunkProgress[chunkIndex].error = error;
+      }
+      if (status === 'completed' || status === 'failed') {
+        job.chunkProgress[chunkIndex].completedAt = new Date().toISOString();
+      }
+    }
+    
+    // Update counters
+    if (status === 'completed') {
+      job.completedChunks += 1;
+    } else if (status === 'failed') {
+      job.failedChunks += 1;
+    }
+    
+    // Check if all chunks are done
+    const totalProcessed = job.completedChunks + job.failedChunks;
+    if (totalProcessed === job.totalChunks) {
+      if (job.failedChunks === 0) {
+        job.status = ProcessingStatus.AGGREGATING;
+        console.log(`✅ All chunks completed for job ${jobId}, ready for aggregation`);
+      } else if (job.failedChunks === job.totalChunks) {
+        job.status = ProcessingStatus.FAILED;
+        job.errorMessage = 'All chunks failed';
+        console.error(`❌ All chunks failed for job ${jobId}`);
+      } else {
+        job.status = ProcessingStatus.COMPLETED;
+        job.errorMessage = `Completed with ${job.failedChunks} failed chunks`;
+        console.warn(`⚠️ Job ${jobId} completed with ${job.failedChunks} failed chunks`);
+      }
+      
+      job.completedAt = new Date();
+      if (job.startedAt) {
+        job.processingTimeSeconds = Math.round((job.completedAt.getTime() - job.startedAt.getTime()) / 1000);
+      }
+    }
+    
+    await jobRepo.save(job);
+    
+    console.log(`📊 Job ${jobId} progress: ${job.completedChunks}/${job.totalChunks} completed, ${job.failedChunks} failed`);
+    
+  } catch (error) {
+    console.error('❌ Failed to update chunk progress:', error);
+  }
+}
+
+/**
+ * Get processing job status
+ */
+export async function getProcessingJobStatus(jobId: string): Promise<DocumentProcessingJob | null> {
+  try {
+    const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
+    return await jobRepo.findOne({ where: { jobId } });
+  } catch (error) {
+    console.error('❌ Failed to get job status:', error);
+    return null;
+  }
+}
+

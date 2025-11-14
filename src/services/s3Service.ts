@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, HeadObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Upload } from '@aws-sdk/lib-storage';
 import { Readable } from 'stream';
@@ -134,4 +134,65 @@ export const uploadStreamToS3 = async (
   });
 
   await upload.done();
+};
+
+/**
+ * Count total number of objects in S3 bucket (total documents)
+ * This counts all objects in the bucket, optionally filtered by prefix
+ * Optimized with iteration limit to prevent timeout
+ */
+export const countS3Objects = async (prefix?: string, maxIterations: number = 50): Promise<number> => {
+  if (!BUCKET) {
+    console.warn('⚠️ S3 bucket not configured. Cannot count objects.');
+    return 0;
+  }
+  
+  try {
+    let totalCount = 0;
+    let continuationToken: string | undefined;
+    let iterations = 0;
+    const startTime = Date.now();
+    const maxTime = 20000; // 20 seconds max
+    
+    do {
+      // Check timeout
+      if (Date.now() - startTime > maxTime) {
+        console.warn(`⚠️ S3 counting timeout after ${maxTime}ms. Returning count so far: ${totalCount}`);
+        break;
+      }
+      
+      // Check iteration limit
+      if (iterations >= maxIterations) {
+        console.warn(`⚠️ S3 counting reached iteration limit (${maxIterations}). Returning count so far: ${totalCount}`);
+        break;
+      }
+      
+      const command = new ListObjectsV2Command({
+        Bucket: BUCKET,
+        Prefix: prefix,
+        MaxKeys: 1000,
+        ContinuationToken: continuationToken
+      });
+      
+      const response = await s3Client.send(command);
+      const objectCount = response.KeyCount || (response.Contents?.length || 0);
+      totalCount += objectCount;
+      
+      continuationToken = response.NextContinuationToken;
+      iterations++;
+      
+      // Log progress for large buckets
+      if (iterations % 10 === 0) {
+        console.log(`📊 S3 counting progress: ${totalCount} objects so far (${iterations} iterations)`);
+      }
+    } while (continuationToken);
+    
+    const elapsed = Date.now() - startTime;
+    console.log(`📊 S3 Bucket: ${totalCount} total objects${prefix ? ` (prefix: ${prefix})` : ''} (${iterations} iterations, ${elapsed}ms)`);
+    
+    return totalCount;
+  } catch (error) {
+    console.error('❌ Failed to count S3 objects:', error);
+    return 0;
+  }
 };

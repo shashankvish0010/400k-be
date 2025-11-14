@@ -2,9 +2,13 @@ import { Router, Request, Response } from 'express';
 import { authenticateToken } from '../middleware/auth';
 import aiService from '../services/aiService';
 import { validateAndFixIndexMapping } from '../services/searchService';
+import { transformQuery, logQueryTransformation } from '../services/queryTransformationService';
+import { createAndProcessQuery } from '../services/queryProcessorService';
+import { ConversationContext } from '../types/queryTransformation';
 import { AppDataSource } from '../Database/config/database';
 import { ChatSession } from '../Database/models/ChatSession';
 import { ChatMessage } from '../Database/models/ChatMessage';
+import { QueryProcessingState } from '../Database/models/QueryProcessingState';
 
 // Extend Request type to include user
 interface AuthenticatedRequest extends Request {
@@ -83,7 +87,8 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
 
     console.log('🎯 Starting chatWithSearch...');
     
-    // Retrieve conversation history for context
+    // Retrieve conversation context for query transformation
+    let conversationContext: ConversationContext | undefined;
     let conversationHistory: Array<{ type: 'user' | 'assistant'; content: string }> = [];
     
     if (sessionId) {
@@ -98,7 +103,37 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
         type: msg.type,
         content: msg.content,
       }));
+      
+      conversationContext = {
+        recentMessages: recentMessages.map((msg) => ({
+          type: msg.type,
+          content: msg.content,
+          createdAt: msg.createdAt,
+        })),
+        attachedDocuments: session.attachedDocuments || [],
+        activeDocuments: session.attachedDocuments || [],
+      };
+    } else if (session.attachedDocuments && session.attachedDocuments.length > 0) {
+      conversationContext = {
+        attachedDocuments: session.attachedDocuments,
+        activeDocuments: session.attachedDocuments,
+      };
     }
+
+    // Transform query using Query Transformation Layer
+    const querySpec = await transformQuery(message, conversationContext);
+    console.log('📋 QuerySpec generated:', {
+      intent: querySpec.intent,
+      confidence: querySpec.confidence,
+      hasParties: (querySpec.parties?.length || 0) > 0,
+      hasJurisdictions: (querySpec.jurisdictions?.length || 0) > 0,
+      hasTopics: (querySpec.topics?.length || 0) > 0,
+      hasDocRefs: (querySpec.doc_refs?.length || 0) > 0,
+      refinedQuery: querySpec.query_text.substring(0, 100) + '...',
+    });
+
+    // Use refined query text from QuerySpec
+    const refinedQuery = querySpec.query_text || message;
     
     let response;
     let effectiveSearchOptions = searchOptions;
@@ -117,9 +152,17 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       });
     } else {
       // Determine if we should search in specific documents
+      // Use doc_refs from QuerySpec if available, otherwise fall back to attached documents
       let docIdFilter: string | undefined;
       
-      if (searchMode === 'document' && session.attachedDocuments && session.attachedDocuments.length > 0) {
+      if (querySpec.doc_refs && querySpec.doc_refs.length > 0) {
+        // Use first doc_ref from QuerySpec
+        docIdFilter = querySpec.doc_refs[0];
+        console.log(`📄 Using doc_ref from QuerySpec:`, {
+          docId: docIdFilter,
+          totalDocRefs: querySpec.doc_refs.length,
+        });
+      } else if (searchMode === 'document' && session.attachedDocuments && session.attachedDocuments.length > 0) {
         // For now, we'll search in the first attached document
         // TODO: Implement multi-document search in OpenSearch
         docIdFilter = session.attachedDocuments[0].docId;
@@ -152,12 +195,168 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
         docId: docIdFilter,
         minScore: searchOptions.minScore ?? 0.7,
         searchType: searchOptions.searchType || 'hybrid',
+        querySpec, // Pass QuerySpec to aiService
         conversationHistory, // Pass conversation history for context
       };
 
-      // Use RAG with search for context
-      response = await aiService.chatWithSearch(message, ragSearchOptions);
+      // Use RAG with search for context - pass refined query and QuerySpec
+      response = await aiService.chatWithSearch(refinedQuery, ragSearchOptions, undefined, querySpec);
       effectiveSearchOptions = ragSearchOptions;
+      
+      // Log query transformation with retrieval outcome (5.1: Always log user_query, QuerySpec, top retrieved docs)
+      const topDocIds = response.sources?.slice(0, 5).map(s => s.doc_id) || [];
+      const topDocNames = response.sources?.slice(0, 5).map(s => s.original_file_name || 'Unknown') || [];
+      
+      logQueryTransformation({
+        timestamp: new Date(),
+        raw_query: message,
+        conversation_context: conversationContext || {},
+        query_spec: querySpec,
+        retrieval_outcome: {
+          results_count: response.sources?.length || 0,
+          top_score: response.sources?.[0]?.score,
+          top_doc_ids: topDocIds,
+          top_doc_names: topDocNames,
+        },
+      });
+      
+      // Check if no context was found - if so, search S3 for similar files and show processing message
+      // This happens when: 1) No sources returned, 2) Early return from chatWithSearch (empty text, model='none'), 
+      // or 3) LLM called the no_relevant_documents function
+      const functionCalled = (response as any).functionCalled;
+      const shouldHandleNoContext = !response.sources || response.sources.length === 0 || 
+                                    response.text === '' || response.model === 'none' ||
+                                    (functionCalled && functionCalled.name === 'no_relevant_documents');
+      
+      if (shouldHandleNoContext) {
+        console.log('⚠️ No RAG context found, searching S3 for similar files...');
+        
+        // Extract filename-like keywords from query
+        const extractFilenameKeywords = (query: string): string[] => {
+          // Remove common question words and stop words
+          const stopWords = new Set(['what', 'where', 'when', 'who', 'why', 'how', 'is', 'are', 'was', 'were', 'the', 'a', 'an', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'about', 'this', 'that', 'these', 'those']);
+          
+          // Extract words that could be part of a filename
+          const words = query
+            .toLowerCase()
+            .replace(/[^\w\s-]/g, ' ') // Remove punctuation except hyphens
+            .split(/\s+/)
+            .filter(word => word.length > 2 && !stopWords.has(word));
+          
+          // Prioritize capitalized words and longer words (likely to be names/titles)
+          const capitalizedWords = query
+            .split(/\s+/)
+            .filter(word => /^[A-Z]/.test(word) && word.length > 2)
+            .map(word => word.toLowerCase().replace(/[^\w-]/g, ''));
+          
+          // Combine and deduplicate
+          const keywords = [...new Set([...capitalizedWords, ...words])];
+          
+          // Return top 3 most relevant keywords (longest first)
+          return keywords
+            .sort((a, b) => b.length - a.length)
+            .slice(0, 3);
+        };
+        
+        // Use query from function call if available, otherwise extract from message
+        const queryToSearch = functionCalled?.arguments?.query || message;
+        const filenameKeywords = extractFilenameKeywords(queryToSearch);
+        console.log(`🔍 Extracted filename keywords: ${filenameKeywords.join(', ')}`);
+        
+        if (functionCalled) {
+          console.log(`🔔 Function called: ${functionCalled.name}, reason: ${functionCalled.arguments?.reason}`);
+        }
+        
+        let similarFiles: any[] = [];
+        let pendingCount = 0;
+        let processingCount = 0;
+        
+        try {
+          // Search S3 for similar files - try each keyword until we find results
+          if (filenameKeywords.length > 0) {
+            const { searchFiles } = await import('../services/fileBrowserService');
+            
+            // Try each keyword until we find results
+            for (const keyword of filenameKeywords) {
+              const searchResults = await searchFiles(keyword, {}, 10, req.user?.tenantId);
+              if (searchResults.results.length > 0) {
+                similarFiles = searchResults.results.map(file => ({
+                  name: file.name,
+                  objectKey: file.objectKey,
+                  folderPath: file.folderPath,
+                  size: file.size,
+                  lastModified: file.lastModified,
+                  contentType: file.contentType
+                }));
+                console.log(`📁 Found ${similarFiles.length} similar files in S3 using keyword: "${keyword}"`);
+                break; // Stop after finding results
+              }
+            }
+            
+            if (similarFiles.length === 0) {
+              console.log(`📁 No similar files found in S3 for any keywords: ${filenameKeywords.join(', ')}`);
+            }
+          }
+          
+          // Get pending/processing document counts
+          const { DocumentProcessingJob, ProcessingStatus } = await import('../Database/models/DocumentProcessingJob');
+          const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
+          
+          pendingCount = await jobRepo.count({ 
+            where: { 
+              status: ProcessingStatus.PENDING,
+              tenantId: req.user?.tenantId || undefined
+            } 
+          });
+          
+          processingCount = await jobRepo.count({ 
+            where: { 
+              status: ProcessingStatus.PROCESSING,
+              tenantId: req.user?.tenantId || undefined
+            } 
+          });
+          
+          console.log(`📊 Pending: ${pendingCount}, Processing: ${processingCount}`);
+        } catch (error: any) {
+          console.error('❌ Error searching S3 or getting processing counts:', error);
+        }
+        
+        // Modify response to include processing message and similar files
+        const totalRemaining = pendingCount + processingCount;
+        let processingMessage = 'Note: This document is in the processing state. Once the document is finished processing, I can answer questions related to it.';
+        
+        if (totalRemaining > 0) {
+          processingMessage += ` To see the number of documents remaining, please visit the upload section.`;
+        }
+        
+        // Build similar files message
+        let similarFilesMessage = '';
+        if (similarFiles.length > 0) {
+          similarFilesMessage = `\n\nI found ${similarFiles.length} similar file${similarFiles.length > 1 ? 's' : ''} in your storage:\n`;
+          similarFiles.slice(0, 5).forEach((file, index) => {
+            similarFilesMessage += `${index + 1}. ${file.name}\n`;
+          });
+          if (similarFiles.length > 5) {
+            similarFilesMessage += `... and ${similarFiles.length - 5} more file${similarFiles.length - 5 > 1 ? 's' : ''}\n`;
+          }
+        }
+        
+        // Override the response text
+        response.text = `${processingMessage}${similarFilesMessage}`;
+        
+        // Clear sources and documentMatches since we have no matching documents
+        response.sources = [];
+        response.documentMatches = [];
+        response.llmContextChunkIds = [];
+        
+        // Add similar files to response metadata
+        response.similarFiles = similarFiles;
+        response.processingInfo = {
+          pendingCount,
+          processingCount,
+          totalRemaining
+        };
+      }
     }
 
     // Save user message
@@ -171,18 +370,47 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
     });
     await messageRepo.save(userMessage);
 
+    // Sanitize sources to remove null bytes and other problematic characters for PostgreSQL JSONB
+    const sanitizeSources = (sources: any[] | undefined): any[] | undefined => {
+      if (!sources) return sources;
+      return sources.map(source => ({
+        ...source,
+        text: source.text
+          ? source.text.replace(/\u0000/g, '') // Remove null bytes
+            .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '') // Remove other control characters
+            .trim()
+          : ''
+      }));
+    };
+
+    // Sanitize documentMatches text as well
+    const sanitizeDocumentMatches = (matches: any[] | undefined): any[] | undefined => {
+      if (!matches) return matches;
+      return matches.map(match => ({
+        ...match,
+        topSnippets: match.topSnippets?.map((snippet: any) => ({
+          ...snippet,
+          text: snippet.text
+            ? snippet.text.replace(/\u0000/g, '')
+              .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
+              .trim()
+            : ''
+        }))
+      }));
+    };
+
     // Save AI response
     const aiMessage = messageRepo.create({
       session,
       user: { id: userId } as any,
       type: 'assistant',
       content: response.text,
-      sources: response.sources,
+      sources: sanitizeSources(response.sources),
       metadata: {
         model: response.model,
         usage: response.usage,
         searchOptions: effectiveSearchOptions,
-        documentMatches: response.documentMatches,
+        documentMatches: sanitizeDocumentMatches(response.documentMatches),
         llmContextChunkIds: response.llmContextChunkIds
       },
       activeDocuments: session.attachedDocuments || []
@@ -217,6 +445,8 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
         sources: response.sources,
         documentMatches: response.documentMatches,
         llmContextChunkIds: response.llmContextChunkIds,
+        similarFiles: response.similarFiles,
+        processingInfo: response.processingInfo,
         sessionId: session.id
       }
     };
@@ -372,7 +602,206 @@ router.post('/debug/test-ai-service', async (req: AuthenticatedRequest, res: Res
   }
 });
 
-// NOTE: /send-async and /status endpoints removed - they require query transformation which is not available in production
+// Async chat endpoint - returns processing ID immediately
+router.post('/send-async', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    console.log('🔵 Async AI Chat API Request received:', {
+      method: req.method,
+      url: req.url,
+      body: req.body,
+      user: req.user,
+      timestamp: new Date().toISOString()
+    });
+
+    const { message, searchOptions = {}, sessionId, searchMode = 'all' } = req.body;
+    
+    if (!message) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Message is required' 
+      });
+    }
+
+    const userId = req.user?.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'User not authenticated' });
+    }
+
+    // Get or create session
+    let session: ChatSession | undefined;
+    const sessionRepo = AppDataSource.getRepository(ChatSession);
+    const userRepo = AppDataSource.getRepository('User');
+
+    if (sessionId) {
+      const foundSession = await sessionRepo.findOne({
+        where: { 
+          id: sessionId,
+          user: { id: userId }
+        }
+      });
+
+      if (!foundSession) {
+        return res.status(404).json({ success: false, message: 'Chat session not found' });
+      }
+      session = foundSession;
+    } else {
+      // Create new session
+      const user = await userRepo.findOne({ where: { id: userId } });
+      if (!user) {
+        return res.status(404).json({ success: false, message: 'User not found' });
+      }
+
+      session = sessionRepo.create({
+        user,
+        title: message.substring(0, 50) + (message.length > 50 ? '...' : ''),
+        status: 'active',
+        messageCount: 0
+      });
+      session = await sessionRepo.save(session);
+    }
+
+    // Retrieve conversation context
+    const messageRepo = AppDataSource.getRepository(ChatMessage);
+    let conversationContext: ConversationContext | undefined;
+    let conversationHistory: Array<{ type: 'user' | 'assistant'; content: string }> = [];
+    
+    if (sessionId) {
+      const recentMessages = await messageRepo.find({
+        where: { session: { id: sessionId } },
+        order: { createdAt: 'ASC' },
+        take: 30,
+      });
+      
+      conversationHistory = recentMessages.map((msg) => ({
+        type: msg.type,
+        content: msg.content,
+      }));
+      
+      conversationContext = {
+        recentMessages: recentMessages.map((msg) => ({
+          type: msg.type,
+          content: msg.content,
+          createdAt: msg.createdAt,
+        })),
+        attachedDocuments: session.attachedDocuments || [],
+        activeDocuments: session.attachedDocuments || [],
+      };
+    } else if (session.attachedDocuments && session.attachedDocuments.length > 0) {
+      conversationContext = {
+        attachedDocuments: session.attachedDocuments,
+        activeDocuments: session.attachedDocuments,
+      };
+    }
+
+    // Determine docId filter
+    let docIdFilter: string | undefined;
+    if (searchMode === 'document' && session.attachedDocuments && session.attachedDocuments.length > 0) {
+      docIdFilter = session.attachedDocuments[0].docId;
+    }
+
+    const resolvedLlmLimit = typeof searchOptions.llmLimit === 'number' && Number.isFinite(searchOptions.llmLimit) && searchOptions.llmLimit > 0
+      ? Math.floor(searchOptions.llmLimit)
+      : 5;
+    const resolvedDisplayLimitCandidate = typeof searchOptions.displayLimit === 'number' && Number.isFinite(searchOptions.displayLimit) && searchOptions.displayLimit > 0
+      ? Math.floor(searchOptions.displayLimit)
+      : Math.max((typeof searchOptions.maxResults === 'number' && Number.isFinite(searchOptions.maxResults) && searchOptions.maxResults > 0
+          ? Math.floor(searchOptions.maxResults)
+          : 20), 5);
+    const llmLimit = Math.max(1, resolvedLlmLimit);
+    const displayLimit = Math.max(llmLimit, resolvedDisplayLimitCandidate);
+
+    const effectiveSearchOptions = {
+      ...searchOptions,
+      maxResults: displayLimit,
+      displayLimit,
+      llmLimit,
+      tenantId: req.user?.tenantId,
+      docId: docIdFilter,
+      minScore: searchOptions.minScore ?? 0.7,
+      searchType: searchOptions.searchType || 'hybrid',
+      conversationHistory, // Pass conversation history for context
+    };
+
+    // Create processing state and start async processing
+    const processing = await createAndProcessQuery(
+      userId,
+      message,
+      conversationContext,
+      effectiveSearchOptions,
+      session.id
+    );
+
+    return res.json({
+      success: true,
+      message: 'Query processing started',
+      data: {
+        processingId: processing.id,
+        status: processing.status,
+        sessionId: session.id,
+        createdAt: processing.createdAt,
+      }
+    });
+  } catch (error: any) {
+    console.error('❌ Async chat error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to start async processing', 
+      error: error?.message 
+    });
+  }
+});
+
+// Get processing status and result
+router.get('/status/:processingId', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { processingId } = req.params;
+    const userId = req.user?.userId || req.user?.id;
+    
+    if (!userId) {
+      return res.status(401).json({ success: false, message: 'User not authenticated' });
+    }
+
+    const processingRepo = AppDataSource.getRepository(QueryProcessingState);
+    const processing = await processingRepo.findOne({
+      where: { 
+        id: processingId,
+        user: { id: userId }
+      },
+      relations: ['session'],
+    });
+
+    if (!processing) {
+      return res.status(404).json({ 
+        success: false, 
+        message: 'Processing state not found' 
+      });
+    }
+
+    return res.json({
+      success: true,
+      data: {
+        id: processing.id,
+        status: processing.status,
+        rawQuery: processing.rawQuery,
+        querySpec: processing.querySpec,
+        response: processing.response,
+        errorMessage: processing.errorMessage,
+        metadata: processing.metadata,
+        createdAt: processing.createdAt,
+        startedAt: processing.startedAt,
+        completedAt: processing.completedAt,
+        sessionId: processing.session?.id,
+      }
+    });
+  } catch (error: any) {
+    console.error('❌ Get processing status error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to get processing status', 
+      error: error?.message 
+    });
+  }
+});
 
 // Admin endpoint to validate and fix index mapping
 router.post('/admin/fix-index', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {

@@ -245,7 +245,6 @@ export async function getFolderStructure(
   }
   
   try {
-    console.log(`🌳 Building folder tree for prefix: "${prefix}"`);
     
     const folders: FolderStructure[] = [];
     const normalizedPrefix = prefix && !prefix.endsWith('/') ? prefix + '/' : prefix;

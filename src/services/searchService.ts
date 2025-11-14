@@ -197,6 +197,15 @@ async function ensureChunksIndex() {
         model_version: { type: 'keyword' },
         knn_vector: { type: 'knn_vector', dimension: EMBED_DIM },
         created_at: { type: 'date' },
+        // Entity fields for enrichment
+        judiciary: { type: 'keyword' },
+        parties: { type: 'keyword' },
+        dates: { type: 'keyword' },
+        jurisdictions: { type: 'keyword' },
+        case_names: { type: 'text' },
+        topics: { type: 'keyword' },
+        case_numbers: { type: 'keyword' },
+        language: { type: 'keyword' },
       },
     },
   } as any;
@@ -264,6 +273,15 @@ export async function indexChunk(doc: {
   knn_vector?: number[];
   model_version?: string;
   created_at?: string;
+  // Entity fields for enrichment
+  judiciary?: string[];
+  parties?: string[];
+  dates?: string[];
+  jurisdictions?: string[];
+  case_names?: string[];
+  topics?: string[];
+  case_numbers?: string[];
+  language?: string[];
 }) {
   console.log('📝 Indexing chunk to OpenSearch:', {
     chunk_id: doc.chunk_id,
@@ -306,6 +324,7 @@ export interface SearchOptions {
   docId?: string;
   minScore?: number;
   includeMetadata?: boolean;
+  querySpec?: import('../types/queryTransformation').QuerySpec;
 }
 
 export interface SearchResult {
@@ -349,15 +368,31 @@ export async function searchChunksByVector(
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
   try {
+    // Apply docId filter from QuerySpec if available
+    const effectiveDocId = options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 0
+      ? options.querySpec.doc_refs[0]
+      : options.docId;
+
+    // Build filters array
+    const filters: any[] = [];
+    if (options.tenantId) {
+      filters.push({ term: { tenant_id: options.tenantId } });
+    }
+    if (effectiveDocId) {
+      // If QuerySpec has multiple doc_refs, use terms query for multiple docs
+      if (options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 1) {
+        filters.push({ terms: { doc_id: options.querySpec.doc_refs } });
+      } else {
+        filters.push({ term: { doc_id: effectiveDocId } });
+      }
+    }
+
     const body = {
       size: options.size || 10,
       query: {
         bool: {
           must: [ buildVectorClause(queryVector, options.size || 10) ],
-          filter: [
-            ...(options.tenantId ? [{ term: { tenant_id: options.tenantId } }] : []),
-            ...(options.docId ? [{ term: { doc_id: options.docId } }] : [])
-          ]
+          filter: filters
         }
       },
       ...(options.minScore ? { min_score: options.minScore } : {})
@@ -404,6 +439,25 @@ export async function searchChunksByText(
   query: string,
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
+  // Apply docId filter from QuerySpec if available
+  const effectiveDocId = options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 0
+    ? options.querySpec.doc_refs[0]
+    : options.docId;
+
+  // Build filters array
+  const filters: any[] = [];
+  if (options.tenantId) {
+    filters.push({ term: { tenant_id: options.tenantId } });
+  }
+  if (effectiveDocId) {
+    // If QuerySpec has multiple doc_refs, use terms query for multiple docs
+    if (options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 1) {
+      filters.push({ terms: { doc_id: options.querySpec.doc_refs } });
+    } else {
+      filters.push({ term: { doc_id: effectiveDocId } });
+    }
+  }
+
   const body = {
     size: options.size || 10,
     query: {
@@ -418,10 +472,7 @@ export async function searchChunksByText(
             }
           }
         ],
-        filter: [
-          ...(options.tenantId ? [{ term: { tenant_id: options.tenantId } }] : []),
-          ...(options.docId ? [{ term: { doc_id: options.docId } }] : [])
-        ]
+        filter: filters
       }
     },
     ...(options.minScore ? { min_score: options.minScore } : {})
@@ -451,6 +502,15 @@ export async function searchChunksByText(
     model_version: hit._source.model_version,
     created_at: hit._source.created_at,
     score: hit._score,
+    // Entity fields
+    judiciary: hit._source.judiciary,
+    parties: hit._source.parties,
+    dates: hit._source.dates,
+    jurisdictions: hit._source.jurisdictions,
+    case_names: hit._source.case_names,
+    topics: hit._source.topics,
+    case_numbers: hit._source.case_numbers,
+    language: hit._source.language,
     ...(options.includeMetadata && { metadata: hit._source })
   }));
 }
@@ -462,6 +522,25 @@ export async function searchChunksHybrid(
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
   try {
+    // Apply docId filter from QuerySpec if available
+    const effectiveDocId = options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 0
+      ? options.querySpec.doc_refs[0]
+      : options.docId;
+
+    // Build filters array
+    const filters: any[] = [];
+    if (options.tenantId) {
+      filters.push({ term: { tenant_id: options.tenantId } });
+    }
+    if (effectiveDocId) {
+      // If QuerySpec has multiple doc_refs, use terms query for multiple docs
+      if (options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 1) {
+        filters.push({ terms: { doc_id: options.querySpec.doc_refs } });
+      } else {
+        filters.push({ term: { doc_id: effectiveDocId } });
+      }
+    }
+
     const body = {
       size: options.size || 10,
       query: {
@@ -477,10 +556,7 @@ export async function searchChunksHybrid(
               }
             }
           ],
-          filter: [
-            ...(options.tenantId ? [{ term: { tenant_id: options.tenantId } }] : []),
-            ...(options.docId ? [{ term: { doc_id: options.docId } }] : [])
-          ]
+          filter: filters
         }
       },
       ...(options.minScore ? { min_score: options.minScore } : {})
@@ -510,6 +586,15 @@ export async function searchChunksHybrid(
     model_version: hit._source.model_version,
     created_at: hit._source.created_at,
     score: hit._score,
+    // Entity fields
+    judiciary: hit._source.judiciary,
+    parties: hit._source.parties,
+    dates: hit._source.dates,
+    jurisdictions: hit._source.jurisdictions,
+    case_names: hit._source.case_names,
+    topics: hit._source.topics,
+    case_numbers: hit._source.case_numbers,
+    language: hit._source.language,
     ...(options.includeMetadata && { metadata: hit._source })
   }));
   } catch (error: any) {

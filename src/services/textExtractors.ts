@@ -131,15 +131,35 @@ async function extractXlsx(buffer: Buffer): Promise<ExtractResult> {
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const XLSX = require('xlsx');
+    // XLSX library can handle both .xls and .xlsx formats
     const wb = XLSX.read(buffer, { type: 'buffer' });
     let text = '';
+    
+    if (!wb.SheetNames || wb.SheetNames.length === 0) {
+      console.warn('⚠️ Excel file has no sheets');
+      return { text: '' };
+    }
+    
     for (const name of wb.SheetNames) {
       const sheet = wb.Sheets[name];
+      if (!sheet) {
+        console.warn(`⚠️ Sheet "${name}" not found`);
+        continue;
+      }
+      
+      // Convert sheet to CSV format for readable text extraction
       const csv = XLSX.utils.sheet_to_csv(sheet);
-      if (csv && csv.trim()) text += `\n\n# ${name}\n${csv}`;
+      if (csv && csv.trim()) {
+        text += `\n\n# Sheet: ${name}\n${csv}`;
+      }
     }
-    return { text: text.trim() };
-  } catch {
+    
+    const extractedText = text.trim();
+    console.log(`✅ Excel extraction completed: ${extractedText.length} characters from ${wb.SheetNames.length} sheet(s)`);
+    
+    return { text: extractedText };
+  } catch (error: any) {
+    console.error('❌ Excel extraction failed:', error.message || error);
     return { text: '' };
   }
 }
@@ -175,32 +195,52 @@ async function extractJson(buffer: Buffer): Promise<ExtractResult> {
 
 
 // For image OCR, keep a simple Tesseract.js function
+// This function ALWAYS attempts OCR - never falls back to binary decoding
 async function extractWithTesseract(buffer: Buffer, contentType?: string): Promise<ExtractResult> {
   try {
     console.log('🤖 Starting Tesseract.js OCR extraction for images...');
+    console.log(`📊 Image buffer size: ${buffer.length} bytes, content type: ${contentType || 'unknown'}`);
     
     // Check if it's an image format that Tesseract can handle
-    const supportedImageTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/bmp', 'image/tiff'];
+    // Tesseract.js supports: PNG, JPEG, GIF, BMP, TIFF, WebP
+    const supportedImageTypes = [
+      'image/png', 
+      'image/jpeg', 
+      'image/jpg', 
+      'image/gif', 
+      'image/bmp', 
+      'image/tiff',
+      'image/tif',
+      'image/webp'
+    ];
+    
     if (contentType && !supportedImageTypes.includes(contentType.toLowerCase())) {
-      console.log('⚠️ Unsupported image type for Tesseract.js:', contentType);
-      return { text: '', extractionMethod: 'ocr' };
+      console.log(`⚠️ Content type "${contentType}" not in supported list, but attempting OCR anyway...`);
+      // Continue anyway - Tesseract might still be able to process it
     }
 
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const { createWorker } = require('tesseract.js');
     
+    console.log('🔧 Creating Tesseract worker...');
     const worker = await createWorker('eng', 1, {
       logger: (m: any) => {
         if (m.status === 'recognizing text') {
           console.log(`🔄 OCR Progress: ${Math.round(m.progress * 100)}%`);
+        } else if (m.status === 'loading tesseract core') {
+          console.log('📦 Loading Tesseract core...');
+        } else if (m.status === 'initializing tesseract') {
+          console.log('🔧 Initializing Tesseract...');
         }
       }
     });
 
+    console.log('🔍 Running OCR recognition...');
     const startTime = Date.now();
     const { data: { text } } = await worker.recognize(buffer);
     const processingTime = Date.now() - startTime;
 
+    console.log('🧹 Terminating Tesseract worker...');
     await worker.terminate();
 
     // Optimize memory after Tesseract processing
@@ -212,7 +252,7 @@ async function extractWithTesseract(buffer: Buffer, contentType?: string): Promi
       textLength: text.length,
       wordCount: words.length,
       processingTimeMs: processingTime,
-      textPreview: text.substring(0, 100) + '...'
+      textPreview: text.substring(0, 200) + (text.length > 200 ? '...' : '')
     });
 
     return {
@@ -220,8 +260,14 @@ async function extractWithTesseract(buffer: Buffer, contentType?: string): Promi
       extractionMethod: 'ocr',
       wordCount: words.length
     };
-  } catch (error) {
-    console.error('❌ Tesseract.js OCR failed:', error);
+  } catch (error: any) {
+    console.error('❌ Tesseract.js OCR failed:', {
+      error: error.message,
+      stack: error.stack,
+      bufferSize: buffer.length
+    });
+    // Return empty text instead of throwing - this prevents fallback to UTF-8
+    // The caller will handle empty text appropriately
     return { text: '', extractionMethod: 'ocr', wordCount: 0 };
   }
 }
@@ -261,10 +307,21 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
     if (r.text) return r;
   }
 
-  // XLSX
-  if (type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' || ext === 'xlsx') {
+  // Excel files (.xls and .xlsx) - XLSX library handles both formats
+  if (
+    type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' || 
+    type === 'application/vnd.ms-excel' ||
+    ext === 'xlsx' || 
+    ext === 'xls'
+  ) {
+    console.log('📊 Processing Excel file (.xls or .xlsx)');
     const r = await extractXlsx(buffer);
-    if (r.text) return r;
+    if (r.text) {
+      console.log(`✅ Excel extraction successful: ${r.text.length} characters`);
+      return r;
+    } else {
+      console.warn('⚠️ Excel extraction returned no text');
+    }
   }
 
   // HTML
@@ -287,19 +344,22 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
     return extractJson(buffer);
   }
 
-  // Images via Tesseract.js OCR
-  if (type.startsWith('image/') || ['png', 'jpg', 'jpeg', 'tiff', 'bmp'].includes(ext)) {
-    console.log('🖼️ Processing image file with OCR');
+  // Images via Tesseract.js OCR - ALWAYS use OCR, never fall back to UTF-8
+  if (type.startsWith('image/') || ['png', 'jpg', 'jpeg', 'jpe', 'tiff', 'tif', 'bmp', 'gif', 'webp'].includes(ext)) {
+    console.log('🖼️ Processing image file with OCR (required for all images)');
     const r = await extractWithTesseract(buffer, contentType);
-    if (r.text) {
+    if (r.text && r.text.trim().length > 0) {
       console.log('✅ Image OCR successful:', r.text.length, 'characters extracted');
       return r;
     } else {
-      console.log('⚠️ Image OCR failed or returned no text');
+      // OCR returned empty text - this is acceptable (image might have no text)
+      // But we should NOT fall back to UTF-8 which would give gibberish
+      console.log('⚠️ Image OCR completed but returned no text (image may contain no readable text)');
+      return { text: '', extractionMethod: 'ocr', wordCount: 0 };
     }
   }
 
-  // Fallback: best-effort UTF-8 decode
+  // Fallback: best-effort UTF-8 decode (ONLY for non-image files)
   console.log('⚠️ Using fallback UTF-8 extraction (this usually means extraction failed)');
   const fallbackText = buffer.toString('utf8');
   console.log('📝 Fallback extraction result:', {
