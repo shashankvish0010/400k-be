@@ -14,6 +14,7 @@ import { updateChunkProgress } from './documentSplitterService';
 import { v4 as uuidv4 } from 'uuid';
 import { optimizeMemory, checkMemoryThreshold, logMemoryUsage } from '../utils/memoryUtils';
 import { extractEntitiesFromText } from './entityExtractionService';
+import { isCorruptedPdfError } from '../utils/pdfErrorHandler';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
@@ -324,28 +325,10 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       
     } catch (pdfParseError: any) {
       const errorMsg = pdfParseError?.message || String(pdfParseError);
-      const errorStack = pdfParseError?.stack || '';
-      const errorName = pdfParseError?.name || '';
       
-      // Check for various PDF parsing errors including worker thread errors
-      const isCorrupted = errorMsg.includes('getBytes') || 
-                         errorMsg.includes('Cannot read properties of null') ||
-                         errorMsg.includes('Invalid PDF structure') ||
-                         errorMsg.includes('Trying to parse invalid object') ||
-                         errorMsg.includes('Invalid object ref') ||
-                         errorMsg.includes('Failed to parse PDF document') ||
-                         errorMsg.includes('pdf.worker.js') ||
-                         errorStack.includes('pdf.worker.js') ||
-                         errorMsg.includes('timeout') ||
-                         errorName === 'FormatError' ||
-                         errorMsg.includes('FormatError') ||
-                         errorMsg.includes('Bad encoding') ||
-                         errorMsg.includes('flate stream') ||
-                         errorMsg.includes('flate') ||
-                         errorStack.includes('FormatError');
-      
-      if (isCorrupted) {
-        console.warn(`⚠️ pdf-parse encountered corrupted PDF structure or worker error for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+      // Use general corrupted PDF detection
+      if (isCorruptedPdfError(pdfParseError)) {
+        console.warn(`⚠️ pdf-parse encountered corrupted PDF for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
       } else {
         console.warn(`⚠️ pdf-parse failed for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
       }
@@ -442,28 +425,10 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             console.log(`✅ pdf-parse extraction after OCR completed: ${text.length} characters`);
           } catch (pdfParseError2: any) {
             const errorMsg = pdfParseError2?.message || String(pdfParseError2);
-            const errorStack = pdfParseError2?.stack || '';
-            const errorName = pdfParseError2?.name || '';
             
-            // Check for various PDF parsing errors including FormatError
-            const isCorrupted = errorMsg.includes('getBytes') || 
-                               errorMsg.includes('Cannot read properties of null') ||
-                               errorMsg.includes('Invalid PDF structure') ||
-                               errorMsg.includes('Trying to parse invalid object') ||
-                               errorMsg.includes('Invalid object ref') ||
-                               errorMsg.includes('Failed to parse PDF document') ||
-                               errorMsg.includes('pdf.worker.js') ||
-                               errorStack.includes('pdf.worker.js') ||
-                               errorMsg.includes('timeout') ||
-                               errorName === 'FormatError' ||
-                               errorMsg.includes('FormatError') ||
-                               errorMsg.includes('Bad encoding') ||
-                               errorMsg.includes('flate stream') ||
-                               errorMsg.includes('flate') ||
-                               errorStack.includes('FormatError');
-            
-            if (isCorrupted) {
-              console.warn(`⚠️ pdf-parse encountered corrupted PDF structure or worker error after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+            // Use general corrupted PDF detection
+            if (isCorruptedPdfError(pdfParseError2)) {
+              console.warn(`⚠️ pdf-parse encountered corrupted PDF after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
             } else {
               console.warn(`⚠️ pdf-parse failed after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
             }

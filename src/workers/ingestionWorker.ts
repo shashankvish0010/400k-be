@@ -4,6 +4,7 @@ import { HeadObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { AppDataSource } from '../Database/config/database';
 import { UploadItem } from '../Database/models/UploadItem';
 import { DocumentProcessingJob, ProcessingStatus } from '../Database/models/DocumentProcessingJob';
+import { isCorruptedPdfError, getCorruptedPdfMessage } from '../utils/pdfErrorHandler';
 import { extractText } from '../services/textExtractors';
 import { simpleChunk, chunkWithLegalStructure } from '../services/chunkService';
 import aiService from '../services/aiService';
@@ -1129,6 +1130,25 @@ export class IngestionWorker {
       }
       
     } catch (error: any) {
+      // Use general corrupted PDF detection - catches all PDF-related errors
+      if (isCorruptedPdfError(error)) {
+        console.warn(`⚠️ Document has corrupted PDF structure (non-fatal): ${error?.message || String(error)}`);
+        
+        // Update item status if itemId is provided
+        if (itemId) {
+          const repo = AppDataSource.getRepository(UploadItem);
+          const item = await repo.findOne({ where: { id: itemId } });
+          if (item) {
+            item.errorMessage = getCorruptedPdfMessage(error);
+            await repo.save(item);
+          }
+        }
+        
+        // Don't throw - allow worker to continue processing other messages
+        // The message will be deleted and won't be retried
+        return;
+      }
+      
       console.error('❌ Document splitting error:', error);
       
       // Update item status if itemId is provided
@@ -1200,34 +1220,17 @@ export class IngestionWorker {
       
     } catch (error: any) {
       const errorMsg = error?.message || String(error);
-      // Check if it's a corrupted PDF error - these should be handled gracefully
-      const errorStack = error?.stack || '';
-      const errorName = error?.name || '';
-      const isCorruptedPdf = errorMsg.includes('Invalid PDF structure') ||
-                            errorMsg.includes('Trying to parse invalid object') ||
-                            errorMsg.includes('Invalid object ref') ||
-                            errorMsg.includes('Failed to parse PDF document') ||
-                            errorMsg.includes('getBytes') ||
-                            errorMsg.includes('Cannot read properties of null') ||
-                            errorMsg.includes('pdf.worker.js') ||
-                            errorStack.includes('pdf.worker.js') ||
-                            errorMsg.includes('pdf-parse') ||
-                            errorName === 'FormatError' ||
-                            errorMsg.includes('FormatError') ||
-                            errorMsg.includes('Bad encoding') ||
-                            errorMsg.includes('flate stream') ||
-                            errorMsg.includes('flate') ||
-                            errorStack.includes('FormatError');
       
-      if (isCorruptedPdf) {
+      // Use general corrupted PDF detection - catches all PDF-related errors
+      if (isCorruptedPdfError(error)) {
         console.warn(`⚠️ Page chunk ${chunkIndex} has corrupted PDF structure (non-fatal): ${errorMsg.substring(0, 200)}`);
-        // Don't throw - allow worker to continue processing other chunks
-        this.processingStats.totalFailed += 1;
       } else {
         // For other errors, log but still don't throw to prevent worker from stopping
         console.error(`❌ Page chunk ${chunkIndex} processing error (non-fatal): ${errorMsg.substring(0, 200)}`);
-        this.processingStats.totalFailed += 1;
       }
+      
+      // Always continue processing - don't throw for any error
+      this.processingStats.totalFailed += 1;
       // Don't re-throw - allow worker to continue processing other messages
     }
   }

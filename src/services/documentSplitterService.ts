@@ -94,12 +94,32 @@ async function getPageCountFromPdf(bucket: string, key: string): Promise<number>
       const pdfParse = require('pdf-parse');
       
       // Wrap in timeout to prevent hanging on corrupted PDFs
-      const parsePromise = pdfParse(buffer);
+      let parseResolved = false;
+      const parsePromise = pdfParse(buffer).then((res: any) => {
+        parseResolved = true;
+        return res;
+      }).catch((err: any) => {
+        parseResolved = true;
+        throw err;
+      });
+      
       const timeoutPromise = new Promise((_, reject) => 
-        setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
+        setTimeout(() => {
+          if (!parseResolved) {
+            reject(new Error('pdf-parse timeout after 30 seconds'));
+          }
+        }, 30000)
       );
       
-      const res = await Promise.race([parsePromise, timeoutPromise]) as any;
+      // Wrap Promise.race in try/catch to catch any errors
+      let res: any;
+      try {
+        res = await Promise.race([parsePromise, timeoutPromise]);
+      } catch (raceError: any) {
+        // Re-throw to be caught by outer catch block
+        throw raceError;
+      }
+      
       const pageCount = res?.numpages || 0;
       
       if (pageCount === 0) {
@@ -109,6 +129,19 @@ async function getPageCountFromPdf(bucket: string, key: string): Promise<number>
       console.log(`📄 Document has ${pageCount} pages`);
       
       return pageCount;
+    } catch (parseError: any) {
+      // Use general corrupted PDF detection
+      const { isCorruptedPdfError, getCorruptedPdfMessage } = await import('../utils/pdfErrorHandler');
+      
+      if (isCorruptedPdfError(parseError)) {
+        const errorMsg = parseError?.message || String(parseError);
+        console.warn(`⚠️ PDF has corrupted structure: ${errorMsg.substring(0, 200)}`);
+        // Re-throw with clear message
+        throw new Error(`PDF is corrupted: Cannot get page count - ${errorMsg.substring(0, 100)}`);
+      }
+      
+      // Re-throw other errors
+      throw parseError;
     } finally {
       // Restore console.warn
       console.warn = originalWarn;
