@@ -148,7 +148,23 @@ async function getPageCountFromPdf(bucket: string, key: string): Promise<number>
     }
     
   } catch (error: any) {
-    console.error('❌ Failed to get page count:', error.message || error);
+    const errorMsg = error?.message || String(error);
+    console.error('❌ Failed to get page count:', errorMsg);
+    
+    // Check if this is a corrupted PDF error
+    try {
+      const { isCorruptedPdfError } = await import('../utils/pdfErrorHandler');
+      if (isCorruptedPdfError(error)) {
+        // Return a special error that can be handled gracefully
+        throw new Error(`CORRUPTED_PDF: ${errorMsg.substring(0, 200)}`);
+      }
+    } catch (importError) {
+      // If pdfErrorHandler doesn't exist, check error message directly
+      if (errorMsg.includes('corrupted') || errorMsg.includes('bad XRef') || errorMsg.includes('FormatError')) {
+        throw new Error(`CORRUPTED_PDF: ${errorMsg.substring(0, 200)}`);
+      }
+    }
+    
     throw error;
   }
 }
@@ -193,7 +209,57 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
   
   try {
     // Step 1: Get page count (downloads PDF and parses it)
-    const totalPages = await getPageCountFromPdf(bucket, key);
+    let totalPages: number;
+    try {
+      totalPages = await getPageCountFromPdf(bucket, key);
+    } catch (pageCountError: any) {
+      const errorMsg = pageCountError?.message || String(pageCountError);
+      
+      // Handle corrupted PDFs gracefully
+      if (errorMsg.includes('CORRUPTED_PDF')) {
+        console.warn(`⚠️ PDF is corrupted, marking job as failed: ${key}`);
+        
+        // Create a failed job record
+        const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
+        const failedJob = jobRepo.create({
+          jobId,
+          itemId,
+          tenantId,
+          userId,
+          s3Bucket: bucket,
+          s3Key: key,
+          status: ProcessingStatus.FAILED,
+          totalChunks: 0,
+          completedChunks: 0,
+          failedChunks: 0,
+          totalPages: 0,
+          pagesPerChunk,
+          errorMessage: `PDF is corrupted: ${errorMsg.replace('CORRUPTED_PDF: ', '')}`,
+          contentType,
+          fileSizeBytes,
+          startedAt: new Date(),
+          completedAt: new Date()
+        });
+        
+        try {
+          await jobRepo.save(failedJob);
+          console.log(`✅ Created failed job record for corrupted PDF: ${jobId}`);
+        } catch (dbError: any) {
+          console.error('❌ Failed to save failed job record:', dbError.message);
+        }
+        
+        return {
+          success: false,
+          jobId,
+          totalChunks: 0,
+          totalPages: 0,
+          error: `PDF is corrupted: ${errorMsg.replace('CORRUPTED_PDF: ', '')}`
+        };
+      }
+      
+      // Re-throw other errors
+      throw pageCountError;
+    }
     
     if (totalPages === 0) {
       throw new Error('Document has no pages');
@@ -217,35 +283,105 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
       });
     }
     
-    // Step 4: Create processing job in database
+    // Step 4: Create processing job in database (with retry for connection issues)
     const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
-    const job = jobRepo.create({
-      jobId,
-      itemId,
-      tenantId,
-      userId,
-      s3Bucket: bucket,
-      s3Key: key,
-      status: ProcessingStatus.SPLITTING,
-      totalChunks,
-      completedChunks: 0,
-      failedChunks: 0,
-      totalPages,
-      pagesPerChunk,
-      chunkProgress,
-      requiresOCR,
-      ocrJobs,
-      contentType,
-      fileSizeBytes,
-      startedAt: new Date()
-    });
+    let job: DocumentProcessingJob;
     
-    await jobRepo.save(job);
-    console.log(`✅ Created processing job: ${jobId}`);
+    const saveJobWithRetry = async (retries = 3): Promise<void> => {
+      for (let i = 0; i < retries; i++) {
+        try {
+          // Ensure database connection is active
+          if (!AppDataSource.isInitialized) {
+            await AppDataSource.initialize();
+          }
+          
+          job = jobRepo.create({
+            jobId,
+            itemId,
+            tenantId,
+            userId,
+            s3Bucket: bucket,
+            s3Key: key,
+            status: ProcessingStatus.SPLITTING,
+            totalChunks,
+            completedChunks: 0,
+            failedChunks: 0,
+            totalPages,
+            pagesPerChunk,
+            chunkProgress,
+            requiresOCR,
+            ocrJobs,
+            contentType,
+            fileSizeBytes,
+            startedAt: new Date()
+          });
+          
+          await jobRepo.save(job);
+          console.log(`✅ Created processing job: ${jobId}`);
+          return;
+        } catch (dbError: any) {
+          const errorMsg = dbError?.message || String(dbError);
+          if (errorMsg.includes('timeout') || errorMsg.includes('Connection terminated') || errorMsg.includes('ECONNRESET')) {
+            console.warn(`⚠️ Database connection issue (attempt ${i + 1}/${retries}): ${errorMsg.substring(0, 100)}`);
+            if (i < retries - 1) {
+              // Wait before retry (exponential backoff)
+              await new Promise(resolve => setTimeout(resolve, 1000 * Math.pow(2, i)));
+              // Try to reconnect
+              try {
+                if (AppDataSource.isInitialized) {
+                  await AppDataSource.destroy();
+                }
+                await AppDataSource.initialize();
+              } catch (reconnectError) {
+                console.warn('⚠️ Failed to reconnect to database, will retry...');
+              }
+            } else {
+              throw new Error(`Database connection failed after ${retries} attempts: ${errorMsg}`);
+            }
+          } else {
+            throw dbError;
+          }
+        }
+      }
+    };
     
-    // Step 5: Update job status to PROCESSING
-    job.status = ProcessingStatus.PROCESSING;
-    await jobRepo.save(job);
+    await saveJobWithRetry();
+    
+    // Step 5: Update job status to PROCESSING (with retry)
+    const updateJobStatus = async (retries = 3): Promise<void> => {
+      for (let i = 0; i < retries; i++) {
+        try {
+          if (!AppDataSource.isInitialized) {
+            await AppDataSource.initialize();
+          }
+          job.status = ProcessingStatus.PROCESSING;
+          await jobRepo.save(job);
+          return;
+        } catch (dbError: any) {
+          const errorMsg = dbError?.message || String(dbError);
+          if (errorMsg.includes('timeout') || errorMsg.includes('Connection terminated')) {
+            if (i < retries - 1) {
+              await new Promise(resolve => setTimeout(resolve, 1000 * Math.pow(2, i)));
+              try {
+                if (AppDataSource.isInitialized) {
+                  await AppDataSource.destroy();
+                }
+                await AppDataSource.initialize();
+                job = await jobRepo.findOne({ where: { jobId } }) || job;
+              } catch (reconnectError) {
+                // Continue to next retry
+              }
+            } else {
+              console.error(`❌ Failed to update job status after ${retries} attempts`);
+            }
+          } else {
+            throw dbError;
+          }
+        }
+      }
+    };
+    
+    await updateJobStatus();
     
     // Step 6: Process chunks directly (synchronously) instead of enqueueing to SQS
     console.log(`🔄 Processing ${totalChunks} chunks directly...`);
@@ -253,6 +389,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
     const { processPageChunk } = await import('./pageChunkProcessor');
     
     // Process chunks sequentially to avoid memory issues
+    // Note: We don't hold DB connections during chunk processing to prevent timeouts
     for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
       const startPage = chunkIndex * pagesPerChunk + 1;
       const endPage = Math.min((chunkIndex + 1) * pagesPerChunk, totalPages);
@@ -260,6 +397,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
       console.log(`📄 Processing chunk ${chunkIndex + 1}/${totalChunks} (pages ${startPage}-${endPage})...`);
       
       try {
+        // Process chunk (this may take a while - don't hold DB connection)
         const chunkResult = await processPageChunk({
           bucket,
           key,
@@ -282,33 +420,70 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
         }
       } catch (chunkError: any) {
         console.error(`  ❌ Chunk ${chunkIndex + 1}/${totalChunks} error:`, chunkError.message);
-        // Update chunk status to failed
-        await updateChunkProgress(jobId, chunkIndex, 'failed', 0, chunkError.message);
+        // Update chunk status to failed (with retry for DB connection issues)
+        try {
+          await updateChunkProgress(jobId, chunkIndex, 'failed', 0, chunkError.message);
+        } catch (dbError: any) {
+          console.warn(`  ⚠️ Failed to update chunk progress in DB: ${dbError.message}`);
+          // Continue processing - DB update is not critical
+        }
       }
     }
     
-    // Step 7: Check final job status
-    const finalJob = await jobRepo.findOne({ where: { jobId } });
-    if (finalJob) {
-      const completedChunks = finalJob.completedChunks || 0;
-      const failedChunks = finalJob.failedChunks || 0;
-      
-      if (failedChunks === totalChunks) {
-        finalJob.status = ProcessingStatus.FAILED;
-        finalJob.errorMessage = 'All chunks failed';
-      } else if (completedChunks === totalChunks) {
-        finalJob.status = ProcessingStatus.COMPLETED;
-      } else {
-        finalJob.status = ProcessingStatus.COMPLETED;
-        finalJob.errorMessage = `Completed with ${failedChunks} failed chunks`;
+    // Step 7: Check final job status (with retry for DB connection issues)
+    const updateFinalJobStatus = async (retries = 3): Promise<void> => {
+      for (let i = 0; i < retries; i++) {
+        try {
+          if (!AppDataSource.isInitialized) {
+            await AppDataSource.initialize();
+          }
+          
+          const finalJob = await jobRepo.findOne({ where: { jobId } });
+          if (finalJob) {
+            const completedChunks = finalJob.completedChunks || 0;
+            const failedChunks = finalJob.failedChunks || 0;
+            
+            if (failedChunks === totalChunks) {
+              finalJob.status = ProcessingStatus.FAILED;
+              finalJob.errorMessage = 'All chunks failed';
+            } else if (completedChunks === totalChunks) {
+              finalJob.status = ProcessingStatus.COMPLETED;
+            } else {
+              finalJob.status = ProcessingStatus.COMPLETED;
+              finalJob.errorMessage = `Completed with ${failedChunks} failed chunks`;
+            }
+            
+            finalJob.completedAt = new Date();
+            if (finalJob.startedAt) {
+              finalJob.processingTimeSeconds = Math.round((finalJob.completedAt.getTime() - finalJob.startedAt.getTime()) / 1000);
+            }
+            await jobRepo.save(finalJob);
+            console.log(`✅ Final job status updated: ${finalJob.status}`);
+            return;
+          }
+        } catch (dbError: any) {
+          const errorMsg = dbError?.message || String(dbError);
+          if ((errorMsg.includes('timeout') || errorMsg.includes('Connection terminated')) && i < retries - 1) {
+            console.warn(`⚠️ Database connection issue updating final status (attempt ${i + 1}/${retries})`);
+            await new Promise(resolve => setTimeout(resolve, 1000 * Math.pow(2, i)));
+            try {
+              if (AppDataSource.isInitialized) {
+                await AppDataSource.destroy();
+              }
+              await AppDataSource.initialize();
+            } catch (reconnectError) {
+              // Continue to next retry
+            }
+          } else {
+            console.error(`❌ Failed to update final job status: ${errorMsg}`);
+            // Don't throw - job processing is complete even if status update fails
+            return;
+          }
+        }
       }
-      
-      finalJob.completedAt = new Date();
-      if (finalJob.startedAt) {
-        finalJob.processingTimeSeconds = Math.round((finalJob.completedAt.getTime() - finalJob.startedAt.getTime()) / 1000);
-      }
-      await jobRepo.save(finalJob);
-    }
+    };
+    
+    await updateFinalJobStatus();
     
     console.log(`🎉 Document processing completed: ${totalChunks} chunks processed`);
     
