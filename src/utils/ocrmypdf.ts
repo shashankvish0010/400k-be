@@ -18,11 +18,31 @@ async function resolveOCRM() {
  */
 async function checkPdfHasText(pdfPath: string): Promise<boolean> {
   try {
-    // Use pdf-parse to check if text is already present
-    const pdfParse = require('pdf-parse');
     const pdfBuffer = await fs.readFile(pdfPath);
-    const data = await pdfParse(pdfBuffer);
-    const text = data.text.trim();
+    
+    // Validate PDF buffer before parsing
+    if (!pdfBuffer || pdfBuffer.length === 0) {
+      throw new Error('PDF buffer is empty or null');
+    }
+    
+    // Check if buffer starts with PDF header
+    const pdfHeader = pdfBuffer.subarray(0, 4).toString();
+    if (pdfHeader !== '%PDF') {
+      throw new Error('Invalid PDF header - buffer may be corrupted');
+    }
+    
+    // Use pdf-parse to check if text is already present
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const pdfParse = require('pdf-parse');
+    
+    // Wrap in timeout to prevent hanging on corrupted PDFs
+    const parsePromise = pdfParse(pdfBuffer);
+    const timeoutPromise = new Promise((_, reject) => 
+      setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
+    );
+    
+    const data = await Promise.race([parsePromise, timeoutPromise]) as any;
+    const text = String(data?.text || '').trim();
     
     // Consider PDF to have text if it has more than 50 words
     const wordCount = text.split(/\s+/).filter((word: string) => word.length > 0).length;
@@ -30,8 +50,14 @@ async function checkPdfHasText(pdfPath: string): Promise<boolean> {
     
     console.log(`📊 PDF text check: ${wordCount} words, hasText: ${hasText}`);
     return hasText;
-  } catch (error) {
-    console.warn('⚠️ Could not check PDF text, assuming no text:', error);
+  } catch (error: any) {
+    const errorMsg = error?.message || String(error);
+    // Check for the specific "getBytes" error
+    if (errorMsg.includes('getBytes') || errorMsg.includes('Cannot read properties of null')) {
+      console.warn('⚠️ pdf-parse encountered corrupted PDF structure, assuming no text:', errorMsg);
+    } else {
+      console.warn('⚠️ Could not check PDF text, assuming no text:', errorMsg);
+    }
     return false; // If we can't check, assume no text and proceed with OCR
   }
 }

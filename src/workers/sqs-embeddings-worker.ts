@@ -36,6 +36,24 @@ function setupGracefulShutdown() {
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
+// Handle unhandled promise rejections to prevent worker crashes
+process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
+  console.error('❌ Unhandled Promise Rejection:', reason);
+  if (reason?.stack) {
+    console.error('Stack:', reason.stack);
+  }
+  // Don't exit - let the loop continue and handle the error
+  // The worker loop has its own error handling
+});
+
+// Handle uncaught exceptions (but don't exit immediately)
+process.on('uncaughtException', (error: Error) => {
+  console.error('❌ Uncaught Exception:', error);
+  console.error('Stack:', error.stack);
+  // Don't exit - let the loop continue
+  // Only exit on critical errors that prevent the worker from functioning
+});
+
 setupGracefulShutdown();
 void main();
 

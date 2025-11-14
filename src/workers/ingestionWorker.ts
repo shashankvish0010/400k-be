@@ -183,8 +183,17 @@ export class IngestionWorker {
           this.logStats();
         }
         
-      } catch (error) {
-        console.error('❌ Transient error in worker loop:', error);
+      } catch (error: any) {
+        const errorMsg = error?.message || String(error);
+        const errorStack = error?.stack || '';
+        console.error('❌ Transient error in worker loop:', errorMsg);
+        if (errorStack) {
+          console.error('Stack:', errorStack);
+        }
+        // Check for the specific "getBytes" error from pdf-parse
+        if (errorMsg.includes('getBytes') || errorMsg.includes('Cannot read properties of null')) {
+          console.error('⚠️ This appears to be a pdf-parse error - the document may be corrupted');
+        }
         await sleep(1000);
       }
     }

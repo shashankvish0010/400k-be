@@ -85,10 +85,28 @@ async function getPdfPageCount(buffer: Buffer): Promise<number> {
     console.warn = () => {}; // Suppress warnings
     
     try {
+      // Validate PDF buffer before parsing
+      if (!buffer || buffer.length === 0) {
+        throw new Error('PDF buffer is empty or null');
+      }
+      
+      // Check if buffer starts with PDF header
+      const pdfHeader = buffer.subarray(0, 4).toString();
+      if (pdfHeader !== '%PDF') {
+        throw new Error('Invalid PDF header - buffer may be corrupted');
+      }
+      
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const pdfParse = require('pdf-parse');
-      const res = await pdfParse(buffer);
-      return res.numpages || 0;
+      
+      // Wrap in timeout to prevent hanging on corrupted PDFs
+      const parsePromise = pdfParse(buffer);
+      const timeoutPromise = new Promise((_, reject) => 
+        setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
+      );
+      
+      const res = await Promise.race([parsePromise, timeoutPromise]) as any;
+      return res?.numpages || 0;
     } finally {
       // Restore console.warn
       console.warn = originalWarn;

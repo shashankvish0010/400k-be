@@ -29,17 +29,35 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
     let wordCount = 0;
     
     try {
+      // Validate PDF buffer before parsing
+      if (!buffer || buffer.length === 0) {
+        throw new Error('PDF buffer is empty or null');
+      }
+      
+      // Check if buffer starts with PDF header
+      const pdfHeader = buffer.subarray(0, 4).toString();
+      if (pdfHeader !== '%PDF') {
+        throw new Error('Invalid PDF header - buffer may be corrupted');
+      }
+      
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const pdfParse = require('pdf-parse');
-      const res = await pdfParse(buffer);
-      nativeText = String(res.text || '');
+      
+      // Wrap in timeout to prevent hanging on corrupted PDFs
+      const parsePromise = pdfParse(buffer);
+      const timeoutPromise = new Promise((_, reject) => 
+        setTimeout(() => reject(new Error('pdf-parse timeout after 30 seconds')), 30000)
+      );
+      
+      const res = await Promise.race([parsePromise, timeoutPromise]) as any;
+      nativeText = String(res?.text || '');
       const words = nativeText.trim().split(/\s+/).filter((word: string) => word.length > 0);
       wordCount = words.length;
       
       console.log('📊 Pdf-parse results:', {
         textLength: nativeText.length,
         wordCount,
-        pageCount: res.numpages || 0,
+        pageCount: res?.numpages || 0,
         textPreview: nativeText.substring(0, 200) + '...'
       });
       
@@ -50,11 +68,17 @@ async function extractPdf(buffer: Buffer): Promise<ExtractResult> {
           text: nativeText, 
           extractionMethod: 'native',
           wordCount,
-          pageCount: res.numpages || 0
+          pageCount: res?.numpages || 0
         };
       }
-    } catch (pdfParseError) {
-      console.warn('⚠️ pdf-parse failed, falling back to OCR:', pdfParseError);
+    } catch (pdfParseError: any) {
+      const errorMsg = pdfParseError?.message || String(pdfParseError);
+      // Check for the specific "getBytes" error
+      if (errorMsg.includes('getBytes') || errorMsg.includes('Cannot read properties of null')) {
+        console.warn('⚠️ pdf-parse encountered corrupted PDF structure, falling back to OCR:', errorMsg);
+      } else {
+        console.warn('⚠️ pdf-parse failed, falling back to OCR:', errorMsg);
+      }
     }
     
     // Step 3: Check file size before OCR
