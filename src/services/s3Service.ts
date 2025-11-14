@@ -117,6 +117,29 @@ export async function s3ObjectExists(objectKey: string): Promise<boolean> {
   }
 }
 
+/**
+ * Get S3 object size without downloading the file
+ * Returns file size in bytes, or null if object doesn't exist
+ */
+export async function getS3ObjectSize(objectKey: string): Promise<number | null> {
+  try {
+    const command = new HeadObjectCommand({ Bucket: BUCKET, Key: objectKey });
+    const response = await s3Client.send(command);
+    return response.ContentLength || null;
+  } catch (error: any) {
+    const status = error?.$metadata?.httpStatusCode;
+    const code = error?.Code || error?.code || error?.name;
+    if (status === 404 || code === 'NotFound' || code === 'NoSuchKey') {
+      return null;
+    }
+    console.error('❌ Error getting S3 object size:', {
+      objectKey,
+      error
+    });
+    throw error;
+  }
+}
+
 // Streaming upload function to avoid loading entire file into memory
 export const uploadStreamToS3 = async (
   objectKey: string,

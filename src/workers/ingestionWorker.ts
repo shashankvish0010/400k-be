@@ -1,8 +1,9 @@
 import { receiveIngest, deleteMessage } from '../services/sqsService';
-import { s3Client } from '../services/s3Service';
+import { s3Client, getS3ObjectSize } from '../services/s3Service';
 import { HeadObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { AppDataSource } from '../Database/config/database';
 import { UploadItem } from '../Database/models/UploadItem';
+import { DocumentProcessingJob, ProcessingStatus } from '../Database/models/DocumentProcessingJob';
 import { extractText } from '../services/textExtractors';
 import { simpleChunk, chunkWithLegalStructure } from '../services/chunkService';
 import aiService from '../services/aiService';
@@ -16,8 +17,9 @@ import { extractEntitiesFromText } from '../services/entityExtractionService';
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
 // Optimal concurrency based on system resources
-const MAX_CONCURRENT_PROCESSING = parseInt(process.env.MAX_CONCURRENT_PROCESSING || '5');
-const MAX_SQS_MESSAGES = parseInt(process.env.MAX_SQS_MESSAGES || '10');
+// Reduced from 5 to 2 to prevent memory issues with large files
+const MAX_CONCURRENT_PROCESSING = parseInt(process.env.MAX_CONCURRENT_PROCESSING || '2');
+const MAX_SQS_MESSAGES = parseInt(process.env.MAX_SQS_MESSAGES || '5');
 
 // Polling optimization settings
 const MAX_CONSECUTIVE_EMPTY_POLLS = parseInt(process.env.MAX_CONSECUTIVE_EMPTY_POLLS || '10');
@@ -227,11 +229,95 @@ export class IngestionWorker {
       // Handle large PDF processing
       else if (body.type === 'PROCESS_LARGE_PDF') {
         console.log('🔄 Processing large PDF message...');
+        
+        // Check file size before processing (500MB limit)
+        const key = body.key || '';
+        const bucket = body.bucket || BUCKET;
+        const fileSizeBytes = await getS3ObjectSize(key);
+        
+        if (fileSizeBytes !== null) {
+          const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
+          console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
+          
+          if (fileSizeMB > 500) {
+            console.warn(`⚠️ File exceeds 500MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+            
+            // Update job status to LARGEFILE if itemId exists
+            if (body.itemId) {
+              try {
+                const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
+                // Find job by itemId or s3Key
+                const job = await jobRepo.findOne({ 
+                  where: [
+                    { itemId: body.itemId },
+                    { s3Key: key }
+                  ]
+                });
+                if (job) {
+                  job.status = ProcessingStatus.LARGEFILE;
+                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 500MB processing limit`;
+                  await jobRepo.save(job);
+                  console.log(`✅ Job ${job.jobId} marked as LARGEFILE`);
+                }
+              } catch (dbError: any) {
+                console.error('❌ Error updating job status to LARGEFILE:', dbError.message);
+              }
+            }
+            
+            // Delete message to prevent retry (file marked in DB)
+            await deleteMessage(receipt);
+            console.log('✅ Large file message deleted from queue (job marked as LARGEFILE)');
+            return;
+          }
+        }
+        
         await this.processLargePdf(body);
       }
       // Handle many pages PDF processing
       else if (body.type === 'PROCESS_MANY_PAGES_PDF') {
         console.log('🔄 Processing many pages PDF message...');
+        
+        // Check file size before processing (500MB limit)
+        const key = body.key || '';
+        const bucket = body.bucket || BUCKET;
+        const fileSizeBytes = await getS3ObjectSize(key);
+        
+        if (fileSizeBytes !== null) {
+          const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
+          console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
+          
+          if (fileSizeMB > 500) {
+            console.warn(`⚠️ File exceeds 500MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+            
+            // Update job status to LARGEFILE if itemId exists
+            if (body.itemId) {
+              try {
+                const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
+                // Find job by itemId or s3Key
+                const job = await jobRepo.findOne({ 
+                  where: [
+                    { itemId: body.itemId },
+                    { s3Key: key }
+                  ]
+                });
+                if (job) {
+                  job.status = ProcessingStatus.LARGEFILE;
+                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 500MB processing limit`;
+                  await jobRepo.save(job);
+                  console.log(`✅ Job ${job.jobId} marked as LARGEFILE`);
+                }
+              } catch (dbError: any) {
+                console.error('❌ Error updating job status to LARGEFILE:', dbError.message);
+              }
+            }
+            
+            // Delete message to prevent retry (file marked in DB)
+            await deleteMessage(receipt);
+            console.log('✅ Large file message deleted from queue (job marked as LARGEFILE)');
+            return;
+          }
+        }
+        
         await this.processManyPagesPdf(body);
       }
       // Handle image processing
@@ -253,12 +339,83 @@ export class IngestionWorker {
           await this.processObject(body);
         } else {
           console.log('🔄 Processing document split message...');
+          
+          // Check file size before processing (500MB limit)
+          const bucket = body.bucket || BUCKET;
+          const fileSizeBytes = await getS3ObjectSize(key);
+          
+          if (fileSizeBytes !== null) {
+            const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
+            console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
+            
+            if (fileSizeMB > 500) {
+              console.warn(`⚠️ File exceeds 500MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+              
+              // Update job status to LARGEFILE if jobId exists
+              if (body.jobId) {
+                try {
+                  const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
+                  const job = await jobRepo.findOne({ where: { jobId: body.jobId } });
+                  if (job) {
+                    job.status = ProcessingStatus.LARGEFILE;
+                    job.errorMessage = `File size (${fileSizeMB}MB) exceeds 500MB processing limit`;
+                    await jobRepo.save(job);
+                    console.log(`✅ Job ${body.jobId} marked as LARGEFILE`);
+                  }
+                } catch (dbError: any) {
+                  console.error('❌ Error updating job status to LARGEFILE:', dbError.message);
+                }
+              }
+              
+              // Delete message to prevent retry (file marked in DB)
+              await deleteMessage(receipt);
+              console.log('✅ Large file message deleted from queue (job marked as LARGEFILE)');
+              return;
+            }
+          }
+          
           await this.splitDocument(body);
         }
       }
       // Handle page chunk processing
       else if (body.type === 'PROCESS_PAGE_CHUNK') {
         console.log('🔄 Processing page chunk message...');
+        
+        // Check file size before processing (500MB limit)
+        const key = body.key || '';
+        const bucket = body.bucket || BUCKET;
+        const fileSizeBytes = await getS3ObjectSize(key);
+        
+        if (fileSizeBytes !== null) {
+          const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
+          console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
+          
+          if (fileSizeMB > 500) {
+            console.warn(`⚠️ File exceeds 500MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+            
+            // Update job status to LARGEFILE if jobId exists
+            if (body.jobId) {
+              try {
+                const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
+                const job = await jobRepo.findOne({ where: { jobId: body.jobId } });
+                if (job) {
+                  job.status = ProcessingStatus.LARGEFILE;
+                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 500MB processing limit`;
+                  await jobRepo.save(job);
+                  console.log(`✅ Job ${body.jobId} marked as LARGEFILE`);
+                }
+              } catch (dbError: any) {
+                console.error('❌ Error updating job status to LARGEFILE:', dbError.message);
+              }
+            }
+            
+            // Delete message to prevent retry (file marked in DB)
+            await deleteMessage(receipt);
+            console.log('✅ Large file message deleted from queue (job marked as LARGEFILE)');
+            return;
+          }
+        }
+        
         await this.processPageChunk(body);
       }
       else {

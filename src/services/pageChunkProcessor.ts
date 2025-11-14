@@ -12,7 +12,7 @@ import { indexChunk } from './searchService';
 import { getS3DownloadUrl } from './s3Service';
 import { updateChunkProgress } from './documentSplitterService';
 import { v4 as uuidv4 } from 'uuid';
-import { optimizeMemory } from '../utils/memoryUtils';
+import { optimizeMemory, checkMemoryThreshold, logMemoryUsage } from '../utils/memoryUtils';
 import { extractEntitiesFromText } from './entityExtractionService';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
@@ -99,6 +99,23 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     requiresOCR
   });
   
+  // Check memory before starting to prevent OOM
+  logMemoryUsage(`before chunk ${chunkIndex}`);
+  const memUsage = process.memoryUsage();
+  const rssMB = Math.round(memUsage.rss / 1024 / 1024);
+  
+  if (rssMB > 800) { // 80% of 1GB dyno limit
+    console.warn(`⚠️ Memory too high (${rssMB}MB), deferring chunk ${chunkIndex} to prevent OOM`);
+    await updateChunkProgress(jobId, chunkIndex, 'failed', 0, 'Memory threshold exceeded');
+    return {
+      success: false,
+      chunkIndex,
+      textLength: 0,
+      chunksIndexed: 0,
+      error: 'Memory threshold exceeded - chunk deferred'
+    };
+  }
+  
   // Update chunk status to processing
   await updateChunkProgress(jobId, chunkIndex, 'processing');
   
@@ -112,6 +129,17 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     
     fullPdfPath = path.join(tempDir, 'full.pdf');
     await downloadFromS3ToFile(bucket, key, fullPdfPath);
+    
+    // Check file size
+    const stats = await fs.stat(fullPdfPath);
+    const fileSizeMB = Math.round(stats.size / 1024 / 1024);
+    console.log(`📄 Downloaded PDF: ${fileSizeMB}MB for chunk ${chunkIndex}`);
+    
+    if (fileSizeMB > 500) {
+      console.warn(`⚠️ Very large PDF (${fileSizeMB}MB) - using aggressive memory management`);
+    }
+    
+    logMemoryUsage(`after downloading PDF for chunk ${chunkIndex}`);
     
     // Step 2: Extract only the pages we need
     console.log(`✂️ Extracting pages ${startPage}-${endPage} from PDF...`);
@@ -138,9 +166,12 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     
       console.log(`✅ Extracted pages ${startPage}-${endPage} to chunk PDF using qpdf`);
       
-      // Delete full PDF to free up space
+      // Delete full PDF immediately to free up space
       await fs.unlink(fullPdfPath);
       fullPdfPath = null;
+      
+      // Force garbage collection after deleting large file
+      optimizeMemory();
       
     } catch (qpdfError: any) {
       // qpdf not available or failed - use fallback
@@ -213,9 +244,11 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     }
     
     // Step 3: Smart OCR fallback - try text extraction first, then OCR if needed
-    const chunkBuffer = await fs.readFile(chunkPdfPath);
+    let chunkBuffer = await fs.readFile(chunkPdfPath);
     let processedPdfBuffer: Buffer = chunkBuffer;
     let text = '';
+    
+    logMemoryUsage(`after loading chunk PDF ${chunkIndex}`);
     
     // Step 3a: Try normal text extraction first (fast, no OCR) using pdf-parse
     console.log(`📝 Extracting text from chunk ${chunkIndex} using pdf-parse (without OCR first)...`);
@@ -273,6 +306,10 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       console.error = originalError;
       text = String(res?.text || '');
       console.log(`✅ pdf-parse extraction completed: ${text.length} characters`);
+      
+      // Free memory after extraction
+      chunkBuffer = Buffer.alloc(0); // Clear buffer
+      
     } catch (pdfParseError: any) {
       const errorMsg = pdfParseError?.message || String(pdfParseError);
       const errorStack = pdfParseError?.stack || '';
@@ -307,6 +344,10 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       try {
         const ocrResult = await ocrPdfBuffer(chunkBuffer, ocrJobs);
         // ocrPdfBuffer returns { text, outPdfPath, workdir }
+        
+        // Free chunk buffer immediately after OCR
+        chunkBuffer = Buffer.alloc(0);
+        
         // Read the OCR'd PDF file
         processedPdfBuffer = await fs.readFile(ocrResult.outPdfPath);
         // Use the text from OCR sidecar, or re-extract
@@ -393,12 +434,19 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         }
         console.log(`✅ OCR completed for chunk ${chunkIndex}, extracted ${text.length} characters`);
         
-        // Cleanup OCR temp directory
+        // Cleanup OCR temp directory immediately
         try {
           await fs.rm(ocrResult.workdir, { recursive: true, force: true });
         } catch (cleanupError) {
           console.warn(`⚠️ Could not cleanup OCR temp directory: ${cleanupError}`);
         }
+        
+        // Free processed buffer after use
+        processedPdfBuffer = Buffer.alloc(0);
+        
+        // Force GC after OCR
+        optimizeMemory();
+        
       } catch (ocrError: any) {
         console.warn(`⚠️ OCR failed for chunk ${chunkIndex}, using original PDF:`, ocrError.message);
         processedPdfBuffer = chunkBuffer;
@@ -464,7 +512,19 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     const ESTIMATED_CHARS_PER_TOKEN = 4;
     const MAX_CHARS_PER_BATCH = MAX_TOKENS_PER_BATCH * ESTIMATED_CHARS_PER_TOKEN;
     
-    const EMBEDDING_BATCH_SIZE = parseInt(process.env.EMBEDDING_BATCH_SIZE || '50', 10);
+    // Adaptive batch size based on memory usage
+    const currentMemMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
+    let EMBEDDING_BATCH_SIZE;
+    if (currentMemMB > 700) {
+      EMBEDDING_BATCH_SIZE = 10; // Very small batches if memory high
+      console.warn(`⚠️ High memory (${currentMemMB}MB), using small batch size: 10`);
+    } else if (currentMemMB > 600) {
+      EMBEDDING_BATCH_SIZE = 20; // Small batches if memory moderate
+    } else if (fileSizeMB > 100) {
+      EMBEDDING_BATCH_SIZE = 30; // Smaller batches for large files
+    } else {
+      EMBEDDING_BATCH_SIZE = parseInt(process.env.EMBEDDING_BATCH_SIZE || '50', 10);
+    }
     let allVectors: number[][] = [];
     let modelVersion: string | undefined;
     let indexedCount = 0;
@@ -474,8 +534,17 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     
     // Process embeddings in batches
     for (let i = 0; i < textChunks.length; i += EMBEDDING_BATCH_SIZE) {
+      // Check memory before each batch
+      const batchMemMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
+      if (batchMemMB > 900) { // 90% of 1GB
+        console.warn(`⚠️ Memory critical (${batchMemMB}MB), stopping embedding at batch ${i}/${textChunks.length} for chunk ${chunkIndex}`);
+        break; // Stop processing to prevent OOM
+      }
+      
       const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textChunks.length);
       const batch = textChunks.slice(i, batchEnd);
+      
+      console.log(`📦 Processing embedding batch ${i}-${batchEnd} (Memory: ${batchMemMB}MB)`);
       
       // Check if batch exceeds token limit by character count
       const batchChars = batch.reduce((sum, c) => sum + c.text.length, 0);
@@ -578,8 +647,14 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           indexedCount++;
         }
         
+        // Clear batch data to help GC
+        batch.length = 0;
+        
         // Free memory after each batch
         optimizeMemory();
+        
+        // Small delay to allow GC to run
+        await new Promise(resolve => setTimeout(resolve, 100));
         
       } catch (batchError: any) {
         const errorMsg = batchError?.message || String(batchError);
@@ -644,16 +719,22 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     
     console.log(`✅ Generated and indexed ${indexedCount} embeddings for chunk ${chunkIndex} (out of ${textChunks.length} chunks)`);
     
-    // Step 8: Update chunk progress
-    await updateChunkProgress(jobId, chunkIndex, 'completed', text.length);
+    // Clear text chunks to free memory
+    textChunks.length = 0;
+    text = '';
     
-    // Step 10: Cleanup
+    // Step 8: Update chunk progress
+    await updateChunkProgress(jobId, chunkIndex, 'completed', 0);
+    
+    // Step 10: Cleanup temp files immediately
     if (tempDir) {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
     
-    // Optimize memory
+    // Aggressive memory cleanup
     optimizeMemory();
+    
+    logMemoryUsage(`after completing chunk ${chunkIndex}`);
     
     console.log(`🎉 Page chunk ${chunkIndex} processing completed successfully`);
     

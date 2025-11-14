@@ -6,7 +6,8 @@ export enum ProcessingStatus {
   PROCESSING = 'processing',
   AGGREGATING = 'aggregating',
   COMPLETED = 'completed',
-  FAILED = 'failed'
+  FAILED = 'failed',
+  LARGEFILE = 'largefile' // File exceeds 500MB limit
 }
 
 export interface ChunkProgress {
