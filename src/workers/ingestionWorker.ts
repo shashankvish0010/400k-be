@@ -31,6 +31,7 @@ const RESET_POLL_COUNT = parseInt(process.env.RESET_POLL_COUNT || '10000');
 const limit = pLimit(MAX_CONCURRENT_PROCESSING);
 
 // Memory-efficient streaming text extraction
+// For files > 10MB, this will still load into memory but we check size before calling this
 async function streamToText(stream: any, contentType: string, fileName?: string): Promise<string> {
   return new Promise(async (resolve, reject) => {
     try {
@@ -49,14 +50,42 @@ async function streamToText(stream: any, contentType: string, fileName?: string)
       
       if (needsBinaryProcessing) {
         // Convert stream to buffer for binary file processing
+        // NOTE: This loads entire file into memory - size check should be done BEFORE calling this
         const chunks: Buffer[] = [];
-        stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+        let totalSize = 0;
+        const MAX_MEMORY_SIZE = 15 * 1024 * 1024; // 15MB limit for in-memory processing
+        
+        stream.on('data', (chunk: Buffer) => {
+          chunks.push(chunk);
+          totalSize += chunk.length;
+          
+          // Safety check: if we exceed 15MB during streaming, abort
+          if (totalSize > MAX_MEMORY_SIZE) {
+            stream.destroy();
+            reject(new Error(`File size (${Math.round(totalSize / 1024 / 1024)}MB) exceeds 15MB in-memory limit`));
+          }
+        });
+        
         stream.on('error', reject);
         stream.on('end', async () => {
           try {
             const buffer = Buffer.concat(chunks);
+            console.log(`📦 Loaded ${Math.round(buffer.length / 1024 / 1024)}MB into memory for processing`);
+            
+            // Memory check before processing
+            const memUsage = process.memoryUsage();
+            const rssMB = Math.round(memUsage.rss / 1024 / 1024);
+            if (rssMB > 700) {
+              reject(new Error(`Memory too high (${rssMB}MB) before text extraction - aborting to prevent OOM`));
+              return;
+            }
+            
             const { extractText } = await import('../services/textExtractors');
             const result = await extractText(buffer, contentType, fileName);
+            
+            // Clear buffer reference to help GC
+            chunks.length = 0;
+            
             resolve(result.text);
           } catch (error) {
             reject(error);
@@ -136,6 +165,16 @@ export class IngestionWorker {
         // if (shouldLogPoll) {
         //   console.log(`🔄 Poll attempt #${pollCount} - ${new Date().toISOString()}`);
         // }
+
+        // Memory check before fetching messages
+        const memUsage = process.memoryUsage();
+        const rssMB = Math.round(memUsage.rss / 1024 / 1024);
+        
+        if (rssMB > 700) {
+          console.warn(`⚠️ Memory too high (${rssMB}MB), skipping message fetch to prevent OOM`);
+          await sleep(5000); // Wait 5 seconds before checking again
+          continue;
+        }
 
         // Fetch more messages for parallel processing
         const messages = await receiveIngest(MAX_SQS_MESSAGES, 20);
@@ -805,11 +844,11 @@ export class IngestionWorker {
     };
     
     try {
-      // Memory check before processing
+      // Memory check before processing - lowered threshold to 600MB (60% of 1GB)
       const memUsage = process.memoryUsage();
       const rssMB = Math.round(memUsage.rss / 1024 / 1024);
       
-      if (rssMB > 800) { // 80% of 1GB dyno limit
+      if (rssMB > 600) { // 60% of 1GB dyno limit - more conservative
         console.warn(`⚠️ Memory too high (${rssMB}MB), deferring processing to prevent OOM`);
         
         // Update item status if itemId is provided
@@ -838,11 +877,56 @@ export class IngestionWorker {
       contentType
     });
     
-    // Ensure object exists
+    // Check file size BEFORE downloading to prevent OOM
+    let fileSizeBytes: number | null = null;
     try {
-      console.log('🔍 Checking if S3 object exists...');
-      await s3Client.send(new HeadObjectCommand({ Bucket: bucket || BUCKET, Key: key }));
-      console.log('✅ S3 object exists');
+      const headRes = await s3Client.send(new HeadObjectCommand({ Bucket: bucket || BUCKET, Key: key }));
+      fileSizeBytes = headRes.ContentLength || null;
+      
+      if (fileSizeBytes !== null) {
+        const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
+        console.log(`📊 File size: ${fileSizeMB}MB`);
+        
+        // For files > 20MB, route to large file processing to prevent OOM
+        if (fileSizeMB > 20) {
+          console.warn(`⚠️ File exceeds 20MB (${fileSizeMB}MB), routing to large file processing to prevent OOM`);
+          
+          // Update item status if itemId is provided
+          if (itemId) {
+            try {
+              const repo = AppDataSource.getRepository(UploadItem);
+              const item = await repo.findOne({ where: { id: itemId } });
+              if (item) {
+                item.errorMessage = `File size (${fileSizeMB}MB) exceeds 20MB limit for standard processing - use large file processing`;
+                await repo.save(item);
+              }
+            } catch (dbError: any) {
+              console.error('❌ Error updating item status:', dbError.message);
+            }
+          }
+          
+          // Re-queue as large PDF processing if it's a PDF
+          const detectedContentType = contentType || '';
+          const isPdf = detectedContentType === 'application/pdf' || key.toLowerCase().endsWith('.pdf');
+          
+          if (isPdf) {
+            const { enqueueIngest } = await import('../services/sqsService');
+            await enqueueIngest({
+              type: 'PROCESS_LARGE_PDF',
+              bucket: bucket || BUCKET,
+              key,
+              itemId,
+              pagesPerChunk: 20,
+              ocrJobs: '1'
+            });
+            console.log('✅ Re-queued as large PDF processing');
+          } else {
+            console.warn('⚠️ Large non-PDF file - cannot process with current setup');
+          }
+          
+          return;
+        }
+      }
     } catch (e: any) {
       if (e?.$metadata?.httpStatusCode === 404) {
         console.log('❌ S3 object not found, skipping and marking as processed...');
@@ -924,13 +1008,33 @@ export class IngestionWorker {
       language: entities.language || []
     });
 
-    // Embeddings (batch)
+    // Embeddings (batch in smaller chunks to reduce memory pressure)
     console.log('🧠 Generating embeddings...');
     try {
       const chunkTexts = chunksWithMetadata.map(c => c.text);
-      const embedRes = await aiService.embed(chunkTexts);
-      const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
-      const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+      
+      // Process embeddings in batches of 10 to reduce memory pressure
+      const EMBEDDING_BATCH_SIZE = 10;
+      const vectors: number[][] = [];
+      let modelVersion: string | undefined;
+      
+      for (let i = 0; i < chunkTexts.length; i += EMBEDDING_BATCH_SIZE) {
+        const batch = chunkTexts.slice(i, i + EMBEDDING_BATCH_SIZE);
+        console.log(`🔄 Generating embeddings batch ${Math.floor(i / EMBEDDING_BATCH_SIZE) + 1}/${Math.ceil(chunkTexts.length / EMBEDDING_BATCH_SIZE)} (${batch.length} chunks)`);
+        
+        const embedRes = await aiService.embed(batch);
+        const batchVectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
+        vectors.push(...batchVectors);
+        
+        if (!modelVersion) {
+          modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+        }
+        
+        // Memory cleanup after each batch
+        if (i + EMBEDDING_BATCH_SIZE < chunkTexts.length) {
+          optimizeMemory();
+        }
+      }
       
       console.log(`🔢 Generated ${vectors.length} embeddings:`, {
         vectorCount: vectors.length,
@@ -1010,63 +1114,68 @@ export class IngestionWorker {
     const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
     console.log('🔗 Generated presigned S3 URL:', s3Url);
 
-    // Index chunks in parallel for better performance
-    const indexingPromises = chunksWithMetadata.map(async (chunkData, i) => {
-      const chunk_id = uuidv4();
-      console.log(`🔄 Processing chunk ${i + 1}/${chunksWithMetadata.length}:`, {
-        chunk_id,
-        chunk_length: chunkData.text.length,
-        vector_length: vectors[i].length,
-        doc_id: itemId || key,
-        original_file_name: originalFileName,
-        s3_url: s3Url,
-        s3_key: key,
-        section_title: chunkData.sectionTitle,
-        clause_number: chunkData.clauseNumber,
-        page_number: chunkData.pageNumber
+    // Index chunks in smaller batches to reduce memory pressure
+    const INDEXING_BATCH_SIZE = 5;
+    console.log(`💾 Indexing ${chunksWithMetadata.length} chunks in batches of ${INDEXING_BATCH_SIZE}...`);
+    
+    for (let i = 0; i < chunksWithMetadata.length; i += INDEXING_BATCH_SIZE) {
+      const batch = chunksWithMetadata.slice(i, i + INDEXING_BATCH_SIZE);
+      const batchVectors = vectors.slice(i, i + INDEXING_BATCH_SIZE);
+      
+      console.log(`🔄 Indexing batch ${Math.floor(i / INDEXING_BATCH_SIZE) + 1}/${Math.ceil(chunksWithMetadata.length / INDEXING_BATCH_SIZE)} (${batch.length} chunks)`);
+      
+      const indexingPromises = batch.map(async (chunkData, batchIdx) => {
+        const globalIdx = i + batchIdx;
+        const chunk_id = uuidv4();
+        
+        try {
+          await indexChunk({
+            chunk_id,
+            doc_id: itemId || key,
+            original_file_name: originalFileName,
+            s3_url: s3Url,
+            s3_key: key,
+            text: chunkData.text,
+            page_start: chunkData.startIndex,
+            page_end: chunkData.endIndex,
+            page_number: chunkData.pageNumber,
+            section_title: chunkData.sectionTitle,
+            clause_number: chunkData.clauseNumber,
+            source_context: chunkData.sourceContext,
+            start_index: chunkData.startIndex,
+            end_index: chunkData.endIndex,
+            knn_vector: batchVectors[batchIdx],
+            model_version: String(modelVersion || ''),
+            created_at: now,
+            // Add enriched entity fields
+            judiciary: entities.judiciary,
+            parties: entities.parties,
+            dates: entities.dates,
+            jurisdictions: entities.jurisdictions,
+            case_names: entities.case_names,
+            topics: entities.topics,
+            case_numbers: entities.case_numbers,
+            language: entities.language
+          });
+          console.log(`✅ Successfully indexed chunk ${globalIdx + 1}/${chunksWithMetadata.length}`);
+        } catch (chunkError) {
+          console.error(`❌ Failed to index chunk ${globalIdx + 1}/${chunksWithMetadata.length}:`, {
+            chunk_id,
+            error: chunkError
+          });
+          throw chunkError;
+        }
       });
       
-      try {
-        await indexChunk({
-          chunk_id,
-          doc_id: itemId || key,
-          original_file_name: originalFileName,
-          s3_url: s3Url,
-          s3_key: key,
-          text: chunkData.text,
-          page_start: chunkData.startIndex,
-          page_end: chunkData.endIndex,
-          page_number: chunkData.pageNumber,
-          section_title: chunkData.sectionTitle,
-          clause_number: chunkData.clauseNumber,
-          source_context: chunkData.sourceContext,
-          start_index: chunkData.startIndex,
-          end_index: chunkData.endIndex,
-          knn_vector: vectors[i],
-          model_version: String(modelVersion || ''),
-          created_at: now,
-          // Add enriched entity fields
-          judiciary: entities.judiciary,
-          parties: entities.parties,
-          dates: entities.dates,
-          jurisdictions: entities.jurisdictions,
-          case_names: entities.case_names,
-          topics: entities.topics,
-          case_numbers: entities.case_numbers,
-          language: entities.language
-        });
-        console.log(`✅ Successfully indexed chunk ${i + 1}/${chunksWithMetadata.length}`);
-      } catch (chunkError) {
-        console.error(`❌ Failed to index chunk ${i + 1}/${chunksWithMetadata.length}:`, {
-          chunk_id,
-          error: chunkError
-        });
-        throw chunkError;
-      }
-    });
-      
       await Promise.all(indexingPromises);
-      console.log('✅ All chunks indexed successfully');
+      
+      // Memory cleanup after each batch
+      if (i + INDEXING_BATCH_SIZE < chunksWithMetadata.length) {
+        optimizeMemory();
+      }
+    }
+    
+    console.log('✅ All chunks indexed successfully');
       
     } catch (embedError) {
       console.error('❌ Embedding generation failed:', {

@@ -136,8 +136,8 @@ async function getPageCountFromPdf(bucket: string, key: string): Promise<number>
       if (isCorruptedPdfError(parseError)) {
         const errorMsg = parseError?.message || String(parseError);
         console.warn(`⚠️ PDF has corrupted structure: ${errorMsg.substring(0, 200)}`);
-        // Re-throw with clear message
-        throw new Error(`PDF is corrupted: Cannot get page count - ${errorMsg.substring(0, 100)}`);
+        // Re-throw with CORRUPTED_PDF prefix for consistent error handling
+        throw new Error(`CORRUPTED_PDF: Cannot get page count - ${errorMsg.substring(0, 100)}`);
       }
       
       // Re-throw other errors
@@ -149,22 +149,26 @@ async function getPageCountFromPdf(bucket: string, key: string): Promise<number>
     
   } catch (error: any) {
     const errorMsg = error?.message || String(error);
-    console.error('❌ Failed to get page count:', errorMsg);
     
     // Check if this is a corrupted PDF error
     try {
       const { isCorruptedPdfError } = await import('../utils/pdfErrorHandler');
       if (isCorruptedPdfError(error)) {
+        // Log as warning instead of error since this is expected for corrupted PDFs
+        console.warn(`⚠️ Failed to get page count (corrupted PDF): ${errorMsg.substring(0, 200)}`);
         // Return a special error that can be handled gracefully
         throw new Error(`CORRUPTED_PDF: ${errorMsg.substring(0, 200)}`);
       }
     } catch (importError) {
       // If pdfErrorHandler doesn't exist, check error message directly
-      if (errorMsg.includes('corrupted') || errorMsg.includes('bad XRef') || errorMsg.includes('FormatError')) {
+      if (errorMsg.includes('corrupted') || errorMsg.includes('bad XRef') || errorMsg.includes('FormatError') || errorMsg.includes('Illegal character')) {
+        console.warn(`⚠️ Failed to get page count (corrupted PDF): ${errorMsg.substring(0, 200)}`);
         throw new Error(`CORRUPTED_PDF: ${errorMsg.substring(0, 200)}`);
       }
     }
     
+    // For non-corrupted PDF errors, log as error
+    console.error('❌ Failed to get page count:', errorMsg);
     throw error;
   }
 }
@@ -270,9 +274,22 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
     } catch (pageCountError: any) {
       const errorMsg = pageCountError?.message || String(pageCountError);
       
-      // Handle corrupted PDFs gracefully
-      if (errorMsg.includes('CORRUPTED_PDF')) {
+      // Handle corrupted PDFs gracefully - check for both CORRUPTED_PDF prefix and isCorruptedPdfError
+      const { isCorruptedPdfError } = await import('../utils/pdfErrorHandler');
+      const isCorrupted = errorMsg.includes('CORRUPTED_PDF') || 
+                         errorMsg.includes('PDF is corrupted') ||
+                         isCorruptedPdfError(pageCountError);
+      
+      if (isCorrupted) {
         console.warn(`⚠️ PDF is corrupted, marking job as failed: ${key}`);
+        
+        // Extract clean error message
+        let cleanErrorMsg = errorMsg;
+        if (errorMsg.includes('CORRUPTED_PDF:')) {
+          cleanErrorMsg = errorMsg.replace('CORRUPTED_PDF:', '').trim();
+        } else if (errorMsg.includes('PDF is corrupted:')) {
+          cleanErrorMsg = errorMsg.replace('PDF is corrupted:', '').trim();
+        }
         
         // Create a failed job record
         const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
@@ -289,7 +306,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
           failedChunks: 0,
           totalPages: 0,
           pagesPerChunk,
-          errorMessage: `PDF is corrupted: ${errorMsg.replace('CORRUPTED_PDF: ', '')}`,
+          errorMessage: `PDF is corrupted: ${cleanErrorMsg.substring(0, 200)}`,
           contentType,
           fileSizeBytes,
           startedAt: new Date(),
@@ -308,7 +325,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
           jobId,
           totalChunks: 0,
           totalPages: 0,
-          error: `PDF is corrupted: ${errorMsg.replace('CORRUPTED_PDF: ', '')}`
+          error: `PDF is corrupted: ${cleanErrorMsg.substring(0, 200)}`
         };
       }
       

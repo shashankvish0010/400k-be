@@ -32,7 +32,9 @@ export function isCorruptedPdfError(error: any): boolean {
     'pdf.worker',
     'bad',
     'malformed',
-    'stream'
+    'stream',
+    'illegal',
+    'character'
   ];
   
   // Check if error message, stack, or name contains any PDF error indicators
