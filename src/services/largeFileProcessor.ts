@@ -12,6 +12,10 @@ import { indexChunk } from './searchService';
 import { extractEntitiesFromText } from './entityExtractionService';
 import { v4 as uuidv4 } from 'uuid';
 import { optimizeMemory } from '../utils/memoryUtils';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const run = promisify(execFile);
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
@@ -30,6 +34,134 @@ interface ProcessingResult {
   totalChunks: number;
   totalText: string;
   error?: string;
+}
+
+/**
+ * Convert PDF pages to images using ImageMagick
+ * Returns array of image file paths
+ */
+async function convertPdfPagesToImages(pdfPath: string, outputDir: string): Promise<string[]> {
+  try {
+    // Use ImageMagick to convert PDF pages to JPEG images
+    // Format: page-001.jpg, page-002.jpg, etc.
+    const outputPattern = path.join(outputDir, 'page-%03d.jpg');
+    
+    await run('convert', [
+      '-density', '150',      // 150 DPI for good quality without huge files
+      '-quality', '85',       // Good JPEG quality
+      '-strip',               // Remove metadata
+      pdfPath,
+      outputPattern
+    ]);
+    
+    // Find all generated image files
+    const files = await fs.readdir(outputDir);
+    const imageFiles = files
+      .filter(f => f.startsWith('page-') && f.endsWith('.jpg'))
+      .sort()
+      .map(f => path.join(outputDir, f));
+    
+    console.log(`✅ Converted PDF to ${imageFiles.length} images`);
+    return imageFiles;
+  } catch (error: any) {
+    console.error('❌ PDF to image conversion failed:', error);
+    throw new Error(`Failed to convert PDF pages to images: ${error.message}`);
+  }
+}
+
+/**
+ * Fallback: Use GPT-4 vision to extract text from PDF when OCR fails
+ */
+async function extractTextWithGPT4Vision(pdfBuffer: Buffer, chunkIndex: number): Promise<{ text: string; workdir: string | null }> {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), `gpt4-fallback-${uuidv4()}-`));
+  const pdfPath = path.join(tmp, 'chunk.pdf');
+  
+  try {
+    // Write PDF to temp file
+    await fs.writeFile(pdfPath, pdfBuffer);
+    
+    // Convert PDF pages to images
+    const imageFiles = await convertPdfPagesToImages(pdfPath, tmp);
+    
+    if (imageFiles.length === 0) {
+      throw new Error('No images generated from PDF');
+    }
+    
+    console.log(`🤖 Using GPT-4 vision fallback for chunk ${chunkIndex} (${imageFiles.length} pages)`);
+    
+    const pageTexts: string[] = [];
+    
+    // Process each page image with GPT-4 vision
+    for (let i = 0; i < imageFiles.length; i++) {
+      const imagePath = imageFiles[i];
+      const pageNum = i + 1;
+      
+      try {
+        // Read image as base64
+        const imageBuffer = await fs.readFile(imagePath);
+        const base64Image = imageBuffer.toString('base64');
+        
+        // Analyze with GPT-4 vision
+        const analysis = await aiService.analyzeImage({
+          image: base64Image,
+          mimeType: 'image/jpeg',
+          prompt: `Extract all text from this document page. Include:
+1. All readable text content (preserve formatting, line breaks, and structure)
+2. Headers, footers, and page numbers
+3. Tables, lists, and structured data
+4. Any visible metadata or annotations
+
+Provide the text exactly as it appears, maintaining the document structure. If there are multiple columns, preserve the column layout.`,
+          model: 'gpt-4o',
+          temperature: 0.1,
+          maxTokens: 4000
+        });
+        
+        pageTexts.push(`--- Page ${pageNum} ---\n${analysis}`);
+        
+        // Clean up image file immediately to save space
+        await fs.unlink(imagePath);
+        
+        // Small delay to avoid rate limits
+        if (i < imageFiles.length - 1) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+      } catch (pageError: any) {
+        console.warn(`⚠️ GPT-4 vision failed for page ${pageNum} of chunk ${chunkIndex}:`, pageError.message);
+        pageTexts.push(`[Page ${pageNum}: GPT-4 vision extraction failed - ${pageError.message}]`);
+        
+        // Clean up image file even on error
+        try {
+          await fs.unlink(imagePath);
+        } catch (cleanupError) {
+          // Ignore cleanup errors
+        }
+      }
+    }
+    
+    const combinedText = pageTexts.join('\n\n');
+    
+    // Clean up PDF file
+    try {
+      await fs.unlink(pdfPath);
+    } catch (cleanupError) {
+      // Ignore cleanup errors
+    }
+    
+    return {
+      text: combinedText,
+      workdir: tmp
+    };
+    
+  } catch (error: any) {
+    // Cleanup on error
+    try {
+      await fs.rm(tmp, { recursive: true, force: true });
+    } catch (cleanupError) {
+      console.warn('⚠️ Could not cleanup GPT-4 fallback temp directory:', cleanupError);
+    }
+    throw error;
+  }
 }
 
 /**
@@ -152,12 +284,20 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
           ocrResult = await ocrPdfBuffer(chunkBuffer, ocrJobs);
           console.log(`✅ Chunk ${chunkIndex}: ${ocrResult.text.length} chars`);
         } catch (ocrError: any) {
-          console.warn(`⚠️ OCR failed for chunk ${chunkIndex}, using fallback:`, ocrError.message);
-          // Create a fallback result with error message
-          ocrResult = {
-            text: `[OCR failed for chunk ${chunkIndex} due to PDF corruption: ${ocrError.message}]`,
-            workdir: null
-          };
+          console.warn(`⚠️ OCR failed for chunk ${chunkIndex}, trying GPT-4 vision fallback:`, ocrError.message);
+          
+          try {
+            // Use GPT-4 vision as fallback
+            ocrResult = await extractTextWithGPT4Vision(chunkBuffer, chunkIndex);
+            console.log(`✅ Chunk ${chunkIndex} (GPT-4 fallback): ${ocrResult.text.length} chars`);
+          } catch (gpt4Error: any) {
+            console.error(`❌ GPT-4 vision fallback also failed for chunk ${chunkIndex}:`, gpt4Error.message);
+            // Final fallback: create a result with error message
+            ocrResult = {
+              text: `[OCR and GPT-4 vision both failed for chunk ${chunkIndex}. OCR error: ${ocrError.message}. GPT-4 error: ${gpt4Error.message}]`,
+              workdir: null
+            };
+          }
         }
         
         chunkResults.push({
