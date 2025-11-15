@@ -1013,27 +1013,85 @@ export class IngestionWorker {
     try {
       const chunkTexts = chunksWithMetadata.map(c => c.text);
       
-      // Process embeddings in batches of 10 to reduce memory pressure
-      const EMBEDDING_BATCH_SIZE = 10;
+      // text-embedding-3-small has a max of 8192 tokens per request
+      // Use batch size of 3-5 to stay well under the limit (~4 chars per token)
+      const MAX_TOKENS_PER_REQUEST = 8192;
+      const ESTIMATED_CHARS_PER_TOKEN = 4;
+      const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.6; // 60% safety
+      
+      // Calculate adaptive batch size
+      const avgChunkSize = chunkTexts.length > 0 ? 
+        chunkTexts.reduce((sum, t) => sum + t.length, 0) / chunkTexts.length : 2000;
+      const maxBatchBySize = Math.max(1, Math.floor(MAX_CHARS_PER_BATCH / avgChunkSize));
+      const EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize); // Conservative batch size
+      
       const vectors: number[][] = [];
       let modelVersion: string | undefined;
+      
+      console.log(`📊 Embedding configuration: batch=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}, maxBatchChars=${Math.round(MAX_CHARS_PER_BATCH)}`);
       
       for (let i = 0; i < chunkTexts.length; i += EMBEDDING_BATCH_SIZE) {
         const batch = chunkTexts.slice(i, i + EMBEDDING_BATCH_SIZE);
         console.log(`🔄 Generating embeddings batch ${Math.floor(i / EMBEDDING_BATCH_SIZE) + 1}/${Math.ceil(chunkTexts.length / EMBEDDING_BATCH_SIZE)} (${batch.length} chunks)`);
         
-        const embedRes = await aiService.embed(batch);
-        const batchVectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
-        vectors.push(...batchVectors);
-        
-        if (!modelVersion) {
-          modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+        try {
+          // Validate batch size before embedding
+          const batchTokens = Math.ceil(batch.reduce((sum, t) => sum + t.length, 0) / ESTIMATED_CHARS_PER_TOKEN);
+          if (batchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
+            console.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST}), processing individually...`);
+            for (const text of batch) {
+              const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
+              if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.9) {
+                console.warn(`⚠️ Single chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
+                vectors.push(new Array(1536).fill(0));
+              } else {
+                const embedRes = await aiService.embed([text]);
+                const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
+                vectors.push(vector);
+                if (!modelVersion) {
+                  modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+                }
+              }
+            }
+          } else {
+            const embedRes = await aiService.embed(batch);
+            const batchVectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
+            vectors.push(...batchVectors);
+            
+            if (!modelVersion) {
+              modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+            }
+          }
+        } catch (batchError: any) {
+          const errorMsg = String(batchError?.message || batchError);
+          if (errorMsg.includes('max_tokens') || errorMsg.includes('token length') || errorMsg.includes('context length')) {
+            console.warn(`⚠️ Batch exceeded token limit, processing individually...`);
+            for (const text of batch) {
+              try {
+                const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
+                if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.9) {
+                  console.warn(`⚠️ Chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
+                  vectors.push(new Array(1536).fill(0));
+                } else {
+                  const embedRes = await aiService.embed([text]);
+                  const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
+                  vectors.push(vector);
+                  if (!modelVersion) {
+                    modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+                  }
+                }
+              } catch (chunkError) {
+                console.warn(`⚠️ Failed to embed chunk, using zero vector`);
+                vectors.push(new Array(1536).fill(0));
+              }
+            }
+          } else {
+            throw batchError;
+          }
         }
         
         // Memory cleanup after each batch
-        if (i + EMBEDDING_BATCH_SIZE < chunkTexts.length) {
-          optimizeMemory();
-        }
+        optimizeMemory();
       }
       
       console.log(`🔢 Generated ${vectors.length} embeddings:`, {
