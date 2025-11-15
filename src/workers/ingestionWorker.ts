@@ -1014,10 +1014,12 @@ export class IngestionWorker {
       const chunkTexts = chunksWithMetadata.map(c => c.text);
       
       // text-embedding-3-small has a max of 8192 tokens per request
-      // Use batch size of 3-5 to stay well under the limit (~4 chars per token)
+      // Some text can tokenize very densely (1-2 chars per token with numbers/special chars)
+      // Example: 9290 chars = 9118 tokens (1.02 chars/token) - way denser than expected!
       const MAX_TOKENS_PER_REQUEST = 8192;
-      const ESTIMATED_CHARS_PER_TOKEN = 4;
-      const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.6; // 60% safety
+      const ESTIMATED_CHARS_PER_TOKEN = 2; // Very conservative: 2 chars per token (worst case)
+      const MAX_CHARS_PER_CHUNK = 5000; // Hard limit: ~2500 tokens max per chunk (safety margin)
+      const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.4; // 40% safety margin
       
       // Calculate adaptive batch size
       const avgChunkSize = chunkTexts.length > 0 ? 
@@ -1035,21 +1037,54 @@ export class IngestionWorker {
         console.log(`🔄 Generating embeddings batch ${Math.floor(i / EMBEDDING_BATCH_SIZE) + 1}/${Math.ceil(chunkTexts.length / EMBEDDING_BATCH_SIZE)} (${batch.length} chunks)`);
         
         try {
+          // First check: ensure no individual chunk exceeds character limit
+          const oversizedChunks = batch.filter(t => t.length > MAX_CHARS_PER_CHUNK);
+          if (oversizedChunks.length > 0) {
+            console.warn(`⚠️ Found ${oversizedChunks.length} chunks exceeding ${MAX_CHARS_PER_CHUNK} chars, processing individually...`);
+            // Process individually to handle oversized chunks
+            for (const text of batch) {
+              if (text.length > MAX_CHARS_PER_CHUNK) {
+                console.warn(`⚠️ Chunk exceeds character limit (${text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
+                vectors.push(new Array(1536).fill(0));
+              } else {
+                const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
+                if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
+                  console.warn(`⚠️ Chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
+                  vectors.push(new Array(1536).fill(0));
+                } else {
+                  const embedRes = await aiService.embed([text]);
+                  const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
+                  vectors.push(vector);
+                  if (!modelVersion) {
+                    modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+                  }
+                }
+              }
+            }
+            continue;
+          }
+          
           // Validate batch size before embedding
           const batchTokens = Math.ceil(batch.reduce((sum, t) => sum + t.length, 0) / ESTIMATED_CHARS_PER_TOKEN);
           if (batchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
             console.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST}), processing individually...`);
             for (const text of batch) {
-              const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
-              if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.9) {
-                console.warn(`⚠️ Single chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
+              // Check character limit first (more reliable than token estimation)
+              if (text.length > MAX_CHARS_PER_CHUNK) {
+                console.warn(`⚠️ Single chunk exceeds character limit (${text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
                 vectors.push(new Array(1536).fill(0));
               } else {
-                const embedRes = await aiService.embed([text]);
-                const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
-                vectors.push(vector);
-                if (!modelVersion) {
-                  modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+                const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
+                if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
+                  console.warn(`⚠️ Single chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
+                  vectors.push(new Array(1536).fill(0));
+                } else {
+                  const embedRes = await aiService.embed([text]);
+                  const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
+                  vectors.push(vector);
+                  if (!modelVersion) {
+                    modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+                  }
                 }
               }
             }
@@ -1068,16 +1103,22 @@ export class IngestionWorker {
             console.warn(`⚠️ Batch exceeded token limit, processing individually...`);
             for (const text of batch) {
               try {
-                const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
-                if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.9) {
-                  console.warn(`⚠️ Chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
+                // Check character limit first (more reliable than token estimation)
+                if (text.length > MAX_CHARS_PER_CHUNK) {
+                  console.warn(`⚠️ Chunk exceeds character limit (${text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
                   vectors.push(new Array(1536).fill(0));
                 } else {
-                  const embedRes = await aiService.embed([text]);
-                  const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
-                  vectors.push(vector);
-                  if (!modelVersion) {
-                    modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+                  const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
+                  if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
+                    console.warn(`⚠️ Chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
+                    vectors.push(new Array(1536).fill(0));
+                  } else {
+                    const embedRes = await aiService.embed([text]);
+                    const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
+                    vectors.push(vector);
+                    if (!modelVersion) {
+                      modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+                    }
                   }
                 }
               } catch (chunkError) {

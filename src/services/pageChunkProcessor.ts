@@ -521,11 +521,12 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     console.log(`🧠 Generating embeddings for chunk ${chunkIndex} (${textChunks.length} chunks)...`);
     
     // text-embedding-3-small has a max of 8192 tokens per request
-    // Estimate: ~4 characters per token, so ~30k characters max per batch
-    // Use aggressive conservative batching to stay well under the limit
+    // Some text can tokenize very densely (1-2 chars per token with numbers/special chars)
+    // Example: 9290 chars = 9118 tokens (1.02 chars/token) - way denser than expected!
     const MAX_TOKENS_PER_REQUEST = 8192; // text-embedding-3-small limit
-    const ESTIMATED_CHARS_PER_TOKEN = 4;
-    const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.6; // 60% safety margin
+    const ESTIMATED_CHARS_PER_TOKEN = 2; // Very conservative: 2 chars per token (worst case)
+    const MAX_CHARS_PER_CHUNK = 5000; // Hard limit: ~2500 tokens max per chunk (safety margin)
+    const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.4; // 40% safety margin
     
     // Adaptive batch size based on memory usage and chunk sizes
     const currentMemMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
@@ -571,6 +572,41 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       
       console.log(`📦 Processing embedding batch ${i}-${batchEnd} (Memory: ${batchMemMB}MB)`);
       
+      // First check: ensure no individual chunk exceeds character limit
+      const oversizedChunks = batch.filter(c => c.text.length > MAX_CHARS_PER_CHUNK);
+      if (oversizedChunks.length > 0) {
+        console.warn(`⚠️ Found ${oversizedChunks.length} chunks exceeding ${MAX_CHARS_PER_CHUNK} chars, processing individually...`);
+        // Process individually to handle oversized chunks
+        for (const singleChunk of batch) {
+          try {
+            if (singleChunk.text.length > MAX_CHARS_PER_CHUNK) {
+              console.warn(`⚠️ Chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
+              const zeroVector = new Array(1536).fill(0);
+              allVectors.push(zeroVector);
+              continue;
+            }
+            const chunkTokens = Math.ceil(singleChunk.text.length / ESTIMATED_CHARS_PER_TOKEN);
+            if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
+              console.warn(`⚠️ Single chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
+              const zeroVector = new Array(1536).fill(0);
+              allVectors.push(zeroVector);
+              continue;
+            }
+            const embedRes = await aiService.embed([singleChunk.text]);
+            const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
+            if (!modelVersion) {
+              modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+            }
+            allVectors.push(vector);
+          } catch (embedError: any) {
+            console.error(`❌ Failed to embed chunk: ${embedError?.message?.substring(0, 100)}`);
+            const zeroVector = new Array(1536).fill(0);
+            allVectors.push(zeroVector);
+          }
+        }
+        continue;
+      }
+      
       // Check if batch exceeds token limit by character count
       const batchChars = batch.reduce((sum, c) => sum + c.text.length, 0);
       const batchTokens = Math.ceil(batchChars / ESTIMATED_CHARS_PER_TOKEN);
@@ -580,10 +616,9 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         console.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST} tokens, ${batchChars} chars), processing ${batch.length} chunks individually...`);
         for (const singleChunk of batch) {
           try {
-            // Check individual chunk size first
-            const chunkTokens = Math.ceil(singleChunk.text.length / ESTIMATED_CHARS_PER_TOKEN);
-            if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.9) {
-              console.warn(`⚠️ Single chunk exceeds token limit (${chunkTokens}/${MAX_TOKENS_PER_REQUEST} tokens), skipping embedding and using zero vector`);
+            // Check character limit first (more reliable than token estimation)
+            if (singleChunk.text.length > MAX_CHARS_PER_CHUNK) {
+              console.warn(`⚠️ Single chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
               // Create a zero vector as placeholder
               const zeroVector = new Array(1536).fill(0);
               const chunk_id = uuidv4();
@@ -678,9 +713,16 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           // Process individually instead
           for (const singleChunk of batch) {
             try {
+              // Check character limit first
+              if (singleChunk.text.length > MAX_CHARS_PER_CHUNK) {
+                console.warn(`⚠️ Single chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
+                const zeroVector = new Array(1536).fill(0);
+                allVectors.push(zeroVector);
+                continue;
+              }
               const chunkTokens = Math.ceil(singleChunk.text.length / ESTIMATED_CHARS_PER_TOKEN);
-              if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.9) {
-                console.warn(`⚠️ Single chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
+              if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
+                console.warn(`⚠️ Single chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
                 const zeroVector = new Array(1536).fill(0);
                 allVectors.push(zeroVector);
                 continue;
