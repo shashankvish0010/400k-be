@@ -222,8 +222,18 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
     
     // Step 7: Generate embeddings and index
     
-    // Process embeddings in batches to avoid memory issues
-    const EMBEDDING_BATCH_SIZE = 10;
+    // text-embedding-3-small has a max of 8192 tokens per request
+    const MAX_TOKENS_PER_REQUEST = 8192;
+    const ESTIMATED_CHARS_PER_TOKEN = 4;
+    const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.6; // 60% safety
+    
+    // Calculate adaptive batch size
+    const avgChunkSize = textChunks.length > 0 ? 
+      textChunks.reduce((sum, c) => sum + c.text.length, 0) / textChunks.length : 2000;
+    const maxBatchBySize = Math.max(1, Math.floor(MAX_CHARS_PER_BATCH / avgChunkSize));
+    const EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize); // Conservative batch size
+    
+    console.log(`📊 Embedding config: batch=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}`);
     let indexedCount = 0;
     
     for (let i = 0; i < textChunks.length; i += EMBEDDING_BATCH_SIZE) {
@@ -233,6 +243,63 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
       try {
         // Generate embeddings for this batch
         const batchTexts = batch.map(c => c.text);
+        
+        // Validate batch size before embedding
+        const batchTokens = Math.ceil(batchTexts.reduce((sum, t) => sum + t.length, 0) / ESTIMATED_CHARS_PER_TOKEN);
+        if (batchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
+          console.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST}), processing individually...`);
+          // Process chunks individually
+          const vectors = [];
+          let modelVersion: string | undefined;
+          for (const text of batchTexts) {
+            const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
+            if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.9) {
+              console.warn(`⚠️ Single chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
+              vectors.push(new Array(1536).fill(0));
+            } else {
+              const embedRes = await aiService.embed([text]);
+              const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
+              vectors.push(vector);
+              if (!modelVersion) {
+                modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+              }
+            }
+          }
+          
+          // Get S3 download URL
+          const { getS3DownloadUrl } = await import('./s3Service');
+          const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
+          
+          // Index each chunk
+          const now = new Date().toISOString();
+          for (let j = 0; j < batch.length; j++) {
+            const chunkData = batch[j];
+            const chunk_id = uuidv4();
+            
+            await indexChunk({
+              chunk_id,
+              doc_id: itemId || key,
+              s3_url: s3Url,
+              s3_key: key,
+              text: chunkData.text,
+              page_start: chunkData.startIndex,
+              page_end: chunkData.endIndex,
+              page_number: chunkData.pageNumber,
+              section_title: chunkData.sectionTitle,
+              clause_number: chunkData.clauseNumber,
+              source_context: chunkData.sourceContext,
+              start_index: chunkData.startIndex,
+              end_index: chunkData.endIndex,
+              knn_vector: vectors[j],
+              model_version: String(modelVersion || ''),
+              created_at: now,
+            });
+            
+            indexedCount++;
+          }
+          continue;
+        }
+        
         const embedRes = await aiService.embed(batchTexts);
         const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
         const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
