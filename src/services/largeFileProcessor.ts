@@ -279,19 +279,58 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
         const chunkBuffer = await fs.readFile(chunkPath);
         
         // Perform OCR on this chunk (single-threaded, low RAM)
+        // For image-based PDFs, skip OCR and use GPT-4 vision directly
         let ocrResult;
         try {
           ocrResult = await ocrPdfBuffer(chunkBuffer, ocrJobs);
           console.log(`✅ Chunk ${chunkIndex}: ${ocrResult.text.length} chars`);
         } catch (ocrError: any) {
-          console.warn(`⚠️ OCR failed for chunk ${chunkIndex}, trying GPT-4 vision fallback:`, ocrError.message);
+          const errorMsg = String(ocrError.message || ocrError || '').toLowerCase();
+          const errorStack = String(ocrError.stack || '').toLowerCase();
+          const errorString = String(ocrError || '').toLowerCase();
+          
+          // Check error object properties (e.g., bufferSize indicates image processing issue)
+          const hasBufferSize = ocrError.bufferSize !== undefined;
+          const errorJson = JSON.stringify(ocrError).toLowerCase();
+          
+          // Check if this is an image-related OCR error
+          const imageErrorIndicators = [
+            'pixreadstreamjpeg',
+            'pixreadstream',
+            'pixread',
+            'image file',
+            'cannot be read',
+            'bad data',
+            'read error',
+            'image too small',
+            'tesseract.js ocr failed',
+            'buffersize',
+            'scanline',
+            'jpeg',
+            'no pix returned',
+            'pix not read'
+          ];
+          
+          const isImageError = hasBufferSize || 
+            imageErrorIndicators.some(indicator => 
+              errorMsg.includes(indicator) || 
+              errorStack.includes(indicator) || 
+              errorString.includes(indicator) ||
+              errorJson.includes(indicator)
+            );
+          
+          if (isImageError) {
+            console.log(`🖼️ Chunk ${chunkIndex} appears to be image-based (OCR error detected), skipping OCR and using GPT-4 vision directly`);
+          } else {
+            console.warn(`⚠️ OCR failed for chunk ${chunkIndex}, trying GPT-4 vision fallback:`, ocrError.message);
+          }
           
           try {
-            // Use GPT-4 vision as fallback
+            // Use GPT-4 vision for image-based PDFs or as fallback
             ocrResult = await extractTextWithGPT4Vision(chunkBuffer, chunkIndex);
-            console.log(`✅ Chunk ${chunkIndex} (GPT-4 fallback): ${ocrResult.text.length} chars`);
+            console.log(`✅ Chunk ${chunkIndex} (GPT-4 vision): ${ocrResult.text.length} chars`);
           } catch (gpt4Error: any) {
-            console.error(`❌ GPT-4 vision fallback also failed for chunk ${chunkIndex}:`, gpt4Error.message);
+            console.error(`❌ GPT-4 vision also failed for chunk ${chunkIndex}:`, gpt4Error.message);
             // Final fallback: create a result with error message
             ocrResult = {
               text: `[OCR and GPT-4 vision both failed for chunk ${chunkIndex}. OCR error: ${ocrError.message}. GPT-4 error: ${gpt4Error.message}]`,
