@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import multer from 'multer';
-import { uploadBufferToS3, uploadStreamToS3, getS3DownloadUrl, generateS3Url, s3Client, s3ObjectExists } from '../services/s3Service';
+import { uploadBufferToS3, uploadStreamToS3, getS3DownloadUrl, getPresignedGetUrl, generateS3Url, s3Client, s3ObjectExists } from '../services/s3Service';
 import { AppDataSource } from '../Database/config/database';
 import { UploadBatch } from '../Database/models/UploadBatch';
 import { UploadItem } from '../Database/models/UploadItem';
@@ -557,6 +557,39 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to generate download URL', 
+      error: error?.message 
+    });
+  }
+});
+
+// Preview URL endpoint - generates URL without Content-Disposition header for in-browser viewing
+router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
+  try {
+    const { s3Key, expiresIn = 3600 } = req.body;
+    
+    if (!s3Key) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'S3 key is required' 
+      });
+    }
+
+    // Generate presigned URL without download disposition (for preview)
+    const previewUrl = await getPresignedGetUrl(s3Key, expiresIn);
+
+    return res.json({
+      success: true,
+      data: {
+        previewUrl,
+        s3Key,
+        expiresIn
+      }
+    });
+  } catch (error: any) {
+    console.error('Generate preview URL error:', error);
+    return res.status(500).json({ 
+      success: false, 
+      message: 'Failed to generate preview URL', 
       error: error?.message 
     });
   }

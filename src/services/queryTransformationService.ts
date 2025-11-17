@@ -133,7 +133,8 @@ Respond with a JSON object in this exact format:
   "filters": {
     "must_have_full_text": true or false,
     "languages": ["en", "ko"] or null,
-    "doc_types": ["case_law", "order"] or null
+    "doc_types": ["case_law", "order"] or null,
+    "file_extensions": ["jpg", "png", "pdf"] or null
   } or null,
   "similar_to_doc_id": "DOC_123" or null,
   "limit": 30,
@@ -148,7 +149,10 @@ Extract:
 - countries: full country names (e.g., "India", "South Korea")
 - topics: legal topics (e.g., "data privacy", "wrongful termination")
 - date_range: extract years mentioned (e.g., "cases from 2010 to 2025")
-- filters: extract language, doc_type requirements if mentioned
+- filters: extract language, doc_type, and file_extensions requirements if mentioned
+  * file_extensions: If user asks for "images", "pictures", "photos", "jpg", "png", etc., add ["jpg", "jpeg", "png", "gif", "webp", "tiff", "tif"]
+  * If user asks for "pdfs", "documents", "pdf files", add ["pdf"]
+  * If user asks for "word docs", "docx", add ["doc", "docx"]
 - similar_to_doc_id: for SIMILAR_CASES intent, extract document ID if mentioned
 - limit: extract number if user specifies (e.g., "show me 20 cases")
 - doc_refs: will be extracted from context separately
@@ -175,6 +179,7 @@ Analyze this query and extract the structured information.`;
       const jsonMatch = response.text.match(/\{[\s\S]*\}/);
       if (jsonMatch) {
         llmResult = JSON.parse(jsonMatch[0]);
+        console.log('🔍 LLM Result:', JSON.stringify(llmResult, null, 2));
       } else {
         throw new Error('No JSON found in response');
       }
@@ -236,9 +241,10 @@ Analyze this query and extract the structured information.`;
         must_have_full_text: llmResult.filters.must_have_full_text || false,
         languages: llmResult.filters.languages || undefined,
         doc_types: llmResult.filters.doc_types || undefined,
+        file_extensions: llmResult.filters.file_extensions || undefined,
       };
       // Remove filters if all fields are empty
-      if (!querySpec.filters.must_have_full_text && !querySpec.filters.languages && !querySpec.filters.doc_types) {
+      if (!querySpec.filters.must_have_full_text && !querySpec.filters.languages && !querySpec.filters.doc_types && !querySpec.filters.file_extensions) {
         delete querySpec.filters;
       }
     }

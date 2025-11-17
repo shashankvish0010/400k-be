@@ -30,6 +30,7 @@ export interface QuerySpec {
     must_have_full_text?: boolean;
     languages?: string[]; // e.g., ["en", "ko"]
     doc_types?: string[]; // e.g., ["case_law", "order", "pleading"]
+    file_extensions?: string[]; // e.g., ["jpg", "png", "pdf"] - for filtering by file type
   };
   similar_to_doc_id?: string | null; // For SIMILAR_CASES intent
   limit?: number; // Result limit (default: 30)

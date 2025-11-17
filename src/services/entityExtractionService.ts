@@ -66,13 +66,20 @@ Be concise - extract only clear, unambiguous entities.`;
   const userPrompt = `Extract legal entities from this text:\n\n${textToAnalyze}`;
 
   try {
-    const response = await aiService.chat([
+    // Add timeout wrapper for entity extraction (30 seconds max)
+    const timeoutPromise = new Promise((_, reject) => {
+      setTimeout(() => reject(new Error('Entity extraction timeout')), 30000);
+    });
+
+    const extractionPromise = aiService.chat([
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt }
     ], {
       model: 'gpt-4o-mini', // Fast model for entity extraction
       temperature: 0.1,     // Low temperature for consistent extraction
     });
+
+    const response = await Promise.race([extractionPromise, timeoutPromise]) as any;
 
     // Parse JSON response
     let entities: ExtractedEntities = {};
@@ -107,9 +114,18 @@ Be concise - extract only clear, unambiguous entities.`;
     if (entities.language && entities.language.length > 0) cleaned.language = entities.language;
 
     return cleaned;
-  } catch (error) {
-    console.error('❌ Entity extraction failed:', error);
-    // Fallback to pattern-based extraction
+  } catch (error: any) {
+    // Check if it's a timeout or network error
+    const isTimeout = error?.message?.includes('timeout') || 
+                     error?.code === 'UND_ERR_HEADERS_TIMEOUT' ||
+                     error?.cause?.code === 'UND_ERR_HEADERS_TIMEOUT';
+    
+    if (isTimeout) {
+      console.warn('⚠️ Entity extraction timed out, using fallback pattern-based extraction');
+    } else {
+      console.warn('⚠️ Entity extraction failed, using fallback:', error?.message || error);
+    }
+    // Fallback to pattern-based extraction (non-blocking)
     return await extractEntitiesFallback(text);
   }
 }

@@ -493,7 +493,8 @@ export async function searchChunksByText(
     body: JSON.stringify(body)
   });
 
-  return response.hits.hits.map((hit: any) => ({
+  // Filter by file extension if specified in QuerySpec
+  let results = response.hits.hits.map((hit: any) => ({
     chunk_id: hit._source.chunk_id,
     doc_id: hit._source.doc_id,
     tenant_id: hit._source.tenant_id,
@@ -523,6 +524,19 @@ export async function searchChunksByText(
     language: hit._source.language,
     ...(options.includeMetadata && { metadata: hit._source })
   }));
+
+  // Apply file extension filter if specified
+  if (options.querySpec?.filters?.file_extensions && options.querySpec.filters.file_extensions.length > 0) {
+    const allowedExtensions = options.querySpec.filters.file_extensions.map(ext => ext.toLowerCase());
+    results = results.filter((result: any) => {
+      if (!result.original_file_name) return false;
+      const fileName = result.original_file_name.toLowerCase();
+      const fileExtension = fileName.split('.').pop()?.toLowerCase();
+      return fileExtension && allowedExtensions.includes(fileExtension);
+    });
+  }
+
+  return results;
 }
 
 // Hybrid search combining vector and text search
@@ -577,7 +591,8 @@ export async function searchChunksHybrid(
       body: JSON.stringify(body)
     });
 
-  return response.hits.hits.map((hit: any) => ({
+  // Filter by file extension if specified in QuerySpec
+  let results = response.hits.hits.map((hit: any) => ({
     chunk_id: hit._source.chunk_id,
     doc_id: hit._source.doc_id,
     tenant_id: hit._source.tenant_id,
@@ -607,6 +622,19 @@ export async function searchChunksHybrid(
     language: hit._source.language,
     ...(options.includeMetadata && { metadata: hit._source })
   }));
+
+  // Apply file extension filter if specified
+  if (options.querySpec?.filters?.file_extensions && options.querySpec.filters.file_extensions.length > 0) {
+    const allowedExtensions = options.querySpec.filters.file_extensions.map(ext => ext.toLowerCase());
+    results = results.filter((result: any) => {
+      if (!result.original_file_name) return false;
+      const fileName = result.original_file_name.toLowerCase();
+      const fileExtension = fileName.split('.').pop()?.toLowerCase();
+      return fileExtension && allowedExtensions.includes(fileExtension);
+    });
+  }
+
+  return results;
   } catch (error: any) {
     if (error.message?.includes('not knn_vector type')) {
       console.log('🔧 Vector field mapping issue detected in hybrid search, falling back to text-only...');

@@ -504,18 +504,25 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     console.log(`📦 Created ${textChunks.length} text chunks for page chunk ${chunkIndex}`);
     
     // Step 6: Extract entities from the full text (enrich before embedding)
+    // Use non-blocking approach - continue even if entity extraction fails
     console.log(`🔍 Extracting entities for chunk ${chunkIndex}...`);
-    const entities = await extractEntitiesFromText(text);
-    console.log(`✅ Extracted entities for chunk ${chunkIndex}:`, {
-      judiciary: entities.judiciary?.length || 0,
-      parties: entities.parties?.length || 0,
-      dates: entities.dates?.length || 0,
-      jurisdictions: entities.jurisdictions?.length || 0,
-      case_names: entities.case_names?.length || 0,
-      topics: entities.topics?.length || 0,
-      case_numbers: entities.case_numbers?.length || 0,
-      language: entities.language || []
-    });
+    let entities;
+    try {
+      entities = await extractEntitiesFromText(text);
+      console.log(`✅ Extracted entities for chunk ${chunkIndex}:`, {
+        judiciary: entities.judiciary?.length || 0,
+        parties: entities.parties?.length || 0,
+        dates: entities.dates?.length || 0,
+        jurisdictions: entities.jurisdictions?.length || 0,
+        case_names: entities.case_names?.length || 0,
+        topics: entities.topics?.length || 0,
+        case_numbers: entities.case_numbers?.length || 0,
+        language: entities.language || []
+      });
+    } catch (entityError: any) {
+      console.warn(`⚠️ Entity extraction failed for chunk ${chunkIndex}, continuing without entities:`, entityError?.message || entityError);
+      entities = {}; // Continue with empty entities
+    }
     
     // Step 7: Generate embeddings in batches to avoid token limit
     console.log(`🧠 Generating embeddings for chunk ${chunkIndex} (${textChunks.length} chunks)...`);
