@@ -278,74 +278,64 @@ async function extractJson(buffer: Buffer): Promise<ExtractResult> {
 }
 
 
-// For image OCR, keep a simple Tesseract.js function
-// This function ALWAYS attempts OCR - never falls back to binary decoding
-async function extractWithTesseract(buffer: Buffer, contentType?: string): Promise<ExtractResult> {
+// For image text extraction, use GPT-4o vision model instead of OCR
+// This function uses GPT vision to extract text from images
+async function extractWithGPTVision(buffer: Buffer, contentType?: string): Promise<ExtractResult> {
   try {
-    console.log('🤖 Starting Tesseract.js OCR extraction for images...');
+    console.log('🤖 Starting GPT-4o vision extraction for images...');
     console.log(`📊 Image buffer size: ${buffer.length} bytes, content type: ${contentType || 'unknown'}`);
     
-    // Check if it's an image format that Tesseract can handle
-    // Tesseract.js supports: PNG, JPEG, GIF, BMP, TIFF, WebP
-    const supportedImageTypes = [
-      'image/png', 
-      'image/jpeg', 
-      'image/jpg', 
-      'image/gif', 
-      'image/bmp', 
-      'image/tiff',
-      'image/tif',
-      'image/webp'
-    ];
+    // Import aiService
+    const aiService = (await import('./aiService')).default;
     
-    if (contentType && !supportedImageTypes.includes(contentType.toLowerCase())) {
-      console.log(`⚠️ Content type "${contentType}" not in supported list, but attempting OCR anyway...`);
-      // Continue anyway - Tesseract might still be able to process it
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { createWorker } = require('tesseract.js');
+    // Convert buffer to base64
+    const base64Image = buffer.toString('base64');
     
-    console.log('🔧 Creating Tesseract worker...');
-    const worker = await createWorker('eng', 1, {
-      logger: (m: any) => {
-        if (m.status === 'recognizing text') {
-          console.log(`🔄 OCR Progress: ${Math.round(m.progress * 100)}%`);
-        } else if (m.status === 'loading tesseract core') {
-          console.log('📦 Loading Tesseract core...');
-        } else if (m.status === 'initializing tesseract') {
-          console.log('🔧 Initializing Tesseract...');
-        }
-      }
-    });
+    // Determine mime type from contentType or default to jpeg
+    const mimeType = contentType || 'image/jpeg';
+    
+    // Use GPT-4o vision to extract text from the image
+    const prompt = `Extract all text from this image. Include:
+1. All readable text content (preserve formatting, line breaks, and structure)
+2. Headers, footers, and page numbers if present
+3. Tables, lists, and structured data
+4. Any visible metadata or annotations
 
-    console.log('🔍 Running OCR recognition...');
+Provide the text exactly as it appears, maintaining the document structure. If there are multiple columns, preserve the column layout. If the image contains no text, respond with an empty string.`;
+
+    console.log('🔍 Analyzing image with GPT-4o vision...');
     const startTime = Date.now();
-    const { data: { text } } = await worker.recognize(buffer);
+    
+    const extractedText = await aiService.analyzeImage({
+      image: base64Image,
+      mimeType: mimeType,
+      prompt: prompt,
+      model: 'gpt-4o',
+      temperature: 0.1,
+      maxTokens: 4000
+    });
+    
     const processingTime = Date.now() - startTime;
 
-    console.log('🧹 Terminating Tesseract worker...');
-    await worker.terminate();
-
-    // Optimize memory after Tesseract processing
+    // Optimize memory after processing
     optimizeMemory();
 
-    const words = text.trim().split(/\s+/).filter((word: string) => word.length > 0);
+    const words = extractedText.trim().split(/\s+/).filter((word: string) => word.length > 0);
     
-    console.log('✅ Tesseract.js OCR completed:', {
-      textLength: text.length,
+    console.log('✅ GPT-4o vision extraction completed:', {
+      textLength: extractedText.length,
       wordCount: words.length,
       processingTimeMs: processingTime,
-      textPreview: text.substring(0, 200) + (text.length > 200 ? '...' : '')
+      textPreview: extractedText.substring(0, 200) + (extractedText.length > 200 ? '...' : '')
     });
 
     return {
-      text: text.trim(),
-      extractionMethod: 'ocr',
+      text: extractedText.trim(),
+      extractionMethod: 'ocr', // Keep 'ocr' for compatibility, though it's actually vision
       wordCount: words.length
     };
   } catch (error: any) {
-    console.error('❌ Tesseract.js OCR failed:', {
+    console.error('❌ GPT-4o vision extraction failed:', {
       error: error.message,
       stack: error.stack,
       bufferSize: buffer.length
@@ -428,17 +418,17 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
     return extractJson(buffer);
   }
 
-  // Images via Tesseract.js OCR - ALWAYS use OCR, never fall back to UTF-8
+  // Images via GPT-4o vision - ALWAYS use vision model, never fall back to UTF-8
   if (type.startsWith('image/') || ['png', 'jpg', 'jpeg', 'jpe', 'tiff', 'tif', 'bmp', 'gif', 'webp'].includes(ext)) {
-    console.log('🖼️ Processing image file with OCR (required for all images)');
-    const r = await extractWithTesseract(buffer, contentType);
+    console.log('🖼️ Processing image file with GPT-4o vision (required for all images)');
+    const r = await extractWithGPTVision(buffer, contentType);
     if (r.text && r.text.trim().length > 0) {
-      console.log('✅ Image OCR successful:', r.text.length, 'characters extracted');
+      console.log('✅ Image vision extraction successful:', r.text.length, 'characters extracted');
       return r;
     } else {
-      // OCR returned empty text - this is acceptable (image might have no text)
+      // Vision returned empty text - this is acceptable (image might have no text)
       // But we should NOT fall back to UTF-8 which would give gibberish
-      console.log('⚠️ Image OCR completed but returned no text (image may contain no readable text)');
+      console.log('⚠️ Image vision extraction completed but returned no text (image may contain no readable text)');
       return { text: '', extractionMethod: 'ocr', wordCount: 0 };
     }
   }
