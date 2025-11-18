@@ -8,6 +8,9 @@ import { authenticateToken } from '../middleware/auth';
 import { v4 as uuidv4 } from 'uuid';
 import { enqueueIngest } from '../services/sqsService';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
+import path from 'path';
+import os from 'os';
+import fs from 'fs/promises';
 import { 
   searchChunksByVector, 
   searchChunksByText, 
@@ -574,7 +577,95 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
       });
     }
 
-    // Generate presigned URL without download disposition (for preview)
+    // Check if file is a TIF/TIFF image - these need conversion for browser preview
+    const fileExtension = s3Key.split('.').pop()?.toLowerCase() || '';
+    const isTiffImage = ['tif', 'tiff'].includes(fileExtension);
+
+    if (isTiffImage) {
+      // For TIF files, convert to JPEG and return as data URL
+      try {
+        // Download the TIF file from S3
+        const bucketName = process.env.AWS_S3_BUCKET || process.env.S3_BUCKET || 'lawfirm-docs';
+        const getObjectCommand = new GetObjectCommand({
+          Bucket: bucketName,
+          Key: s3Key
+        });
+        
+        const s3Response = await s3Client.send(getObjectCommand);
+        if (!s3Response.Body) {
+          throw new Error('Failed to download file from S3');
+        }
+
+        // Convert stream to buffer
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of s3Response.Body as any) {
+          chunks.push(chunk);
+        }
+        const imageBuffer = Buffer.concat(chunks);
+
+        // Convert TIF to JPEG using sharp (preferred) or fallback to ImageMagick
+        const sharp = await import('sharp').catch(() => null);
+        
+        let jpegBuffer: Buffer;
+        if (sharp && sharp.default) {
+          // Use sharp to convert buffer directly (preferred method)
+          console.log('🔄 Converting TIF to JPEG using sharp for preview...');
+          jpegBuffer = await sharp.default(imageBuffer)
+            .jpeg({ quality: 85, mozjpeg: true })
+            .toBuffer();
+          console.log('✅ TIF converted to JPEG successfully');
+        } else {
+          // Fallback: use ImageMagick via temp file
+          console.log('⚠️ Sharp not available, using ImageMagick fallback...');
+          const tempInputPath = path.join(os.tmpdir(), `tif-input-${uuidv4()}.tmp`);
+          const tempOutputPath = path.join(os.tmpdir(), `preview-${uuidv4()}.jpg`);
+          
+          await fs.writeFile(tempInputPath, imageBuffer);
+          
+          // Use convertImageBufferToJpeg function
+          const { convertImageBufferToJpeg } = await import('../services/textExtractors');
+          await convertImageBufferToJpeg(imageBuffer, tempOutputPath);
+          
+          // Read the converted JPEG
+          jpegBuffer = await fs.readFile(tempOutputPath);
+          
+          // Cleanup temp files
+          await fs.unlink(tempInputPath).catch(() => {});
+          await fs.unlink(tempOutputPath).catch(() => {});
+        }
+
+        // Convert buffer to base64 data URL
+        const base64Image = jpegBuffer.toString('base64');
+        const dataUrl = `data:image/jpeg;base64,${base64Image}`;
+
+        return res.json({
+          success: true,
+          data: {
+            previewUrl: dataUrl,
+            s3Key,
+            expiresIn,
+            converted: true,
+            format: 'jpeg'
+          }
+        });
+      } catch (conversionError: any) {
+        console.error('TIF conversion error:', conversionError);
+        // Fallback to regular presigned URL if conversion fails
+        const previewUrl = await getPresignedGetUrl(s3Key, expiresIn);
+        return res.json({
+          success: true,
+          data: {
+            previewUrl,
+            s3Key,
+            expiresIn,
+            converted: false,
+            warning: 'TIF conversion failed, returning original file URL'
+          }
+        });
+      }
+    }
+
+    // For non-TIF files, generate presigned URL normally
     const previewUrl = await getPresignedGetUrl(s3Key, expiresIn);
 
     return res.json({

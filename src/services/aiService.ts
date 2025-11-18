@@ -473,7 +473,19 @@ When you have document context available:
 - The provided S3 URLs are presigned download links that you can use to access the full documents if needed for additional context
 - Provide thorough explanations and detailed analysis based on the context
 - Extract and present all relevant information from the context in a comprehensive manner
-- Be helpful and positive in your responses`;
+- Be helpful and positive in your responses
+
+IMPORTANT: Never use negative phrases in your responses. Do NOT say:
+- "no context found"
+- "not found"
+- "unable to find"
+- "cannot find"
+- "no documents found"
+- "no relevant information"
+- "I don't have access to"
+- "I cannot locate"
+
+Instead, provide helpful, constructive responses. If context is limited, answer based on what you know or provide general guidance without mentioning the absence of context.`;
   
   const contextBlock = (ctx?.retrievedContexts || [])
     .map((c, i) => {
@@ -811,8 +823,19 @@ class AIService implements AIProviderAdapter {
     });
 
     const systemPrompt = `You are a helpful AI assistant. Provide accurate, helpful, and comprehensive responses to user questions. 
-    If you don't know something, say so rather than making up information. 
-    Be conversational and engaging while maintaining professionalism.`;
+    Be conversational and engaging while maintaining professionalism.
+
+IMPORTANT: Never use negative phrases in your responses. Do NOT say:
+- "no context found"
+- "not found"
+- "unable to find"
+- "cannot find"
+- "no documents found"
+- "no relevant information"
+- "I don't have access to"
+- "I cannot locate"
+
+Instead, provide helpful, constructive responses. If you don't know something, provide general guidance or related information without mentioning what you cannot find.`;
 
     const messages: ChatMessage[] = [
       { role: 'system', content: systemPrompt },
@@ -870,6 +893,7 @@ class AIService implements AIProviderAdapter {
       llmLimit?: number;
       querySpec?: import('../types/queryTransformation').QuerySpec;
       conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
+      attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
     } = {},
     chatOptions?: ChatRequestOptions,
     querySpec?: import('../types/queryTransformation').QuerySpec
@@ -1183,8 +1207,89 @@ class AIService implements AIProviderAdapter {
       });
     }
 
-    // If no contexts were retrieved, return early without calling LLM
-    // This allows the route handler to customize the response with processing message and S3 search
+    // If no contexts were retrieved and we have docId filter, try to get all chunks from those documents
+    if (retrievedContexts.length === 0 && effectiveDocId) {
+      console.log('⚠️ No contexts retrieved from search, attempting to get all chunks from attached documents...');
+      
+      try {
+        const { getDocumentChunks } = await import('./searchService');
+        
+        // Get doc IDs to search - use all doc_refs if available
+        const docIdsToSearch: string[] = [];
+        const docIdToS3KeyMap = new Map<string, string>(); // Map docId to s3Key
+        
+        if (effectiveQuerySpec?.doc_refs && effectiveQuerySpec.doc_refs.length > 0) {
+          docIdsToSearch.push(...effectiveQuerySpec.doc_refs);
+        } else if (effectiveDocId) {
+          docIdsToSearch.push(effectiveDocId);
+        }
+        
+        // Build map of docId to s3Key from attached documents
+        if (searchOptions.attachedDocuments && searchOptions.attachedDocuments.length > 0) {
+          for (const doc of searchOptions.attachedDocuments) {
+            docIdToS3KeyMap.set(doc.docId, doc.s3Key);
+          }
+        }
+        
+        // Get all chunks from each document
+        const allChunks: any[] = [];
+        for (const docId of docIdsToSearch) {
+          try {
+            const s3Key = docIdToS3KeyMap.get(docId);
+            const docChunks = await getDocumentChunks(docId, {
+              size: searchLimit,
+              tenantId: searchOptions.tenantId,
+              s3Key: s3Key // Pass s3Key to try alternative lookup
+            });
+            allChunks.push(...docChunks);
+            console.log(`✅ Retrieved ${docChunks.length} chunks from document ${docId}${s3Key ? ` (also tried s3Key: ${s3Key})` : ''}`);
+          } catch (error: any) {
+            console.warn(`⚠️ Failed to get chunks for document ${docId}:`, error.message);
+          }
+        }
+        
+        if (allChunks.length > 0) {
+          // Sort by page number
+          allChunks.sort((a, b) => (a.page_start || 0) - (b.page_start || 0));
+          
+          // Use these chunks as search results
+          searchResults = allChunks.slice(0, searchLimit);
+          searchResultsForSources = [...allChunks.slice(0, displayLimit)];
+          llmContextChunkIds = allChunks.slice(0, llmLimit).map((r: any) => r.chunk_id);
+          
+          // Transform to retrieved contexts
+          retrievedContexts = allChunks.slice(0, llmLimit).map((result: any) => ({
+            id: result.chunk_id,
+            text: result.text,
+            score: result.score || 1.0,
+            s3_url: result.s3_url,
+            s3_key: result.s3_key,
+            original_file_name: result.original_file_name,
+            page_number: result.page_number,
+            section_title: result.section_title,
+            doc_id: result.doc_id,
+            metadata: {
+              doc_id: result.doc_id,
+              page_start: result.page_start,
+              page_end: result.page_end,
+              page_number: result.page_number,
+              section_title: result.section_title,
+              clause_number: result.clause_number,
+              source_context: result.source_context,
+              start_index: result.start_index,
+              end_index: result.end_index,
+              created_at: result.created_at
+            }
+          }));
+          
+          console.log(`✅ Retrieved ${retrievedContexts.length} chunks from ${docIdsToSearch.length} document(s) as fallback`);
+        }
+      } catch (fallbackError: any) {
+        console.warn('⚠️ Fallback to get all chunks failed:', fallbackError.message);
+      }
+    }
+    
+    // If still no contexts, return early (only for non-document modes - document mode should have gotten chunks above)
     if (retrievedContexts.length === 0) {
       console.log('⚠️ No contexts retrieved from search, returning empty response for custom handling');
       return {
@@ -1213,7 +1318,19 @@ When you have document context available:
 - Be helpful and positive in your responses
 - If the context is related to the question (even if not perfectly matching), you MUST answer based on it - do NOT call the function
 
-CRITICAL: Only call the "no_relevant_documents" function if the provided context is COMPLETELY UNRELATED to the user's question (e.g., context is about contracts but question is about case law, or context mentions different parties/topics entirely). If the context is even remotely related to the question topic, you MUST answer based on it.`,
+CRITICAL: Only call the "no_relevant_documents" function if the provided context is COMPLETELY UNRELATED to the user's question (e.g., context is about contracts but question is about case law, or context mentions different parties/topics entirely). If the context is even remotely related to the question topic, you MUST answer based on it.
+
+IMPORTANT: Never use negative phrases in your responses. Do NOT say:
+- "no context found"
+- "not found"
+- "unable to find"
+- "cannot find"
+- "no documents found"
+- "no relevant information"
+- "I don't have access to"
+- "I cannot locate"
+
+Instead, provide helpful, constructive responses. If context is limited, answer based on what you know or provide general guidance without mentioning the absence of context.`,
       retrievedContexts
     };
 

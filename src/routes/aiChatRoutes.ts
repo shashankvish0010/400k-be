@@ -156,21 +156,38 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       let docIdFilter: string | undefined;
       
       if (querySpec.doc_refs && querySpec.doc_refs.length > 0) {
-        // Use first doc_ref from QuerySpec
+        // Use first doc_ref from QuerySpec (searchService will handle multiple doc_refs via QuerySpec)
         docIdFilter = querySpec.doc_refs[0];
         console.log(`📄 Using doc_ref from QuerySpec:`, {
           docId: docIdFilter,
           totalDocRefs: querySpec.doc_refs.length,
         });
       } else if (searchMode === 'document' && session.attachedDocuments && session.attachedDocuments.length > 0) {
-        // For now, we'll search in the first attached document
-        // TODO: Implement multi-document search in OpenSearch
-        docIdFilter = session.attachedDocuments[0].docId;
-        console.log(`📄 Searching within attached documents:`, {
-          totalDocuments: session.attachedDocuments.length,
-          searchingIn: session.attachedDocuments[0].docName,
-          docId: docIdFilter
-        });
+        // For document mode, use all attached documents
+        // Pass all docIds via QuerySpec so searchService can use terms query for multiple docs
+        if (session.attachedDocuments.length === 1) {
+          docIdFilter = session.attachedDocuments[0].docId;
+          console.log(`📄 Searching within attached document:`, {
+            docName: session.attachedDocuments[0].docName,
+            docId: docIdFilter
+          });
+        } else {
+          // Multiple documents - use first as docIdFilter, but add all to QuerySpec
+          docIdFilter = session.attachedDocuments[0].docId;
+          // Add all attached document IDs to QuerySpec doc_refs for multi-document search
+          if (!querySpec.doc_refs) {
+            querySpec.doc_refs = [];
+          }
+          session.attachedDocuments.forEach(doc => {
+            if (!querySpec.doc_refs!.includes(doc.docId)) {
+              querySpec.doc_refs!.push(doc.docId);
+            }
+          });
+          console.log(`📄 Searching within ${session.attachedDocuments.length} attached documents:`, {
+            docIds: querySpec.doc_refs,
+            docNames: session.attachedDocuments.map(d => d.docName)
+          });
+        }
       } else {
         console.log('🌐 Searching across all documents');
       }
@@ -186,6 +203,12 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
       const llmLimit = Math.max(1, resolvedLlmLimit);
       const displayLimit = Math.max(llmLimit, resolvedDisplayLimitCandidate);
 
+      // For "document" mode, use text-only search (no KNN/vector search) to avoid KNN errors
+      // For "all" mode, use hybrid search (vector + text)
+      const effectiveSearchType = searchMode === 'document' 
+        ? 'text'  // Text-only search for document mode (no KNN)
+        : (searchOptions.searchType || 'hybrid');  // Hybrid search for all mode
+      
       const ragSearchOptions = {
         ...searchOptions,
         maxResults: displayLimit,
@@ -194,9 +217,10 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
         tenantId: req.user?.tenantId,
         docId: docIdFilter,
         minScore: searchOptions.minScore ?? 0.7,
-        searchType: searchOptions.searchType || 'hybrid',
+        searchType: effectiveSearchType,
         querySpec, // Pass QuerySpec to aiService
         conversationHistory, // Pass conversation history for context
+        attachedDocuments: session.attachedDocuments || [], // Pass attached documents for fallback lookup
       };
 
       // Use RAG with search for context - pass refined query and QuerySpec
@@ -220,13 +244,13 @@ router.post('/send', async (req: AuthenticatedRequest, res: Response): Promise<R
         },
       });
       
-      // Check if no context was found - if so, search S3 for similar files and show processing message
-      // This happens when: 1) No sources returned, 2) Early return from chatWithSearch (empty text, model='none'), 
-      // or 3) LLM called the no_relevant_documents function
+      // For document mode, skip S3 fallback - we want to use attached documents only
+      // Check if no context was found - only handle for non-document modes
       const functionCalled = (response as any).functionCalled;
-      const shouldHandleNoContext = !response.sources || response.sources.length === 0 || 
+      const shouldHandleNoContext = searchMode !== 'document' && 
+                                    (!response.sources || response.sources.length === 0 || 
                                     response.text === '' || response.model === 'none' ||
-                                    (functionCalled && functionCalled.name === 'no_relevant_documents');
+                                    (functionCalled && functionCalled.name === 'no_relevant_documents'));
       
       if (shouldHandleNoContext) {
         console.log('⚠️ No RAG context found, searching S3 for similar files...');
@@ -710,6 +734,12 @@ router.post('/send-async', async (req: AuthenticatedRequest, res: Response): Pro
     const llmLimit = Math.max(1, resolvedLlmLimit);
     const displayLimit = Math.max(llmLimit, resolvedDisplayLimitCandidate);
 
+    // For "document" mode, use text-only search (no KNN/vector search) to avoid KNN errors
+    // For "all" mode, use hybrid search (vector + text)
+    const effectiveSearchType = searchMode === 'document' 
+      ? 'text'  // Text-only search for document mode (no KNN)
+      : (searchOptions.searchType || 'hybrid');  // Hybrid search for all mode
+    
     const effectiveSearchOptions = {
       ...searchOptions,
       maxResults: displayLimit,
@@ -718,7 +748,7 @@ router.post('/send-async', async (req: AuthenticatedRequest, res: Response): Pro
       tenantId: req.user?.tenantId,
       docId: docIdFilter,
       minScore: searchOptions.minScore ?? 0.7,
-      searchType: searchOptions.searchType || 'hybrid',
+      searchType: effectiveSearchType,
       conversationHistory, // Pass conversation history for context
     };
 

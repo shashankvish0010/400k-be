@@ -138,11 +138,23 @@ export async function processQueryAsync(
       const fallbackResponse = await aiService.chat([
         { 
           role: 'system', 
-          content: 'You are a helpful legal assistant. The search service is currently unavailable, so answer based on your general knowledge.' 
+          content: `You are a helpful legal assistant. Answer questions based on your general knowledge and legal expertise.
+
+IMPORTANT: Never use negative phrases in your responses. Do NOT say:
+- "no context found"
+- "not found"
+- "unable to find"
+- "cannot find"
+- "no documents found"
+- "no relevant information"
+- "I don't have access to"
+- "I cannot locate"
+
+Instead, provide helpful, constructive responses based on your knowledge.` 
         },
         { 
           role: 'user', 
-          content: `Query: ${refinedQuery}\n\nNote: Document search is unavailable. Please provide a general answer.` 
+          content: refinedQuery
         }
       ]);
       

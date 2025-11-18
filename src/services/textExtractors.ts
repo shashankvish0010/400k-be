@@ -8,7 +8,14 @@ export interface ExtractResult {
 // New approach: Use pdf-parse first, then OCR if word count < 100
 import { ocrPdfBuffer } from '../utils/ocrmypdf';
 import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { optimizeMemory } from '../utils/memoryUtils';
+import { v4 as uuidv4 } from 'uuid';
+
+const run = promisify(execFile);
 
 function getExt(fileName?: string) {
   const n = (fileName || '').toLowerCase();
@@ -278,21 +285,183 @@ async function extractJson(buffer: Buffer): Promise<ExtractResult> {
 }
 
 
+/**
+ * Check if image format is supported by GPT-4o vision API
+ * GPT-4o supports: PNG, JPEG, GIF, WebP
+ */
+function isSupportedImageFormat(contentType?: string, fileName?: string): boolean {
+  if (!contentType && !fileName) return false;
+  
+  const type = (contentType || '').toLowerCase();
+  const ext = fileName ? path.extname(fileName).toLowerCase() : '';
+  
+  const supportedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp'];
+  const supportedExts = ['.png', '.jpg', '.jpeg', '.gif', '.webp'];
+  
+  return supportedTypes.includes(type) || supportedExts.includes(ext);
+}
+
+/**
+ * Convert image buffer to JPEG format
+ * Tries sharp (Node.js library) first, then falls back to ImageMagick
+ */
+export async function convertImageBufferToJpeg(inputBuffer: Buffer, outputPath: string): Promise<void> {
+  // Try sharp first (pure Node.js, no external dependencies)
+  try {
+    // Dynamic import to avoid errors if sharp is not installed
+    const sharp = await import('sharp').catch(() => null);
+    
+    if (sharp && sharp.default) {
+      console.log('🔄 Using sharp library for image conversion...');
+      await sharp.default(inputBuffer)
+        .jpeg({ quality: 85, mozjpeg: true })
+        .toFile(outputPath);
+      console.log(`✅ Converted image to JPEG using sharp: ${outputPath}`);
+      return;
+    }
+  } catch (sharpError: any) {
+    console.log('⚠️ Sharp library not available, falling back to ImageMagick...');
+  }
+  
+  // Fallback to ImageMagick
+  const tempInputPath = path.join(os.tmpdir(), `image-input-${uuidv4()}.tmp`);
+  let tempFileWritten = false;
+  
+  try {
+    // Write buffer to temp file first
+    await fs.writeFile(tempInputPath, inputBuffer);
+    tempFileWritten = true;
+    
+    const isWindows = process.platform === 'win32';
+    
+    // Try ImageMagick 7+ first (magick command), then fall back to ImageMagick 6 (convert)
+    const commandsToTry = isWindows 
+      ? ['magick', 'convert']  // On Windows, try magick first, then convert
+      : ['convert', 'magick'];  // On Linux/Mac, try convert first, then magick
+    
+    // Build command arguments
+    const args = [
+      tempInputPath,
+      '-quality', '85',
+      '-strip',
+      outputPath
+    ];
+    
+    let lastError: any = null;
+    let conversionSucceeded = false;
+    
+    // Try each command until one works
+    for (const cmd of commandsToTry) {
+      try {
+        console.log(`🔄 Trying ImageMagick conversion with command: ${cmd}`);
+        await run(cmd, args);
+        console.log(`✅ Converted image to JPEG using ${cmd}: ${outputPath}`);
+        conversionSucceeded = true;
+        break;
+      } catch (cmdError: any) {
+        lastError = cmdError;
+        // Check if it's the Windows convert command (not ImageMagick)
+        if (isWindows && cmd === 'convert' && cmdError.message?.includes('Invalid Parameter')) {
+          console.warn(`⚠️ Command '${cmd}' is the Windows system command, not ImageMagick. Skipping...`);
+          continue;
+        }
+        console.warn(`⚠️ Command '${cmd}' failed:`, cmdError.message?.substring(0, 100));
+        // Continue to next command
+      }
+    }
+    
+    if (!conversionSucceeded) {
+      // Try fallback with lower quality
+      console.log('🔄 Trying fallback conversion with lower quality...');
+      const fallbackArgs = [
+        tempInputPath,
+        '-quality', '75',
+        '-strip',
+        '-compress', 'JPEG',
+        outputPath
+      ];
+      
+      for (const cmd of commandsToTry) {
+        try {
+          // Skip Windows convert command in fallback too
+          if (isWindows && cmd === 'convert') {
+            continue;
+          }
+          await run(cmd, fallbackArgs);
+          console.log(`✅ Converted image to JPEG using ${cmd} (fallback): ${outputPath}`);
+          conversionSucceeded = true;
+          break;
+        } catch (fallbackError: any) {
+          lastError = fallbackError;
+          // Continue to next command
+        }
+      }
+    }
+    
+    if (!conversionSucceeded) {
+      throw new Error(
+        `Image conversion failed. Neither sharp nor ImageMagick is available.\n` +
+        `Please install one of the following:\n` +
+        `  1. npm install sharp (recommended - pure Node.js, no external dependencies)\n` +
+        `  2. ImageMagick (https://imagemagick.org/) - add to system PATH\n` +
+        `Last error: ${lastError?.message || 'Unknown error'}`
+      );
+    }
+    
+  } finally {
+    // Clean up temp input file
+    if (tempFileWritten) {
+      try {
+        await fs.unlink(tempInputPath);
+      } catch (cleanupError) {
+        console.warn('⚠️ Could not cleanup temp input file:', cleanupError);
+      }
+    }
+  }
+}
+
 // For image text extraction, use GPT-4o vision model instead of OCR
 // This function uses GPT vision to extract text from images
-async function extractWithGPTVision(buffer: Buffer, contentType?: string): Promise<ExtractResult> {
+async function extractWithGPTVision(buffer: Buffer, contentType?: string, fileName?: string): Promise<ExtractResult> {
+  let tempImagePath: string | null = null;
+  
   try {
     console.log('🤖 Starting GPT-4o vision extraction for images...');
-    console.log(`📊 Image buffer size: ${buffer.length} bytes, content type: ${contentType || 'unknown'}`);
+    console.log(`📊 Image buffer size: ${buffer.length} bytes, content type: ${contentType || 'unknown'}, file: ${fileName || 'unknown'}`);
     
     // Import aiService
     const aiService = (await import('./aiService')).default;
     
-    // Convert buffer to base64
-    const base64Image = buffer.toString('base64');
+    // Check if image format needs conversion
+    let finalBuffer = buffer;
+    let finalMimeType = contentType || 'image/jpeg';
     
-    // Determine mime type from contentType or default to jpeg
-    const mimeType = contentType || 'image/jpeg';
+    if (!isSupportedImageFormat(contentType, fileName)) {
+      console.log('🔄 Image format not directly supported by GPT-4o, converting to JPEG...');
+      
+      // Convert to JPEG using ImageMagick
+      const jpegPath = path.join(os.tmpdir(), `image-${uuidv4()}_converted.jpg`);
+      tempImagePath = jpegPath;
+      
+      try {
+        await convertImageBufferToJpeg(buffer, jpegPath);
+        
+        // Read the converted JPEG file
+        finalBuffer = await fs.readFile(jpegPath);
+        finalMimeType = 'image/jpeg';
+        
+        console.log(`✅ Image converted to JPEG: ${finalBuffer.length} bytes`);
+      } catch (conversionError: any) {
+        console.error('❌ Image conversion failed:', conversionError);
+        // Try to proceed with original buffer anyway - GPT-4o might still accept it
+        console.warn('⚠️ Proceeding with original image format, GPT-4o may reject it');
+      }
+    } else {
+      console.log('✅ Image format is supported by GPT-4o, no conversion needed');
+    }
+    
+    // Convert buffer to base64
+    const base64Image = finalBuffer.toString('base64');
     
     // Use GPT-4o vision to extract text from the image
     const prompt = `Extract all text from this image. Include:
@@ -308,7 +477,7 @@ Provide the text exactly as it appears, maintaining the document structure. If t
     
     const extractedText = await aiService.analyzeImage({
       image: base64Image,
-      mimeType: mimeType,
+      mimeType: finalMimeType,
       prompt: prompt,
       model: 'gpt-4o',
       temperature: 0.1,
@@ -343,6 +512,15 @@ Provide the text exactly as it appears, maintaining the document structure. If t
     // Return empty text instead of throwing - this prevents fallback to UTF-8
     // The caller will handle empty text appropriately
     return { text: '', extractionMethod: 'ocr', wordCount: 0 };
+  } finally {
+    // Clean up temp file if created
+    if (tempImagePath) {
+      try {
+        await fs.unlink(tempImagePath);
+      } catch (cleanupError) {
+        console.warn('⚠️ Could not cleanup temp image file:', cleanupError);
+      }
+    }
   }
 }
 
@@ -421,7 +599,7 @@ export async function extractText(buffer: Buffer, contentType: string, fileName?
   // Images via GPT-4o vision - ALWAYS use vision model, never fall back to UTF-8
   if (type.startsWith('image/') || ['png', 'jpg', 'jpeg', 'jpe', 'tiff', 'tif', 'bmp', 'gif', 'webp'].includes(ext)) {
     console.log('🖼️ Processing image file with GPT-4o vision (required for all images)');
-    const r = await extractWithGPTVision(buffer, contentType);
+    const r = await extractWithGPTVision(buffer, contentType, fileName);
     if (r.text && r.text.trim().length > 0) {
       console.log('✅ Image vision extraction successful:', r.text.length, 'characters extracted');
       return r;

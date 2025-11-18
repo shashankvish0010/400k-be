@@ -449,30 +449,34 @@ export async function searchChunksByText(
   query: string,
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
-  // Apply docId filter from QuerySpec if available
-  const effectiveDocId = options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 0
-    ? options.querySpec.doc_refs[0]
-    : options.docId;
+  // Collect all doc IDs to search - use all doc_refs if available
+  const docIdsToSearch: string[] = [];
+  if (options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 0) {
+    docIdsToSearch.push(...options.querySpec.doc_refs);
+  } else if (options.docId) {
+    docIdsToSearch.push(options.docId);
+  }
 
   // Build filters array
   const filters: any[] = [];
   if (options.tenantId) {
-    filters.push({ term: { tenant_id: options.tenantId } });
+    filters.push({ term: { "tenant_id.keyword": options.tenantId } });
   }
-  if (effectiveDocId) {
-    // If QuerySpec has multiple doc_refs, use terms query for multiple docs
-    if (options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 1) {
-      filters.push({ terms: { doc_id: options.querySpec.doc_refs } });
+  if (docIdsToSearch.length > 0) {
+    if (docIdsToSearch.length > 1) {
+      filters.push({ terms: { "doc_id.keyword": docIdsToSearch } });
     } else {
-      filters.push({ term: { doc_id: effectiveDocId } });
+      filters.push({ term: { "doc_id.keyword": docIdsToSearch[0] } });
     }
   }
 
+  // Use "should" instead of "must" so we can return all chunks even if query doesn't match
+  // This ensures we get all attached documents' chunks regardless of search match
   const body = {
-    size: options.size || 10,
+    size: options.size || 1000,  // Increase size to get all chunks
     query: {
       bool: {
-        must: [
+        should: [
           {
             multi_match: {
               query: query,
@@ -482,10 +486,11 @@ export async function searchChunksByText(
             }
           }
         ],
-        filter: filters
+        filter: filters,
+        minimum_should_match: 0  // Don't require a match - return all filtered chunks
       }
-    },
-    ...(options.minScore ? { min_score: options.minScore } : {})
+    }
+    // Remove min_score - we want all chunks from attached documents
   };
 
   const response = await request(`/${CHUNKS_INDEX}/_search`, {
@@ -512,7 +517,7 @@ export async function searchChunksByText(
     end_index: hit._source.end_index,
     model_version: hit._source.model_version,
     created_at: hit._source.created_at,
-    score: hit._score,
+    score: hit._score || 1.0,  // Default score if no match
     // Entity fields
     judiciary: hit._source.judiciary,
     parties: hit._source.parties,
@@ -525,7 +530,38 @@ export async function searchChunksByText(
     ...(options.includeMetadata && { metadata: hit._source })
   }));
 
-  // Apply file extension filter if specified
+  // Sort by page number for consistent ordering
+  results.sort((a: SearchResult, b: SearchResult) => (a.page_start || 0) - (b.page_start || 0));
+
+  // If no results and we have docIds, fallback to getting ALL chunks from those documents
+  if (results.length === 0 && docIdsToSearch.length > 0) {
+    console.log('⚠️ Text search returned no results, falling back to get all chunks from attached documents...');
+    
+    // Get all chunks from each document
+    const allChunks: SearchResult[] = [];
+    for (const docId of docIdsToSearch) {
+      try {
+        const docChunks = await getDocumentChunks(docId, {
+          size: options.size || 1000,  // Get all chunks
+          tenantId: options.tenantId,
+          includeMetadata: options.includeMetadata
+        });
+        allChunks.push(...docChunks);
+        console.log(`✅ Retrieved ${docChunks.length} chunks from document ${docId}`);
+      } catch (error: any) {
+        console.warn(`⚠️ Failed to get chunks for document ${docId}:`, error.message);
+      }
+    }
+    
+    // Sort by page number and limit to requested size
+    results = allChunks
+      .sort((a, b) => (a.page_start || 0) - (b.page_start || 0))
+      .slice(0, options.size || 1000);
+    
+    console.log(`✅ Fallback retrieved ${results.length} total chunks from ${docIdsToSearch.length} document(s)`);
+  }
+
+  // Apply file extension filter if specified in QuerySpec
   if (options.querySpec?.filters?.file_extensions && options.querySpec.filters.file_extensions.length > 0) {
     const allowedExtensions = options.querySpec.filters.file_extensions.map(ext => ext.toLowerCase());
     results = results.filter((result: any) => {
@@ -694,18 +730,28 @@ export async function searchDocuments(
 // Get chunks for a specific document
 export async function getDocumentChunks(
   docId: string,
-  options: SearchOptions = {}
+  options: SearchOptions & { s3Key?: string } = {}
 ): Promise<SearchResult[]> {
-  const body = {
-    size: options.size || 100,
+  console.log(`🔍 getDocumentChunks called:`, {
+    docId,
+    s3Key: options.s3Key,
+    size: options.size || 1000,
+    tenantId: options.tenantId,
+    index: CHUNKS_INDEX
+  });
+  
+  // Try without tenant_id filter first (chunks might not have tenant_id set)
+  // Try searching by doc_id first
+  const filters: any[] = [];  // Start with empty filters - don't filter by tenant_id initially
+  
+  let body: any = {
+    size: options.size || 1000,  // Increase default size to get all chunks
     query: {
       bool: {
         must: [
-          { term: { doc_id: docId } }
+          { term: { "doc_id.keyword": docId } }
         ],
-        filter: [
-          ...(options.tenantId ? [{ term: { tenant_id: options.tenantId } }] : [])
-        ]
+        filter: filters
       }
     },
     sort: [
@@ -714,12 +760,118 @@ export async function getDocumentChunks(
     ]
   };
 
-  const response = await request(`/${CHUNKS_INDEX}/_search`, {
+  console.log(`🔍 getDocumentChunks query body (by doc_id, without tenant filter):`, JSON.stringify(body, null, 2));
+
+  let response = await request(`/${CHUNKS_INDEX}/_search`, {
     method: 'POST',
     body: JSON.stringify(body)
   });
 
-  return response.hits.hits.map((hit: any) => ({
+  console.log(`📊 getDocumentChunks response (by doc_id, without tenant filter):`, {
+    totalHits: response.hits?.total?.value || response.hits?.total || 0,
+    hitsLength: response.hits?.hits?.length || 0,
+    docId
+  });
+
+  // If no results and s3Key is provided, try searching by s3_key
+  if ((response.hits?.hits?.length || 0) === 0 && options.s3Key) {
+    console.log(`⚠️ No chunks found by doc_id, trying to search by s3_key: ${options.s3Key}`);
+    body = {
+      size: options.size || 1000,
+      query: {
+        bool: {
+          must: [
+            { term: { "s3_key.keyword": options.s3Key } }
+          ],
+          filter: filters
+        }
+      },
+      sort: [
+        { page_start: { order: 'asc' } },
+        { created_at: { order: 'asc' } }
+      ]
+    };
+    
+    response = await request(`/${CHUNKS_INDEX}/_search`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    });
+    
+    console.log(`📊 getDocumentChunks response (by s3_key):`, {
+      totalHits: response.hits?.total?.value || response.hits?.total || 0,
+      hitsLength: response.hits?.hits?.length || 0,
+      s3Key: options.s3Key
+    });
+  }
+
+  // If still no results and tenantId is provided, try with tenant_id filter as fallback
+  if ((response.hits?.hits?.length || 0) === 0 && options.tenantId) {
+    console.log(`⚠️ No chunks found without tenant filter, trying with tenant_id filter...`);
+    // Try doc_id with tenant filter first
+    body = {
+      size: options.size || 1000,
+      query: {
+        bool: {
+          must: [
+            { term: { "doc_id.keyword": docId } }
+          ],
+          filter: [
+            { term: { "tenant_id.keyword": options.tenantId } }
+          ]
+        }
+      },
+      sort: [
+        { page_start: { order: 'asc' } },
+        { created_at: { order: 'asc' } }
+      ]
+    };
+    
+    response = await request(`/${CHUNKS_INDEX}/_search`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    });
+    
+    console.log(`📊 getDocumentChunks response (by doc_id, with tenant filter):`, {
+      totalHits: response.hits?.total?.value || response.hits?.total || 0,
+      hitsLength: response.hits?.hits?.length || 0,
+      docId
+    });
+    
+    // If still nothing and s3Key is available, try s3_key with tenant filter
+    if ((response.hits?.hits?.length || 0) === 0 && options.s3Key) {
+      console.log(`⚠️ No chunks found by doc_id with tenant filter, trying s3_key with tenant filter...`);
+      body = {
+        size: options.size || 1000,
+        query: {
+          bool: {
+            must: [
+              { term: { "s3_key.keyword": options.s3Key } }
+            ],
+            filter: [
+              { term: { "tenant_id.keyword": options.tenantId } }
+            ]
+          }
+        },
+        sort: [
+          { page_start: { order: 'asc' } },
+          { created_at: { order: 'asc' } }
+        ]
+      };
+      
+      response = await request(`/${CHUNKS_INDEX}/_search`, {
+        method: 'POST',
+        body: JSON.stringify(body)
+      });
+      
+      console.log(`📊 getDocumentChunks response (by s3_key, with tenant filter):`, {
+        totalHits: response.hits?.total?.value || response.hits?.total || 0,
+        hitsLength: response.hits?.hits?.length || 0,
+        s3Key: options.s3Key
+      });
+    }
+  }
+
+  const results = response.hits.hits.map((hit: any) => ({
     chunk_id: hit._source.chunk_id,
     doc_id: hit._source.doc_id,
     tenant_id: hit._source.tenant_id,
@@ -729,11 +881,30 @@ export async function getDocumentChunks(
     text: hit._source.text,
     page_start: hit._source.page_start,
     page_end: hit._source.page_end,
+    page_number: hit._source.page_number,
+    section_title: hit._source.section_title,
+    clause_number: hit._source.clause_number,
+    source_context: hit._source.source_context,
+    start_index: hit._source.start_index,
+    end_index: hit._source.end_index,
     model_version: hit._source.model_version,
     created_at: hit._source.created_at,
     score: hit._score || 1.0,
+    // Entity fields
+    judiciary: hit._source.judiciary,
+    parties: hit._source.parties,
+    dates: hit._source.dates,
+    jurisdictions: hit._source.jurisdictions,
+    case_names: hit._source.case_names,
+    topics: hit._source.topics,
+    case_numbers: hit._source.case_numbers,
+    language: hit._source.language,
     ...(options.includeMetadata && { metadata: hit._source })
   }));
+
+  console.log(`✅ getDocumentChunks returning ${results.length} chunks for docId ${docId}`);
+  
+  return results;
 }
 
 // Delete chunks for a document
