@@ -304,7 +304,7 @@ export class IngestionWorker {
       else if (body.type === 'PROCESS_LARGE_PDF') {
         console.log('🔄 Processing large PDF message...');
         
-        // Check file size before processing (100MB limit)
+        // Check file size before processing (800MB limit)
         const key = body.key || '';
         const bucket = body.bucket || BUCKET;
         const fileSizeBytes = await getS3ObjectSize(key);
@@ -313,8 +313,8 @@ export class IngestionWorker {
           const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
           console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
           
-          if (fileSizeMB > 100) {
-            console.warn(`⚠️ File exceeds 100MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+          if (fileSizeMB > 800) {
+            console.warn(`⚠️ File exceeds 800MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
             
             // Update job status to LARGEFILE if itemId exists
             if (body.itemId) {
@@ -329,7 +329,7 @@ export class IngestionWorker {
                 });
                 if (job) {
                   job.status = ProcessingStatus.LARGEFILE;
-                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 100MB processing limit`;
+                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 800MB processing limit`;
                   await jobRepo.save(job);
                   console.log(`✅ Job ${job.jobId} marked as LARGEFILE`);
                 }
@@ -412,7 +412,7 @@ export class IngestionWorker {
         } else {
           console.log('🔄 Processing document split message...');
           
-          // Check file size before processing (100MB limit)
+          // Check file size before processing (800MB limit)
           const bucket = body.bucket || BUCKET;
           const fileSizeBytes = await getS3ObjectSize(key);
           
@@ -420,8 +420,8 @@ export class IngestionWorker {
             const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
             console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
             
-            if (fileSizeMB > 100) {
-              console.warn(`⚠️ File exceeds 100MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+            if (fileSizeMB > 800) {
+              console.warn(`⚠️ File exceeds 800MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
               
               // Update job status to LARGEFILE if jobId exists
               if (body.jobId) {
@@ -430,7 +430,7 @@ export class IngestionWorker {
                   const job = await jobRepo.findOne({ where: { jobId: body.jobId } });
                   if (job) {
                     job.status = ProcessingStatus.LARGEFILE;
-                    job.errorMessage = `File size (${fileSizeMB}MB) exceeds 100MB processing limit`;
+                    job.errorMessage = `File size (${fileSizeMB}MB) exceeds 800MB processing limit`;
                     await jobRepo.save(job);
                     console.log(`✅ Job ${body.jobId} marked as LARGEFILE`);
                   }

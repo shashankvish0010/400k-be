@@ -211,7 +211,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
     throw new Error(`Document splitting is only supported for PDF files. File ${key} is of type ${contentType}. Use INGEST_OBJECT for text files, PROCESS_IMAGE for images, etc.`);
   }
   
-  // Check file size before processing (100MB limit)
+  // Check file size before processing (800MB limit)
   try {
     const { getS3ObjectSize } = await import('./s3Service');
     const fileSizeBytes = await getS3ObjectSize(key);
@@ -220,8 +220,8 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
       const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
       console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
       
-      if (fileSizeMB > 100) {
-        console.warn(`⚠️ File exceeds 100MB limit (${fileSizeMB}MB), marking job as LARGEFILE`);
+      if (fileSizeMB > 800) {
+        console.warn(`⚠️ File exceeds 800MB limit (${fileSizeMB}MB), marking job as LARGEFILE`);
         
         // Create a LARGEFILE job record
         const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
@@ -238,7 +238,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
           failedChunks: 0,
           totalPages: 0,
           pagesPerChunk,
-          errorMessage: `File size (${fileSizeMB}MB) exceeds 100MB processing limit`,
+          errorMessage: `File size (${fileSizeMB}MB) exceeds 800MB processing limit`,
           contentType,
           fileSizeBytes,
           startedAt: new Date(),
@@ -257,7 +257,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
           jobId,
           totalChunks: 0,
           totalPages: 0,
-          error: `File size (${fileSizeMB}MB) exceeds 100MB processing limit`
+          error: `File size (${fileSizeMB}MB) exceeds 800MB processing limit`
         };
       }
     }
