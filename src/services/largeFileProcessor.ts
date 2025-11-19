@@ -202,7 +202,7 @@ async function downloadFromS3ToFile(bucket: string, key: string, outputPath: str
 
 /**
  * Process a large PDF file with OCR in chunks
- * This is the main function for handling files > 800MB that need OCR
+ * This is the main function for handling files > 200MB that need OCR
  */
 export async function processLargePdfWithOCR(options: LargeFileProcessingOptions): Promise<ProcessingResult> {
   const {

@@ -265,7 +265,7 @@ export class IngestionWorker {
       else if (body.type === 'INGEST_OBJECT') {
         console.log('🔄 Processing custom ingest message...');
         
-        // Check file size before processing (800MB limit)
+        // Check file size before processing (200MB limit)
         const key = body.key || '';
         const bucket = body.bucket || BUCKET;
         const fileSizeBytes = await getS3ObjectSize(key);
@@ -274,8 +274,8 @@ export class IngestionWorker {
           const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
           console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
           
-          if (fileSizeMB > 800) {
-            console.warn(`⚠️ File exceeds 800MB limit (${fileSizeMB}MB), skipping processing`);
+          if (fileSizeMB > 200) {
+            console.warn(`⚠️ File exceeds 200MB limit (${fileSizeMB}MB), skipping processing`);
             
             // Update item status if itemId is provided
             if (body.itemId) {
@@ -283,7 +283,7 @@ export class IngestionWorker {
                 const repo = AppDataSource.getRepository(UploadItem);
                 const item = await repo.findOne({ where: { id: body.itemId } });
                 if (item) {
-                  item.errorMessage = `File size (${fileSizeMB}MB) exceeds 800MB processing limit`;
+                  item.errorMessage = `File size (${fileSizeMB}MB) exceeds 200MB processing limit`;
                   await repo.save(item);
                   console.log(`✅ Upload item marked with size limit error`);
                 }
@@ -304,7 +304,7 @@ export class IngestionWorker {
       else if (body.type === 'PROCESS_LARGE_PDF') {
         console.log('🔄 Processing large PDF message...');
         
-        // Check file size before processing (800MB limit)
+        // Check file size before processing (200MB limit)
         const key = body.key || '';
         const bucket = body.bucket || BUCKET;
         const fileSizeBytes = await getS3ObjectSize(key);
@@ -313,8 +313,8 @@ export class IngestionWorker {
           const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
           console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
           
-          if (fileSizeMB > 800) {
-            console.warn(`⚠️ File exceeds 800MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+          if (fileSizeMB > 200) {
+            console.warn(`⚠️ File exceeds 200MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
             
             // Update job status to LARGEFILE if itemId exists
             if (body.itemId) {
@@ -329,7 +329,7 @@ export class IngestionWorker {
                 });
                 if (job) {
                   job.status = ProcessingStatus.LARGEFILE;
-                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 800MB processing limit`;
+                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 200MB processing limit`;
                   await jobRepo.save(job);
                   console.log(`✅ Job ${job.jobId} marked as LARGEFILE`);
                 }
@@ -350,7 +350,7 @@ export class IngestionWorker {
       else if (body.type === 'PROCESS_MANY_PAGES_PDF') {
         console.log('🔄 Processing many pages PDF message...');
         
-        // Check file size before processing (800MB limit)
+        // Check file size before processing (200MB limit)
         const key = body.key || '';
         const bucket = body.bucket || BUCKET;
         const fileSizeBytes = await getS3ObjectSize(key);
@@ -359,8 +359,8 @@ export class IngestionWorker {
           const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
           console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
           
-          if (fileSizeMB > 800) {
-            console.warn(`⚠️ File exceeds 800MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+          if (fileSizeMB > 200) {
+            console.warn(`⚠️ File exceeds 200MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
             
             // Update job status to LARGEFILE if itemId exists
             if (body.itemId) {
@@ -375,7 +375,7 @@ export class IngestionWorker {
                 });
                 if (job) {
                   job.status = ProcessingStatus.LARGEFILE;
-                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 800MB processing limit`;
+                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 200MB processing limit`;
                   await jobRepo.save(job);
                   console.log(`✅ Job ${job.jobId} marked as LARGEFILE`);
                 }
@@ -412,7 +412,7 @@ export class IngestionWorker {
         } else {
           console.log('🔄 Processing document split message...');
           
-          // Check file size before processing (800MB limit)
+          // Check file size before processing (200MB limit)
           const bucket = body.bucket || BUCKET;
           const fileSizeBytes = await getS3ObjectSize(key);
           
@@ -420,8 +420,8 @@ export class IngestionWorker {
             const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
             console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
             
-            if (fileSizeMB > 800) {
-              console.warn(`⚠️ File exceeds 800MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
+            if (fileSizeMB > 200) {
+              console.warn(`⚠️ File exceeds 200MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
               
               // Update job status to LARGEFILE if jobId exists
               if (body.jobId) {
@@ -430,7 +430,7 @@ export class IngestionWorker {
                   const job = await jobRepo.findOne({ where: { jobId: body.jobId } });
                   if (job) {
                     job.status = ProcessingStatus.LARGEFILE;
-                    job.errorMessage = `File size (${fileSizeMB}MB) exceeds 800MB processing limit`;
+                    job.errorMessage = `File size (${fileSizeMB}MB) exceeds 200MB processing limit`;
                     await jobRepo.save(job);
                     console.log(`✅ Job ${body.jobId} marked as LARGEFILE`);
                   }
@@ -1407,19 +1407,19 @@ export class IngestionWorker {
       } else {
         // Check if this is a LARGEFILE error (don't throw, just return)
         const errorMsg = result.error || 'Document splitting failed';
-        if (errorMsg.includes('exceeds 800MB processing limit')) {
-          console.warn(`⚠️ File exceeds 800MB limit, job marked as LARGEFILE - message kept in queue`);
+        if (errorMsg.includes('exceeds 200MB processing limit')) {
+          console.warn(`⚠️ File exceeds 200MB limit, job marked as LARGEFILE - message kept in queue`);
           // Return gracefully without throwing - message will not be deleted
           return;
         }
-        // For other errors, throw to trigger retry logic
+        // For other chunking failures, throw to prevent message deletion
         throw new Error(errorMsg);
       }
       
     } catch (error: any) {
       // Use general corrupted PDF detection - catches all PDF-related errors
       if (isCorruptedPdfError(error)) {
-        console.warn(`⚠️ Document has corrupted PDF structure (non-fatal): ${error?.message || String(error)}`);
+        console.warn(`⚠️ Document has corrupted PDF structure (chunking failed): ${error?.message || String(error)}`);
         
         // Update item status if itemId is provided
         if (itemId) {
@@ -1431,9 +1431,8 @@ export class IngestionWorker {
           }
         }
         
-        // Don't throw - allow worker to continue processing other messages
-        // The message will be deleted and won't be retried
-        return;
+        // Throw error to prevent message deletion - allows retry or manual handling
+        throw error;
       }
       
       console.error('❌ Document splitting error:', error);
@@ -1448,6 +1447,7 @@ export class IngestionWorker {
         }
       }
       
+      // Throw error to prevent message deletion - allows retry or manual handling
       throw error;
     }
   }
