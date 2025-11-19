@@ -116,7 +116,7 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     const isPdf = detectedContentType === 'application/pdf' || objectKey.toLowerCase().endsWith('.pdf');
     const isImageFile = detectedContentType.startsWith('image/');
     const isTextFile = detectedContentType === 'text/plain' || detectedContentType === 'text/csv' || objectKey.toLowerCase().match(/\.(txt|csv)$/);
-    const isLargeFile = fileSizeMB > 100 || requiresOCR;
+    const isLargeFile = fileSizeMB > 800 || requiresOCR;
     
     // Only use page-level pipeline for large PDFs (never for text files, images, or CSV)
     const usePageLevelPipeline = isLargeFile && isPdf && !isTextFile && !isImageFile;
