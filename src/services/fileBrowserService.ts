@@ -1,5 +1,6 @@
 import { S3Client, ListObjectsV2Command, HeadObjectCommand, DeleteObjectCommand, CopyObjectCommand } from '@aws-sdk/client-s3';
 import { s3Client } from './s3Service';
+import logger from '../utils/logger';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
@@ -93,7 +94,7 @@ export async function listFiles(
   tenantId?: string
 ): Promise<BrowseResult> {
   try {
-    console.log(`📁 Listing files at prefix: "${prefix}"`);
+    logger.info(`📁 Listing files at prefix: "${prefix}"`);
     
     // Normalize prefix - ensure it ends with / for folders
     const normalizedPrefix = prefix && !prefix.endsWith('/') ? prefix + '/' : prefix;
@@ -104,7 +105,7 @@ export async function listFiles(
     
     if (cachedAllItems && Date.now() - cachedAllItems.timestamp < FILE_LIST_CACHE_TTL) {
       cacheStats.hits++;
-      console.log(`📦 Cache hit for all items ${allItemsCacheKey}`);
+      logger.info(`📦 Cache hit for all items ${allItemsCacheKey}`);
       
       // Apply pagination to cached data
       const pageNum = cursor ? parseInt(cursor) : 0;
@@ -205,7 +206,7 @@ export async function listFiles(
       data: { items: allItems, totalCount: allItems.length, hasMore: allItems.length > limit },
       timestamp: Date.now()
     });
-    console.log(`📦 Cached all items for ${allItemsCacheKey}`);
+    logger.info(`📦 Cached all items for ${allItemsCacheKey}`);
     
     // Apply pagination based on cursor
     const pageNum = cursor ? parseInt(cursor) : 0;
@@ -224,7 +225,7 @@ export async function listFiles(
     };
     
   } catch (error) {
-    console.error('❌ Error listing files:', error);
+    logger.error('❌ Error listing files:', error);
     throw new Error('Failed to list files');
   }
 }
@@ -295,7 +296,7 @@ export async function getFolderStructure(
     return folders;
     
   } catch (error) {
-    console.error('❌ Error building folder tree:', error);
+    logger.error('❌ Error building folder tree:', error);
     throw new Error('Failed to build folder tree');
   }
 }
@@ -310,7 +311,7 @@ export async function searchFiles(
   tenantId?: string
 ): Promise<{ results: FileItem[]; total: number; query: string; filters: SearchFilters }> {
   try {
-    console.log(`🔍 Searching S3 bucket with query: "${query}"`);
+    logger.info(`🔍 Searching S3 bucket with query: "${query}"`);
     
     // List all objects from S3 to search through them
     const allItems: FileItem[] = [];
@@ -391,7 +392,7 @@ export async function searchFiles(
       continuationToken = s3Response.NextContinuationToken;
     }
     
-    console.log(`✅ Found ${allItems.length} files matching search query`);
+    logger.info(`✅ Found ${allItems.length} files matching search query`);
     
     return {
       results: allItems.slice(0, limit),
@@ -401,7 +402,7 @@ export async function searchFiles(
     };
     
   } catch (error) {
-    console.error('❌ Error searching files in S3:', error);
+    logger.error('❌ Error searching files in S3:', error);
     throw new Error('Failed to search files');
   }
 }
@@ -442,7 +443,7 @@ export async function getFileMetadata(objectKey: string, tenantId?: string): Pro
     };
     
   } catch (error) {
-    console.error('❌ Error getting file metadata:', error);
+    logger.error('❌ Error getting file metadata:', error);
     return null;
   }
 }
@@ -456,7 +457,7 @@ export async function moveFile(
   tenantId?: string
 ): Promise<boolean> {
   try {
-    console.log(`📦 Moving file from ${oldKey} to ${newKey}`);
+    logger.info(`📦 Moving file from ${oldKey} to ${newKey}`);
     
     // Copy object to new location
     const copyCommand = new CopyObjectCommand({
@@ -482,7 +483,7 @@ export async function moveFile(
     return true;
     
   } catch (error) {
-    console.error('❌ Error moving file:', error);
+    logger.error('❌ Error moving file:', error);
     throw new Error('Failed to move file');
   }
 }
@@ -492,7 +493,7 @@ export async function moveFile(
  */
 export async function deleteFolder(folderPath: string, tenantId?: string): Promise<boolean> {
   try {
-    console.log(`🗑️ Deleting folder: ${folderPath}`);
+    logger.info(`🗑️ Deleting folder: ${folderPath}`);
     
     // Ensure folder path ends with /
     const normalizedPath = folderPath.endsWith('/') ? folderPath : folderPath + '/';
@@ -507,7 +508,7 @@ export async function deleteFolder(folderPath: string, tenantId?: string): Promi
     const listResponse = await s3Client.send(listCommand);
     
     if (!listResponse.Contents || listResponse.Contents.length === 0) {
-      console.log(`📁 Folder ${folderPath} is empty, nothing to delete`);
+      logger.info(`📁 Folder ${folderPath} is empty, nothing to delete`);
       return true;
     }
     
@@ -519,7 +520,7 @@ export async function deleteFolder(folderPath: string, tenantId?: string): Promi
           Key: object.Key
         });
         await s3Client.send(deleteCommand);
-        console.log(`🗑️ Deleted file: ${object.Key}`);
+        logger.info(`🗑️ Deleted file: ${object.Key}`);
       }
     });
     
@@ -529,11 +530,11 @@ export async function deleteFolder(folderPath: string, tenantId?: string): Promi
     folderCache.clear();
     fileListCache.clear();
     
-    console.log(`✅ Successfully deleted folder: ${folderPath}`);
+    logger.info(`✅ Successfully deleted folder: ${folderPath}`);
     return true;
     
   } catch (error) {
-    console.error('❌ Error deleting folder:', error);
+    logger.error('❌ Error deleting folder:', error);
     throw new Error('Failed to delete folder');
   }
 }
@@ -543,7 +544,7 @@ export async function deleteFolder(folderPath: string, tenantId?: string): Promi
  */
 export async function deleteFile(objectKey: string, tenantId?: string): Promise<boolean> {
   try {
-    console.log(`🗑️ Deleting: ${objectKey}`);
+    logger.info(`🗑️ Deleting: ${objectKey}`);
     
     // Check if it's a folder (ends with /) or a file
     if (objectKey.endsWith('/')) {
@@ -562,12 +563,12 @@ export async function deleteFile(objectKey: string, tenantId?: string): Promise<
       folderCache.clear();
       fileListCache.clear();
       
-      console.log(`✅ Successfully deleted file: ${objectKey}`);
+      logger.info(`✅ Successfully deleted file: ${objectKey}`);
       return true;
     }
     
   } catch (error) {
-    console.error('❌ Error deleting:', error);
+    logger.error('❌ Error deleting:', error);
     throw new Error('Failed to delete');
   }
 }
@@ -588,7 +589,7 @@ async function getFileCount(folderPath: string): Promise<number> {
     return s3Response.KeyCount || 0;
     
   } catch (error) {
-    console.error('❌ Error getting file count:', error);
+    logger.error('❌ Error getting file count:', error);
     return 0;
   }
 }
@@ -653,7 +654,7 @@ export async function getStorageStats(tenantId?: string): Promise<{
     return stats;
     
   } catch (error) {
-    console.error('❌ Error getting storage stats:', error);
+    logger.error('❌ Error getting storage stats:', error);
     throw new Error('Failed to get storage statistics');
   }
 }
@@ -687,7 +688,7 @@ export function clearCache(): void {
   cacheStats.hits = 0;
   cacheStats.misses = 0;
   cacheStats.evictions = 0;
-  console.log('🧹 All caches cleared');
+  logger.info('🧹 All caches cleared');
 }
 
 /**
@@ -710,5 +711,5 @@ export function clearCacheForPrefix(prefix: string): void {
     }
   }
   
-  console.log(`🧹 Cache cleared for prefix: ${normalizedPrefix}`);
+  logger.info(`🧹 Cache cleared for prefix: ${normalizedPrefix}`);
 }

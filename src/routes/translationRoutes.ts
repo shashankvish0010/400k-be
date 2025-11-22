@@ -3,6 +3,7 @@ import multer from 'multer';
 import { authenticateToken } from '../middleware/auth';
 import { aiService } from '../services/aiService';
 import { extractText } from '../services/textExtractors';
+import logger from '../utils/logger';
 
 interface AuthenticatedRequest extends Request {
   user?: {
@@ -59,7 +60,7 @@ router.get('/languages', async (req: Request, res: Response) => {
     });
 
   } catch (error: any) {
-    console.error('❌ Languages fetch error:', error);
+    logger.error('❌ Languages fetch error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to fetch supported languages', 
@@ -70,7 +71,7 @@ router.get('/languages', async (req: Request, res: Response) => {
 
 // Test endpoint to check auth middleware
 router.get('/test-auth', authenticateToken, (req: AuthenticatedRequest, res: Response) => {
-  console.log('🧪 Test auth endpoint hit');
+  logger.info('🧪 Test auth endpoint hit');
   res.json({
     success: true,
     message: 'Authentication test successful',
@@ -88,7 +89,7 @@ router.use(authenticateToken);
 // Translate text
 router.post('/translate', async (req: AuthenticatedRequest, res: Response) => {
   try {
-    console.log('🌐 Translation route hit:', {
+    logger.info('🌐 Translation route hit:', {
       method: req.method,
       url: req.url,
       headers: {
@@ -101,7 +102,7 @@ router.post('/translate', async (req: AuthenticatedRequest, res: Response) => {
 
     const { text, sourceLanguage, targetLanguage, options = {} } = req.body;
     
-    console.log('📝 Translation request data:', {
+    logger.info('📝 Translation request data:', {
       textLength: text ? text.length : 0,
       sourceLanguage,
       targetLanguage,
@@ -111,7 +112,7 @@ router.post('/translate', async (req: AuthenticatedRequest, res: Response) => {
     });
     
     if (!text || !sourceLanguage || !targetLanguage) {
-      console.log('❌ Missing required fields:', { text: !!text, sourceLanguage, targetLanguage });
+      logger.info('❌ Missing required fields:', { text: !!text, sourceLanguage, targetLanguage });
       return res.status(400).json({ 
         success: false, 
         message: 'Text, source language, and target language are required' 
@@ -121,7 +122,7 @@ router.post('/translate', async (req: AuthenticatedRequest, res: Response) => {
     // Check text length limits
     const MAX_TEXT_LENGTH = 100000; // 100k characters
     if (text.length > MAX_TEXT_LENGTH) {
-      console.log('❌ Text too long:', { textLength: text.length, maxLength: MAX_TEXT_LENGTH });
+      logger.info('❌ Text too long:', { textLength: text.length, maxLength: MAX_TEXT_LENGTH });
       return res.status(400).json({ 
         success: false, 
         message: `Text is too long. Maximum ${MAX_TEXT_LENGTH.toLocaleString()} characters allowed. Your text has ${text.length.toLocaleString()} characters.` 
@@ -130,11 +131,11 @@ router.post('/translate', async (req: AuthenticatedRequest, res: Response) => {
 
     const userId = req.user?.userId || req.user?.id;
     if (!userId) {
-      console.log('❌ No user ID found in request:', { user: req.user });
+      logger.info('❌ No user ID found in request:', { user: req.user });
       return res.status(401).json({ success: false, message: 'User not authenticated' });
     }
 
-    console.log('🌐 Translation request:', {
+    logger.info('🌐 Translation request:', {
       textLength: text.length,
       sourceLanguage,
       targetLanguage,
@@ -175,7 +176,7 @@ router.post('/translate', async (req: AuthenticatedRequest, res: Response) => {
         }
       });
     } catch (translationError) {
-      console.error('❌ AI translation failed:', translationError);
+      logger.error('❌ AI translation failed:', translationError);
       
       // Fallback to mock response if AI service fails
       const mockTranslation = `
@@ -214,7 +215,7 @@ Please check your AI service configuration and try again.
     }
 
   } catch (error: any) {
-    console.error('❌ Translation error:', error);
+    logger.error('❌ Translation error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Translation failed', 
@@ -248,7 +249,7 @@ router.post('/batch', async (req: AuthenticatedRequest, res: Response) => {
       return res.status(401).json({ success: false, message: 'User not authenticated' });
     }
 
-    console.log('🌐 Batch translation request:', {
+    logger.info('🌐 Batch translation request:', {
       textCount: texts.length,
       sourceLanguage,
       targetLanguage,
@@ -273,7 +274,7 @@ router.post('/batch', async (req: AuthenticatedRequest, res: Response) => {
             processingTime: '0.8s'
           };
         } catch (error) {
-          console.error(`❌ Translation failed for text ${index + 1}:`, error);
+          logger.error(`❌ Translation failed for text ${index + 1}:`, error);
           return {
             originalText: text,
             translatedText: `[Error] Translation failed for this text: ${text}`,
@@ -300,7 +301,7 @@ router.post('/batch', async (req: AuthenticatedRequest, res: Response) => {
         }
       });
     } catch (batchError) {
-      console.error('❌ AI batch translation failed:', batchError);
+      logger.error('❌ AI batch translation failed:', batchError);
       
       // Fallback to mock responses if AI service fails
       const mockTranslations = texts.map((text: string, index: number) => ({
@@ -326,7 +327,7 @@ router.post('/batch', async (req: AuthenticatedRequest, res: Response) => {
     }
 
   } catch (error: any) {
-    console.error('❌ Batch translation error:', error);
+    logger.error('❌ Batch translation error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Batch translation failed', 
@@ -352,7 +353,7 @@ router.post('/detect', async (req: AuthenticatedRequest, res: Response) => {
       return res.status(401).json({ success: false, message: 'User not authenticated' });
     }
 
-    console.log('🔍 Language detection request:', {
+    logger.info('🔍 Language detection request:', {
       textLength: text.length,
       userId
     });
@@ -375,7 +376,7 @@ router.post('/detect', async (req: AuthenticatedRequest, res: Response) => {
         }
       });
     } catch (detectionError) {
-      console.error('❌ AI language detection failed:', detectionError);
+      logger.error('❌ AI language detection failed:', detectionError);
       
       // Fallback to mock response if AI service fails
       const mockDetection = {
@@ -397,7 +398,7 @@ router.post('/detect', async (req: AuthenticatedRequest, res: Response) => {
     }
 
   } catch (error: any) {
-    console.error('❌ Language detection error:', error);
+    logger.error('❌ Language detection error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Language detection failed', 
@@ -430,7 +431,7 @@ router.post('/translate-text', authenticateToken, async (req: AuthenticatedReque
       return res.status(401).json({ success: false, message: 'User not authenticated' });
     }
 
-    console.log(`🌐 Starting text translation for: ${fileName || 'Document'}`);
+    logger.info(`🌐 Starting text translation for: ${fileName || 'Document'}`);
 
     // Check text length limits
     const MAX_TEXT_LENGTH = 200000;
@@ -449,7 +450,7 @@ router.post('/translate-text', authenticateToken, async (req: AuthenticatedReque
     
     if (text.length <= CHUNK_SIZE) {
       // Small text - translate directly
-      console.log(`🌐 Translating small text (${text.length} chars)...`);
+      logger.info(`🌐 Translating small text (${text.length} chars)...`);
       const translationResult = await aiService.translateText(text, {
         sourceLanguage,
         targetLanguage,
@@ -459,7 +460,7 @@ router.post('/translate-text', authenticateToken, async (req: AuthenticatedReque
       translatedText = translationResult.translatedText;
     } else {
       // Large text - chunk and translate
-      console.log(`📦 Text is large (${text.length} chars), chunking for translation...`);
+      logger.info(`📦 Text is large (${text.length} chars), chunking for translation...`);
       
       const chunks = [];
       for (let i = 0; i < text.length; i += CHUNK_SIZE - OVERLAP) {
@@ -467,7 +468,7 @@ router.post('/translate-text', authenticateToken, async (req: AuthenticatedReque
         chunks.push(chunk);
       }
       
-      console.log(`📊 Translation chunking details:`, {
+      logger.info(`📊 Translation chunking details:`, {
         textLength: text.length,
         chunkSize: CHUNK_SIZE,
         overlap: OVERLAP,
@@ -480,7 +481,7 @@ router.post('/translate-text', authenticateToken, async (req: AuthenticatedReque
       // Translate each chunk
       const translatedChunks = [];
       for (let i = 0; i < chunks.length; i++) {
-        console.log(`🔄 Translating chunk ${i + 1}/${chunks.length}...`);
+        logger.info(`🔄 Translating chunk ${i + 1}/${chunks.length}...`);
         
         const translationResult = await aiService.translateText(chunks[i], {
           sourceLanguage,
@@ -496,7 +497,7 @@ router.post('/translate-text', authenticateToken, async (req: AuthenticatedReque
       translatedText = translatedChunks.join('\n\n');
     }
 
-    console.log(`✅ Translation completed successfully (${translatedText.length} characters)`);
+    logger.info(`✅ Translation completed successfully (${translatedText.length} characters)`);
 
     return res.json({
       success: true,
@@ -517,7 +518,7 @@ router.post('/translate-text', authenticateToken, async (req: AuthenticatedReque
       }
     });
   } catch (error: any) {
-    console.error('Text translation error:', error);
+    logger.error('Text translation error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to translate text', 
@@ -551,7 +552,7 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
       return res.status(401).json({ success: false, message: 'User not authenticated' });
     }
 
-    console.log('📄 Document translation request:', {
+    logger.info('📄 Document translation request:', {
       fileName: file.originalname,
       fileSize: file.size,
       sourceLanguage,
@@ -561,7 +562,7 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
 
     // Extract text from the document
     const contentType = file.mimetype || 'application/pdf';
-    console.log(`🔍 Extracting text from ${contentType} file...`);
+    logger.info(`🔍 Extracting text from ${contentType} file...`);
     
     const extractResult = await extractText(file.buffer, contentType, file.originalname);
     
@@ -573,7 +574,7 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
       });
     }
 
-    console.log(`✅ Extracted ${extractResult.text.length} characters of text`);
+    logger.info(`✅ Extracted ${extractResult.text.length} characters of text`);
 
     // Check if the extracted text is just an error message
     if (extractResult.text.includes('Unable to extract text from this PDF') || 
@@ -588,7 +589,7 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
     // Check extracted text length limits
     const MAX_DOCUMENT_TEXT_LENGTH = 200000; // 200k characters for documents
     if (extractResult.text.length > MAX_DOCUMENT_TEXT_LENGTH) {
-      console.log('❌ Document text too long:', { 
+      logger.info('❌ Document text too long:', { 
         textLength: extractResult.text.length, 
         maxLength: MAX_DOCUMENT_TEXT_LENGTH 
       });
@@ -608,7 +609,7 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
     
     if (text.length <= CHUNK_SIZE) {
       // Small document - translate directly
-      console.log(`🌐 Translating small document...`);
+      logger.info(`🌐 Translating small document...`);
       const translationResult = await aiService.translateText(text, {
         sourceLanguage,
         targetLanguage,
@@ -618,7 +619,7 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
       translatedText = translationResult.translatedText;
     } else {
       // Large document - chunk and translate
-      console.log(`📦 Document is large (${text.length} chars), chunking for translation...`);
+      logger.info(`📦 Document is large (${text.length} chars), chunking for translation...`);
       
       const chunks = [];
       for (let i = 0; i < text.length; i += CHUNK_SIZE - OVERLAP) {
@@ -626,7 +627,7 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
         chunks.push(chunk);
       }
       
-      console.log(`📊 Translation chunking details:`, {
+      logger.info(`📊 Translation chunking details:`, {
         textLength: text.length,
         chunkSize: CHUNK_SIZE,
         overlap: OVERLAP,
@@ -639,7 +640,7 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
       // Translate each chunk
       const translatedChunks = [];
       for (let i = 0; i < chunks.length; i++) {
-        console.log(`🔄 Translating chunk ${i + 1}/${chunks.length}...`);
+        logger.info(`🔄 Translating chunk ${i + 1}/${chunks.length}...`);
         
         const translationResult = await aiService.translateText(chunks[i], {
           sourceLanguage,
@@ -655,7 +656,7 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
       translatedText = translatedChunks.join(' ');
     }
 
-    console.log(`✅ Translation completed successfully (${translatedText.length} characters)`);
+    logger.info(`✅ Translation completed successfully (${translatedText.length} characters)`);
 
     return res.json({
       success: true,
@@ -676,7 +677,7 @@ router.post('/translate-document', upload.single('document'), authenticateToken,
       }
     });
   } catch (error: any) {
-    console.error('Document translation error:', error);
+    logger.error('Document translation error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to translate document', 

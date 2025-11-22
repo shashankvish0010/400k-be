@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { AppDataSource } from '../Database/config/database';
 import { User } from '../Database/models/User';
 import jwt from 'jsonwebtoken';
+import logger from '../utils/logger';
 
 const userRepository = AppDataSource.getRepository(User);
 
@@ -112,7 +113,7 @@ export const signup = async (req: Request, res: Response): Promise<Response> => 
     });
 
   } catch (error: any) {
-    console.error('Signup error:', error);
+    logger.error('Signup error:', error);
     return res.status(500).json({
       success: false,
       message: 'Server error during registration',
@@ -191,7 +192,7 @@ export const login = async (req: Request, res: Response): Promise<Response> => {
     });
 
   } catch (error: any) {
-    console.error('Login error:', error);
+    logger.error('Login error:', error);
     return res.status(500).json({
       success: false,
       message: 'Server error during login',
@@ -231,7 +232,7 @@ export const getProfile = async (req: Request, res: Response): Promise<Response>
     });
 
   } catch (error: any) {
-    console.error('Get profile error:', error);
+    logger.error('Get profile error:', error);
     return res.status(500).json({
       success: false,
       message: 'Server error',

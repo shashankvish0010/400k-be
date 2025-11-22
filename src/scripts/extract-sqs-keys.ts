@@ -12,6 +12,7 @@ import { AppDataSource } from '../Database/config/database';
 import { receiveIngest } from '../services/sqsService';
 import { getS3ObjectMetadata, upsertManifestEntry } from '../services/s3DiscoveryService';
 import { IngestMessageBody } from '../services/sqsService';
+import logger from '../utils/logger';
 
 dotenv.config();
 
@@ -24,12 +25,12 @@ interface ExtractionStats {
 }
 
 async function extractSqsKeys(): Promise<void> {
-  console.log('🚀 Starting SQS key extraction...');
-  console.log('📋 This script will read SQS messages (without deleting) to extract S3 keys');
-  console.log('⚠️  Messages will remain in the queue for workers to process\n');
+  logger.info('🚀 Starting SQS key extraction...');
+  logger.info('📋 This script will read SQS messages (without deleting) to extract S3 keys');
+  logger.info('⚠️  Messages will remain in the queue for workers to process\n');
 
   await AppDataSource.initialize();
-  console.log('✅ Database connected\n');
+  logger.info('✅ Database connected\n');
 
   const stats: ExtractionStats = {
     totalMessagesRead: 0,
@@ -51,7 +52,7 @@ async function extractSqsKeys(): Promise<void> {
       if (messages.length === 0) {
         emptyReceives++;
         if (emptyReceives % 3 === 0) {
-          console.log(`📭 No messages received (${emptyReceives}/${MAX_EMPTY_RECEIVES} empty receives)`);
+          logger.info(`📭 No messages received (${emptyReceives}/${MAX_EMPTY_RECEIVES} empty receives)`);
         }
         continue;
       }
@@ -77,7 +78,7 @@ async function extractSqsKeys(): Promise<void> {
           const s3Key = body.key;
 
           if (!s3Key) {
-            console.warn('⚠️  Message missing s3 key:', message.MessageId);
+            logger.warn('⚠️  Message missing s3 key:', message.MessageId);
             continue;
           }
 
@@ -87,7 +88,7 @@ async function extractSqsKeys(): Promise<void> {
           }
 
           // Get S3 metadata
-          console.log(`📄 Processing: ${s3Key}`);
+          logger.info(`📄 Processing: ${s3Key}`);
           const metadata = await getS3ObjectMetadata(s3Key);
 
           // Upsert to manifest with status='processing' (already queued)
@@ -104,10 +105,10 @@ async function extractSqsKeys(): Promise<void> {
 
           // Log progress every 100 keys
           if (stats.keysExtracted % 100 === 0) {
-            console.log(`📊 Progress: ${stats.keysExtracted} keys extracted, ${stats.manifestEntriesCreated} manifest entries created`);
+            logger.info(`📊 Progress: ${stats.keysExtracted} keys extracted, ${stats.manifestEntriesCreated} manifest entries created`);
           }
         } catch (error: any) {
-          console.error(`❌ Error processing message ${message.MessageId}:`, error.message);
+          logger.error(`❌ Error processing message ${message.MessageId}:`, error.message);
           stats.errors++;
         }
       }
@@ -116,38 +117,38 @@ async function extractSqsKeys(): Promise<void> {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
 
-    console.log('\n✅ Extraction complete!\n');
-    console.log('📊 Final Statistics:');
-    console.log(`   Total messages read: ${stats.totalMessagesRead}`);
-    console.log(`   Valid SPLIT_DOCUMENT messages: ${stats.validSplitDocumentMessages}`);
-    console.log(`   Keys extracted: ${stats.keysExtracted}`);
-    console.log(`   Manifest entries created: ${stats.manifestEntriesCreated}`);
-    console.log(`   Errors: ${stats.errors}`);
+    logger.info('\n✅ Extraction complete!\n');
+    logger.info('📊 Final Statistics:');
+    logger.info(`   Total messages read: ${stats.totalMessagesRead}`);
+    logger.info(`   Valid SPLIT_DOCUMENT messages: ${stats.validSplitDocumentMessages}`);
+    logger.info(`   Keys extracted: ${stats.keysExtracted}`);
+    logger.info(`   Manifest entries created: ${stats.manifestEntriesCreated}`);
+    logger.info(`   Errors: ${stats.errors}`);
 
     if (stats.keysExtracted === 0) {
-      console.log('\n⚠️  No keys were extracted. This could mean:');
-      console.log('   - Queue is empty');
-      console.log('   - Messages are not SPLIT_DOCUMENT type');
-      console.log('   - All messages were already processed');
+      logger.info('\n⚠️  No keys were extracted. This could mean:');
+      logger.info('   - Queue is empty');
+      logger.info('   - Messages are not SPLIT_DOCUMENT type');
+      logger.info('   - All messages were already processed');
     }
 
   } catch (error: any) {
-    console.error('❌ Fatal error during extraction:', error);
+    logger.error('❌ Fatal error during extraction:', error);
     throw error;
   } finally {
     await AppDataSource.destroy();
-    console.log('\n✅ Database connection closed');
+    logger.info('\n✅ Database connection closed');
   }
 }
 
 // Run the script
 extractSqsKeys()
   .then(() => {
-    console.log('\n🎉 Script completed successfully');
+    logger.info('\n🎉 Script completed successfully');
     process.exit(0);
   })
   .catch((error) => {
-    console.error('\n💥 Script failed:', error);
+    logger.error('\n💥 Script failed:', error);
     process.exit(1);
   });
 

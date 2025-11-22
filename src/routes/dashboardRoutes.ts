@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { authenticateToken } from '../middleware/auth';
 import { ingestionWorker } from '../workers/ingestionWorker';
 import { getQueueMessageCount } from '../services/sqsService';
+import logger from '../utils/logger';
 
 const router = Router();
 
@@ -42,7 +43,7 @@ router.get('/processing-stats', async (req: any, res) => {
       progressPercentage: 0
     };
     
-    console.log('📊 Processing Stats:', stats);
+    logger.info('📊 Processing Stats:', stats);
     
     res.json({
       success: true,
@@ -51,7 +52,7 @@ router.get('/processing-stats', async (req: any, res) => {
     });
     
   } catch (error: any) {
-    console.error('❌ Failed to get processing stats:', error);
+    logger.error('❌ Failed to get processing stats:', error);
     res.status(500).json({
       success: false,
       message: 'Failed to get processing statistics',

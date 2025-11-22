@@ -13,6 +13,7 @@ import { ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { bulkInsertManifestEntries } from '../services/s3DiscoveryService';
 import fs from 'fs/promises';
 import path from 'path';
+import logger from '../utils/logger';
 
 dotenv.config();
 
@@ -46,14 +47,14 @@ async function saveProgress(state: ProgressState): Promise<void> {
 }
 
 async function migrateS3Documents(prefix?: string, startAfter?: string): Promise<void> {
-  console.log('🚀 Starting S3 document migration...');
-  console.log(`📦 Bucket: ${BUCKET}`);
-  if (prefix) console.log(`📁 Prefix: ${prefix}`);
-  if (startAfter) console.log(`📍 Start after: ${startAfter}`);
-  console.log('');
+  logger.info('🚀 Starting S3 document migration...');
+  logger.info(`📦 Bucket: ${BUCKET}`);
+  if (prefix) logger.info(`📁 Prefix: ${prefix}`);
+  if (startAfter) logger.info(`📍 Start after: ${startAfter}`);
+  logger.info('');
 
   await AppDataSource.initialize();
-  console.log('✅ Database connected\n');
+  logger.info('✅ Database connected\n');
 
   // Load previous progress if exists
   const previousProgress = await loadProgress();
@@ -91,7 +92,7 @@ async function migrateS3Documents(prefix?: string, startAfter?: string): Promise
         const objects = response.Contents || [];
 
         if (objects.length === 0) {
-          console.log('📭 No more objects to process');
+          logger.info('📭 No more objects to process');
           break;
         }
 
@@ -117,7 +118,7 @@ async function migrateS3Documents(prefix?: string, startAfter?: string): Promise
           stats.newlyAddedToManifest += inserted;
           stats.alreadyInManifest += (currentBatch.length - inserted);
           
-          console.log(`📊 Progress: ${stats.totalS3ObjectsScanned} scanned, ${stats.newlyAddedToManifest} new, ${stats.alreadyInManifest} existing`);
+          logger.info(`📊 Progress: ${stats.totalS3ObjectsScanned} scanned, ${stats.newlyAddedToManifest} new, ${stats.alreadyInManifest} existing`);
           
           currentBatch = [];
         }
@@ -134,11 +135,11 @@ async function migrateS3Documents(prefix?: string, startAfter?: string): Promise
 
         // Log progress every 1000 objects
         if (stats.totalS3ObjectsScanned % 1000 === 0) {
-          console.log(`📊 Progress: ${stats.totalS3ObjectsScanned} objects scanned`);
+          logger.info(`📊 Progress: ${stats.totalS3ObjectsScanned} objects scanned`);
         }
 
       } catch (error: any) {
-        console.error('❌ Error listing S3 objects:', error.message);
+        logger.error('❌ Error listing S3 objects:', error.message);
         stats.errors++;
         
         // Retry after delay
@@ -153,27 +154,27 @@ async function migrateS3Documents(prefix?: string, startAfter?: string): Promise
       stats.alreadyInManifest += (currentBatch.length - inserted);
     }
 
-    console.log('\n✅ Migration complete!\n');
-    console.log('📊 Final Statistics:');
-    console.log(`   Total S3 objects scanned: ${stats.totalS3ObjectsScanned}`);
-    console.log(`   Already in manifest: ${stats.alreadyInManifest}`);
-    console.log(`   Newly added to manifest: ${stats.newlyAddedToManifest}`);
-    console.log(`   Errors: ${stats.errors}`);
+    logger.info('\n✅ Migration complete!\n');
+    logger.info('📊 Final Statistics:');
+    logger.info(`   Total S3 objects scanned: ${stats.totalS3ObjectsScanned}`);
+    logger.info(`   Already in manifest: ${stats.alreadyInManifest}`);
+    logger.info(`   Newly added to manifest: ${stats.newlyAddedToManifest}`);
+    logger.info(`   Errors: ${stats.errors}`);
 
     // Clean up progress file
     try {
       await fs.unlink(PROGRESS_FILE);
-      console.log('\n🗑️  Progress file cleaned up');
+      logger.info('\n🗑️  Progress file cleaned up');
     } catch {
       // Ignore if file doesn't exist
     }
 
   } catch (error: any) {
-    console.error('❌ Fatal error during migration:', error);
+    logger.error('❌ Fatal error during migration:', error);
     throw error;
   } finally {
     await AppDataSource.destroy();
-    console.log('\n✅ Database connection closed');
+    logger.info('\n✅ Database connection closed');
   }
 }
 
@@ -195,11 +196,11 @@ for (let i = 0; i < args.length; i++) {
 // Run the script
 migrateS3Documents(prefix, startAfter)
   .then(() => {
-    console.log('\n🎉 Script completed successfully');
+    logger.info('\n🎉 Script completed successfully');
     process.exit(0);
   })
   .catch((error) => {
-    console.error('\n💥 Script failed:', error);
+    logger.error('\n💥 Script failed:', error);
     process.exit(1);
   });
 

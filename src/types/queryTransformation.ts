@@ -36,6 +36,16 @@ export interface QuerySpec {
   limit?: number; // Result limit (default: 30)
   confidence: number; // 0-1 confidence score
   notes?: string; // Optional free-form explanation for debugging
+  // Enhanced routing fields
+  routing_decision?: {
+    needsRAG: boolean;
+    needsWeb: boolean;
+    useMemory: boolean;
+    confidence: number;
+    reasoning: string;
+  };
+  memory_references?: string[]; // Document IDs from previous searches
+  filter_instructions?: string; // For follow-up queries (e.g., "filter court orders")
 }
 
 export interface ConversationContext {

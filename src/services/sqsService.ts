@@ -1,11 +1,12 @@
 import { SQSClient, SendMessageCommand, ReceiveMessageCommand, DeleteMessageCommand, GetQueueAttributesCommand } from '@aws-sdk/client-sqs';
+import logger from '../utils/logger';
 
 const SQS_REGION = (process.env.AWS_REGION as string) || (process.env.SQS_REGION as string);
 export const SQS_QUEUE_URL = process.env.SQS_QUEUE_URL as string;
 
 if (!SQS_QUEUE_URL) {
   // eslint-disable-next-line no-console
-  console.warn('SQS queue URL not configured. Set SQS_QUEUE_URL to enable ingestion worker.');
+  logger.warn('SQS queue URL not configured. Set SQS_QUEUE_URL to enable ingestion worker.');
 }
 
 export const sqsClient = new SQSClient({
@@ -46,11 +47,11 @@ export interface IngestMessageBody {
 
 export const enqueueIngest = async (msg: IngestMessageBody): Promise<void> => {
   if (!SQS_QUEUE_URL) {
-    console.warn('⚠️ SQS queue URL not configured. Set SQS_QUEUE_URL to enable ingestion worker.');
+    logger.warn('⚠️ SQS queue URL not configured. Set SQS_QUEUE_URL to enable ingestion worker.');
     return;
   }
   
-  console.log('📤 Enqueuing SQS message:', {
+  logger.info('📤 Enqueuing SQS message:', {
     type: msg.type,
     bucket: msg.bucket,
     key: msg.key,
@@ -68,23 +69,23 @@ export const enqueueIngest = async (msg: IngestMessageBody): Promise<void> => {
   
   try {
     const result = await sqsClient.send(command);
-    console.log('✅ SQS message enqueued successfully:', {
+    logger.info('✅ SQS message enqueued successfully:', {
       messageId: result.MessageId,
       queueUrl: SQS_QUEUE_URL
     });
   } catch (error) {
-    console.error('❌ Failed to enqueue SQS message:', error);
+    logger.error('❌ Failed to enqueue SQS message:', error);
     throw error;
   }
 };
 
 export const receiveIngest = async (max = 5, waitSeconds = 10) => {
   if (!SQS_QUEUE_URL) {
-    console.warn('⚠️ SQS queue URL not configured. Cannot receive messages.');
+    logger.warn('⚠️ SQS queue URL not configured. Cannot receive messages.');
     return [];
   }
   
-  console.log(`🔍 Polling SQS queue (max: ${max}, wait: ${waitSeconds}s)...`);
+  logger.info(`🔍 Polling SQS queue (max: ${max}, wait: ${waitSeconds}s)...`);
   
   const command = new ReceiveMessageCommand({
     QueueUrl: SQS_QUEUE_URL,
@@ -98,32 +99,32 @@ export const receiveIngest = async (max = 5, waitSeconds = 10) => {
     const messageCount = res.Messages?.length || 0;
     
     if (messageCount > 0) {
-      console.log(`📨 Received ${messageCount} message(s) from SQS queue`);
+      logger.info(`📨 Received ${messageCount} message(s) from SQS queue`);
       res.Messages?.forEach((msg, index) => {
-        console.log(`  Message ${index + 1}:`, {
+        logger.info(`  Message ${index + 1}:`, {
           messageId: msg.MessageId,
           receiptHandle: msg.ReceiptHandle?.substring(0, 20) + '...',
           bodyPreview: msg.Body?.substring(0, 100) + (msg.Body && msg.Body.length > 100 ? '...' : '')
         });
       });
     } else {
-      console.log('📭 No messages received from SQS queue');
+      logger.info('📭 No messages received from SQS queue');
     }
     
     return res.Messages || [];
   } catch (error) {
-    console.error('❌ Failed to receive messages from SQS:', error);
+    logger.error('❌ Failed to receive messages from SQS:', error);
     throw error;
   }
 };
 
 export const deleteMessage = async (receiptHandle: string) => {
   if (!SQS_QUEUE_URL) {
-    console.warn('⚠️ SQS queue URL not configured. Cannot delete message.');
+    logger.warn('⚠️ SQS queue URL not configured. Cannot delete message.');
     return;
   }
   
-  console.log('🗑️ Deleting SQS message:', {
+  logger.info('🗑️ Deleting SQS message:', {
     receiptHandle: receiptHandle.substring(0, 20) + '...'
   });
   
@@ -133,9 +134,9 @@ export const deleteMessage = async (receiptHandle: string) => {
       ReceiptHandle: receiptHandle 
     });
     await sqsClient.send(command);
-    console.log('✅ SQS message deleted successfully');
+    logger.info('✅ SQS message deleted successfully');
   } catch (error) {
-    console.error('❌ Failed to delete SQS message:', error);
+    logger.error('❌ Failed to delete SQS message:', error);
     throw error;
   }
 };
@@ -145,7 +146,7 @@ export const deleteMessage = async (receiptHandle: string) => {
  */
 export const getQueueMessageCount = async (): Promise<number> => {
   if (!SQS_QUEUE_URL) {
-    console.warn('⚠️ SQS queue URL not configured. Cannot get queue attributes.');
+    logger.warn('⚠️ SQS queue URL not configured. Cannot get queue attributes.');
     return 0;
   }
   
@@ -162,11 +163,11 @@ export const getQueueMessageCount = async (): Promise<number> => {
     // Total pending = visible messages + messages being processed
     const totalPending = visible + inFlight;
     
-    console.log(`📊 SQS Queue Status: ${visible} visible, ${inFlight} in-flight, ${totalPending} total pending`);
+    logger.info(`📊 SQS Queue Status: ${visible} visible, ${inFlight} in-flight, ${totalPending} total pending`);
     
     return totalPending;
   } catch (error) {
-    console.error('❌ Failed to get queue message count:', error);
+    logger.error('❌ Failed to get queue message count:', error);
     return 0;
   }
 };

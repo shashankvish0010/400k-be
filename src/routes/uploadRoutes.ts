@@ -4,6 +4,7 @@ import { authenticateToken } from '../middleware/auth';
 import { getPresignedPutUrl } from '../services/s3Service';
 import { enqueueIngest } from '../services/sqsService';
 import { v4 as uuidv4 } from 'uuid';
+import logger from '../utils/logger';
 
 const router = Router();
 
@@ -63,7 +64,7 @@ router.post('/presigned-large', authenticateToken, async (req: AuthenticatedRequ
     const uploadUrl = await getPresignedPutUrl(objectKey, contentType, 900);
     
     const fileSizeMB = fileSize ? Math.round(fileSize / 1024 / 1024) : 0;
-    console.log(`✅ Presigned URL: ${fileSizeMB}MB, ${contentType}`);
+    logger.info(`✅ Presigned URL: ${fileSizeMB}MB, ${contentType}`);
     
     return res.json({
       success: true,
@@ -76,7 +77,7 @@ router.post('/presigned-large', authenticateToken, async (req: AuthenticatedRequ
     });
     
   } catch (error: any) {
-    console.error('❌ Failed to generate presigned URL:', error);
+    logger.error('❌ Failed to generate presigned URL:', error);
     return res.status(500).json({
       success: false,
       message: 'Failed to generate upload URL',
@@ -121,7 +122,7 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     // Only use page-level pipeline for large PDFs (never for text files, images, or CSV)
     const usePageLevelPipeline = isLargeFile && isPdf && !isTextFile && !isImageFile;
     
-    console.log(`📤 Processing: ${fileSizeMB}MB, OCR: ${requiresOCR}, Type: ${detectedContentType}, PDF: ${isPdf}, Text: ${isTextFile}, Image: ${isImageFile}, UsePageLevel: ${usePageLevelPipeline}`);
+    logger.info(`📤 Processing: ${fileSizeMB}MB, OCR: ${requiresOCR}, Type: ${detectedContentType}, PDF: ${isPdf}, Text: ${isTextFile}, Image: ${isImageFile}, UsePageLevel: ${usePageLevelPipeline}`);
     
     // Determine processing type based on file characteristics
     let processingType: 'INGEST_OBJECT' | 'PROCESS_LARGE_PDF' | 'PROCESS_MANY_PAGES_PDF' | 'PROCESS_IMAGE' | 'SPLIT_DOCUMENT' = 'INGEST_OBJECT';
@@ -155,7 +156,7 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
       maxRetries: 3 // Maximum 3 attempts
     });
     
-    console.log('✅ Queued successfully');
+    logger.info('✅ Queued successfully');
     
     return res.json({
       success: true,
@@ -176,7 +177,7 @@ router.post('/trigger-processing', authenticateToken, async (req: AuthenticatedR
     });
     
   } catch (error: any) {
-    console.error('❌ Failed to trigger processing:', error);
+    logger.error('❌ Failed to trigger processing:', error);
     return res.status(500).json({
       success: false,
       message: 'Failed to trigger processing',

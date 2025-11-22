@@ -1,4 +1,5 @@
 import { generateS3Url } from './s3Service';
+import logger from '../utils/logger';
 
 const BASE_URL = process.env.OPENSEARCH_URL as string;
 const USER = process.env.OPENSEARCH_USERNAME as string | undefined;
@@ -8,15 +9,24 @@ const EMBED_DIM = Number(process.env.EMBEDDING_DIM || 1536);
 export const CHUNKS_INDEX = process.env.OS_CHUNKS_INDEX || 'chunks';
 export const DOCS_INDEX = process.env.OS_DOCS_INDEX || 'documents';
 // Allow field/query-style overrides for compatibility with existing indices
-const VECTOR_FIELD = process.env.OS_VECTOR_FIELD || 'knn_vector';
+const VECTOR_FIELD = process.env.OS_VECTOR_FIELD || 'embedding';
 const TEXT_FIELD = process.env.OS_TEXT_FIELD || 'text';
 // 'knn' (default, nested object style) or 'neural' (OpenSearch Neural Search)
 const VECTOR_QUERY_STYLE = (process.env.OS_VECTOR_QUERY_STYLE || 'knn').toLowerCase();
 
 function buildVectorClause(queryVector: number[], size: number) {
+  const clauseInfo = {
+    vectorField: VECTOR_FIELD,
+    queryStyle: VECTOR_QUERY_STYLE,
+    vectorLength: queryVector.length,
+    size: size
+  };
+  // console.log('🔧 Building vector clause:', JSON.stringify(clauseInfo, null, 2));
+  logger.info('🔧 Building vector clause:', clauseInfo);
+  
   if (VECTOR_QUERY_STYLE === 'neural') {
     // { neural: { [field]: { query_vector, k } } }
-    return {
+    const clause = {
       neural: {
         [VECTOR_FIELD]: {
           query_vector: queryVector,
@@ -24,9 +34,11 @@ function buildVectorClause(queryVector: number[], size: number) {
         }
       }
     } as any;
+    logger.info('📋 Neural query clause:', JSON.stringify(clause, null, 2));
+    return clause;
   }
   // Default k-NN plugin nested style
-  return {
+  const clause = {
     knn: {
       [VECTOR_FIELD]: {
         vector: queryVector,
@@ -34,34 +46,85 @@ function buildVectorClause(queryVector: number[], size: number) {
       }
     }
   } as any;
+  logger.info('📋 KNN query clause:', JSON.stringify(clause, null, 2));
+  return clause;
 }
 
 // Check and fix index mapping if needed
 export async function validateAndFixIndexMapping(): Promise<void> {
   try {
-    console.log('🔍 Checking chunks index mapping...');
+    logger.info('🔍 Checking chunks index mapping...');
+    logger.info('📋 Requesting mapping for index:', CHUNKS_INDEX);
     const mapping = await request(`/${CHUNKS_INDEX}/_mapping`, { method: 'GET' });
     
+    // console.log('📦 Full mapping response:', JSON.stringify(mapping, null, 2));
+    logger.info('📦 Full mapping response:', JSON.stringify(mapping, null, 2));
+    
     const properties = mapping[CHUNKS_INDEX]?.mappings?.properties;
+    logger.info('📋 All available fields in index:', Object.keys(properties || {}));
+    
     const vectorField = properties?.[VECTOR_FIELD];
     
-    console.log('📋 Current vector field mapping:', {
+    const mappingInfo = {
       field: VECTOR_FIELD,
+      fieldExists: !!vectorField,
       type: vectorField?.type,
       dimension: vectorField?.dimension,
-      expected: 'knn_vector',
-      expectedDimension: EMBED_DIM
-    });
+      fullFieldDefinition: vectorField,
+      expected: 'embedding',
+      expectedType: 'knn_vector',
+      expectedDimension: EMBED_DIM,
+      allProperties: Object.keys(properties || {})
+    };
+    
+    // console.log('📋 Current vector field mapping:', JSON.stringify(mappingInfo, null, 2));
+    // console.log('📋 Vector field exists?', !!vectorField);
+    // console.log('📋 Vector field type:', vectorField?.type);
+    // console.log('📋 Vector field dimension:', vectorField?.dimension);
+    // console.log('📋 All available fields:', Object.keys(properties || {}));
+    
+    logger.info('📋 Current vector field mapping:', mappingInfo);
     
     if (vectorField?.type !== 'knn_vector' || vectorField?.dimension !== EMBED_DIM) {
-      console.log('❌ Invalid vector field mapping detected. Recreating index...');
+      // console.log('❌ Invalid vector field mapping detected. Recreating index...');
+      // console.log('   Current:', { type: vectorField?.type, dimension: vectorField?.dimension });
+      // console.log('   Expected:', { type: 'knn_vector', dimension: EMBED_DIM });
+      logger.info('❌ Invalid vector field mapping detected. Recreating index...');
+      logger.info('   Current:', { type: vectorField?.type, dimension: vectorField?.dimension });
+      logger.info('   Expected:', { type: 'knn_vector', dimension: EMBED_DIM });
       await recreateChunksIndex();
     } else {
-      console.log('✅ Vector field mapping is correct');
+      // Check if index has any documents with embeddings
+      try {
+        const stats = await request(`/${CHUNKS_INDEX}/_stats`, { method: 'GET' });
+        const docCount = stats?.indices?.[CHUNKS_INDEX]?.total?.docs?.count || 0;
+        // console.log('📊 Index document count:', docCount);
+        logger.info('📊 Index document count:', docCount);
+        
+        // Try to refresh the index to ensure ANN is built
+        try {
+          await request(`/${CHUNKS_INDEX}/_refresh`, { method: 'POST' });
+          // console.log('🔄 Index refreshed to ensure ANN is built');
+          logger.info('🔄 Index refreshed to ensure ANN is built');
+        } catch (refreshError) {
+          // console.warn('⚠️ Failed to refresh index:', refreshError);
+          logger.warn('⚠️ Failed to refresh index:', refreshError);
+        }
+      } catch (statsError) {
+        // console.warn('⚠️ Failed to get index stats:', statsError);
+        logger.warn('⚠️ Failed to get index stats:', statsError);
+      }
+      
+      // console.log('✅ Vector field mapping is correct');
+      logger.info('✅ Vector field mapping is correct');
     }
-  } catch (error) {
-    console.error('❌ Failed to validate index mapping:', error);
-    console.log('🔄 Attempting to recreate chunks index...');
+  } catch (error: any) {
+    logger.error('❌ Failed to validate index mapping:', {
+      error: error.message,
+      stack: error.stack,
+      fullError: JSON.stringify(error, null, 2)
+    });
+    logger.info('🔄 Attempting to recreate chunks index...');
     await recreateChunksIndex();
   }
 }
@@ -69,31 +132,31 @@ export async function validateAndFixIndexMapping(): Promise<void> {
 // Recreate chunks index with correct mapping
 async function recreateChunksIndex(): Promise<void> {
   try {
-    console.log('🗑️ Deleting existing chunks index...');
+    logger.info('🗑️ Deleting existing chunks index...');
     try {
       await request(`/${CHUNKS_INDEX}`, { method: 'DELETE' });
-      console.log('✅ Existing index deleted');
+      logger.info('✅ Existing index deleted');
     } catch (deleteError) {
-      console.log('ℹ️ Index may not exist, proceeding with creation');
+      logger.info('ℹ️ Index may not exist, proceeding with creation');
     }
     
     // Wait a moment for deletion to propagate
     await new Promise(resolve => setTimeout(resolve, 2000));
     
-    console.log('🔧 Creating new chunks index with correct mapping...');
+    logger.info('🔧 Creating new chunks index with correct mapping...');
     await ensureChunksIndex();
     
-    console.log('✅ Chunks index recreated successfully');
-    console.log('⚠️ Note: You will need to re-index your documents');
+    logger.info('✅ Chunks index recreated successfully');
+    logger.info('⚠️ Note: You will need to re-index your documents');
     
   } catch (error) {
-    console.error('❌ Failed to recreate chunks index:', error);
+    logger.error('❌ Failed to recreate chunks index:', error);
     throw error;
   }
 }
 
 function authHeaders() {
-  console.log('🔐 OpenSearch Auth Debug:', {
+  logger.info('🔐 OpenSearch Auth Debug:', {
     hasUser: !!USER,
     hasPass: !!PASS,
     userLength: USER?.length || 0,
@@ -102,11 +165,11 @@ function authHeaders() {
   
   if (USER && PASS) {
     const basic = Buffer.from(`${USER}:${PASS}`).toString('base64');
-    console.log('🔐 Using Basic Auth for OpenSearch');
+    logger.info('🔐 Using Basic Auth for OpenSearch');
     return { Authorization: `Basic ${basic}` } as Record<string, string>;
   }
   
-  console.log('⚠️ No OpenSearch credentials provided - using anonymous access');
+  logger.info('⚠️ No OpenSearch credentials provided - using anonymous access');
   return {};
 }
 
@@ -121,13 +184,16 @@ async function request(path: string, init: RequestInit): Promise<any> {
   };
   
   const fullUrl = `${BASE_URL}${path}`;
-  console.log('🌐 OpenSearch Request Debug:', {
+  const requestBody = init.body ? (typeof init.body === 'string' ? JSON.parse(init.body) : init.body) : null;
+  
+  logger.info('🌐 OpenSearch Request Debug:', {
     url: fullUrl,
     method: init.method || 'GET',
     hasAuth: !!authHeadersObj.Authorization,
     authHeader: authHeadersObj.Authorization ? 'Basic ***' : 'None',
     baseUrl: BASE_URL,
-    path: path
+    path: path,
+    ...(requestBody && { requestBody: JSON.stringify(requestBody, null, 2) })
   });
   
   const res = await fetch(fullUrl, {
@@ -135,34 +201,75 @@ async function request(path: string, init: RequestInit): Promise<any> {
     headers: finalHeaders,
   });
   
-  console.log('📡 OpenSearch Response Debug:', {
+  const responseHeaders: Record<string, string> = {};
+  try {
+    res.headers.forEach((value, key) => {
+      responseHeaders[key] = value;
+    });
+  } catch {
+    // Headers.forEach might not be available in all environments
+  }
+  
+  logger.info('📡 OpenSearch Response Debug:', {
     status: res.status,
     statusText: res.statusText,
     url: fullUrl,
-    ok: res.ok
+    ok: res.ok,
+    headers: responseHeaders
   });
   
   if (!res.ok) {
     const text = await res.text();
-    console.error('❌ OpenSearch Error Response:', {
+    let errorBody;
+    try {
+      errorBody = JSON.parse(text);
+    } catch {
+      errorBody = text;
+    }
+    
+    const errorDetails = {
       status: res.status,
       statusText: res.statusText,
-      body: text,
-      url: fullUrl
-    });
+      url: fullUrl,
+      errorBody: typeof errorBody === 'string' ? errorBody : JSON.stringify(errorBody, null, 2),
+      requestBody: requestBody ? JSON.stringify(requestBody, null, 2) : null
+    };
+    
+    // Use console.log to ensure visibility
+    // console.error('❌ OpenSearch Error Response:', JSON.stringify(errorDetails, null, 2));
+    // console.error('❌ OpenSearch Error Status:', res.status, res.statusText);
+    // console.error('❌ OpenSearch Error URL:', fullUrl);
+    // console.error('❌ OpenSearch Error Body:', typeof errorBody === 'string' ? errorBody : JSON.stringify(errorBody, null, 2));
+    // if (requestBody) {
+    //   console.error('❌ OpenSearch Request Body:', JSON.stringify(requestBody, null, 2));
+    // }
+    
+    logger.error('❌ OpenSearch Error Response:', errorDetails);
     throw new Error(`OpenSearch ${init.method || 'GET'} ${path} failed: ${res.status} ${text}`);
   }
   if (res.status === 204) return null;
-  return res.json();
+  const responseData = await res.json();
+  
+  // Log response for search queries
+  if (path.includes('_search')) {
+    logger.info('📊 OpenSearch Search Response:', {
+      totalHits: responseData.hits?.total?.value || responseData.hits?.total || 0,
+      hitsReturned: responseData.hits?.hits?.length || 0,
+      took: responseData.took,
+      timedOut: responseData.timed_out
+    });
+  }
+  
+  return responseData;
 }
 
 // This function should only be called during initial setup/deployment
 // Not during runtime search operations
 export async function ensureIndices() {
-  console.log('🔧 Creating OpenSearch indices (initial setup only)...');
+  logger.info('🔧 Creating OpenSearch indices (initial setup only)...');
   await ensureChunksIndex();
   await ensureDocsIndex();
-  console.log('✅ OpenSearch indices created');
+  logger.info('✅ OpenSearch indices created');
 }
 
 // Note: Index existence checks removed - indices should be created during deployment
@@ -195,7 +302,7 @@ async function ensureChunksIndex() {
         start_index: { type: 'integer' },
         end_index: { type: 'integer' },
         model_version: { type: 'keyword' },
-        knn_vector: { type: 'knn_vector', dimension: EMBED_DIM },
+        embedding: { type: 'knn_vector', dimension: EMBED_DIM },
         created_at: { type: 'date' },
         // Entity fields for enrichment
         judiciary: { type: 'keyword' },
@@ -210,14 +317,14 @@ async function ensureChunksIndex() {
     },
   } as any;
   try {
-    console.log('🔧 Creating chunks index...');
+    logger.info('🔧 Creating chunks index...');
     await request(`/${CHUNKS_INDEX}`, { method: 'PUT', body: JSON.stringify(mapping) });
-    console.log('✅ Chunks index created successfully');
+    logger.info('✅ Chunks index created successfully');
   } catch (e: any) {
     if (String(e.message).includes('resource_already_exists_exception')) {
-      console.log('ℹ️ Chunks index already exists, skipping creation');
+      logger.info('ℹ️ Chunks index already exists, skipping creation');
     } else {
-      console.error('❌ Failed to create chunks index:', e);
+      logger.error('❌ Failed to create chunks index:', e);
       throw e;
     }
   }
@@ -241,14 +348,14 @@ async function ensureDocsIndex() {
     },
   } as any;
   try {
-    console.log('🔧 Creating documents index...');
+    logger.info('🔧 Creating documents index...');
     await request(`/${DOCS_INDEX}`, { method: 'PUT', body: JSON.stringify(mapping) });
-    console.log('✅ Documents index created successfully');
+    logger.info('✅ Documents index created successfully');
   } catch (e: any) {
     if (String(e.message).includes('resource_already_exists_exception')) {
-      console.log('ℹ️ Documents index already exists, skipping creation');
+      logger.info('ℹ️ Documents index already exists, skipping creation');
     } else {
-      console.error('❌ Failed to create documents index:', e);
+      logger.error('❌ Failed to create documents index:', e);
       throw e;
     }
   }
@@ -270,7 +377,7 @@ export async function indexChunk(doc: {
   source_context?: string;
   start_index?: number;
   end_index?: number;
-  knn_vector?: number[];
+  embedding?: number[];
   model_version?: string;
   created_at?: string;
   // Entity fields for enrichment
@@ -283,11 +390,11 @@ export async function indexChunk(doc: {
   case_numbers?: string[];
   language?: string[];
 }) {
-  console.log('📝 Indexing chunk to OpenSearch:', {
+  logger.info('📝 Indexing chunk to OpenSearch:', {
     chunk_id: doc.chunk_id,
     doc_id: doc.doc_id,
     text_length: doc.text.length,
-    vector_length: doc.knn_vector?.length || 0,
+    vector_length: doc.embedding?.length || 0,
     model_version: doc.model_version,
     page_start: doc.page_start,
     page_end: doc.page_end,
@@ -310,15 +417,29 @@ export async function indexChunk(doc: {
       body: JSON.stringify(docToIndex),
     });
     
-    console.log('✅ Chunk indexed successfully:', {
+    logger.info('✅ Chunk indexed successfully:', {
       chunk_id: doc.chunk_id,
       doc_id: doc.doc_id,
-      response: response
+      response: response,
+      hasEmbedding: !!doc.embedding,
+      embeddingLength: doc.embedding?.length || 0
     });
+    
+    // Refresh the index to ensure the embedding field is built for ANN search
+    // This is important for knn_vector fields to be searchable
+    if (doc.embedding && doc.embedding.length > 0) {
+      try {
+        await request(`/${CHUNKS_INDEX}/_refresh`, { method: 'POST' });
+        logger.info('🔄 Index refreshed after indexing chunk with embedding');
+      } catch (refreshError) {
+        logger.warn('⚠️ Failed to refresh index after indexing:', refreshError);
+        // Don't throw - indexing was successful, refresh is just optimization
+      }
+    }
     
     return response;
   } catch (error) {
-    console.error('❌ Failed to index chunk:', {
+    logger.error('❌ Failed to index chunk:', {
       chunk_id: doc.chunk_id,
       doc_id: doc.doc_id,
       error: error
@@ -397,20 +518,39 @@ export async function searchChunksByVector(
       }
     }
 
+    const vectorClause = buildVectorClause(queryVector, options.size || 10);
     const body = {
       size: options.size || 10,
       query: {
         bool: {
-          must: [ buildVectorClause(queryVector, options.size || 10) ],
+          must: [ vectorClause ],
           filter: filters
         }
       },
       ...(options.minScore ? { min_score: options.minScore } : {})
     };
 
+    // console.log('🔍 Vector search request body:', JSON.stringify(body, null, 2));
+    const searchDetails = {
+      index: CHUNKS_INDEX,
+      vectorField: VECTOR_FIELD,
+      vectorLength: queryVector.length,
+      size: options.size || 10,
+      filters: filters.length,
+      hasMinScore: !!options.minScore
+    };
+    // console.log('🔍 Vector search details:', JSON.stringify(searchDetails, null, 2));
+    logger.info('🔍 Vector search request body:', JSON.stringify(body, null, 2));
+    logger.info('🔍 Vector search details:', searchDetails);
+
     const response = await request(`/${CHUNKS_INDEX}/_search`, {
       method: 'POST',
       body: JSON.stringify(body)
+    });
+
+    logger.info('✅ Vector search successful:', {
+      totalHits: response.hits?.total?.value || response.hits?.total || 0,
+      hitsReturned: response.hits?.hits?.length || 0
     });
 
   return response.hits.hits.map((hit: any) => ({
@@ -435,8 +575,33 @@ export async function searchChunksByVector(
     ...(options.includeMetadata && { metadata: hit._source })
   }));
   } catch (error: any) {
-    if (error.message?.includes('not knn_vector type')) {
-      console.log('🔧 Vector field mapping issue detected, attempting to fix...');
+    const errorMsg = error.message || String(error);
+    const errorDetails = {
+      errorMessage: errorMsg,
+      errorType: error.constructor?.name,
+      errorStack: error.stack,
+      fullError: JSON.stringify(error, Object.getOwnPropertyNames(error), 2),
+      vectorField: VECTOR_FIELD,
+      index: CHUNKS_INDEX
+    };
+    
+    // Use console.log to ensure visibility
+    // console.error('❌ Vector search error details:', JSON.stringify(errorDetails, null, 2));
+    // console.error('❌ Vector search error message:', errorMsg);
+    // console.error('❌ Vector search error type:', error.constructor?.name);
+    // console.error('❌ Vector search full error:', JSON.stringify(error, Object.getOwnPropertyNames(error), 2));
+    // console.error('❌ Vector field being used:', VECTOR_FIELD);
+    // console.error('❌ Index being used:', CHUNKS_INDEX);
+    
+    logger.error('❌ Vector search error details:', errorDetails);
+    
+    if (errorMsg.includes('not knn_vector type') || 
+        errorMsg.includes('embedding') || 
+        errorMsg.includes('field') || 
+        errorMsg.includes('mapping') ||
+        errorMsg.includes('Unknown key')) {
+      // console.log('🔧 Vector field mapping issue detected, attempting to fix...');
+      logger.info('🔧 Vector field mapping issue detected, attempting to fix...');
       await validateAndFixIndexMapping();
       throw new Error('Index mapping was fixed. Please retry your search after re-indexing documents.');
     }
@@ -535,7 +700,7 @@ export async function searchChunksByText(
 
   // If no results and we have docIds, fallback to getting ALL chunks from those documents
   if (results.length === 0 && docIdsToSearch.length > 0) {
-    console.log('⚠️ Text search returned no results, falling back to get all chunks from attached documents...');
+    logger.info('⚠️ Text search returned no results, falling back to get all chunks from attached documents...');
     
     // Get all chunks from each document
     const allChunks: SearchResult[] = [];
@@ -547,9 +712,9 @@ export async function searchChunksByText(
           includeMetadata: options.includeMetadata
         });
         allChunks.push(...docChunks);
-        console.log(`✅ Retrieved ${docChunks.length} chunks from document ${docId}`);
+        logger.info(`✅ Retrieved ${docChunks.length} chunks from document ${docId}`);
       } catch (error: any) {
-        console.warn(`⚠️ Failed to get chunks for document ${docId}:`, error.message);
+        logger.warn(`⚠️ Failed to get chunks for document ${docId}:`, error.message);
       }
     }
     
@@ -558,7 +723,7 @@ export async function searchChunksByText(
       .sort((a, b) => (a.page_start || 0) - (b.page_start || 0))
       .slice(0, options.size || 1000);
     
-    console.log(`✅ Fallback retrieved ${results.length} total chunks from ${docIdsToSearch.length} document(s)`);
+    logger.info(`✅ Fallback retrieved ${results.length} total chunks from ${docIdsToSearch.length} document(s)`);
   }
 
   // Apply file extension filter if specified in QuerySpec
@@ -601,12 +766,13 @@ export async function searchChunksHybrid(
       }
     }
 
+    const vectorClause = buildVectorClause(queryVector, options.size || 10);
     const body = {
       size: options.size || 10,
       query: {
         bool: {
           should: [
-            buildVectorClause(queryVector, options.size || 10),
+            vectorClause,
             {
               multi_match: {
                 query: queryText,
@@ -622,9 +788,29 @@ export async function searchChunksHybrid(
       ...(options.minScore ? { min_score: options.minScore } : {})
     };
 
+    // console.log('🔍 Hybrid search request body:', JSON.stringify(body, null, 2));
+    const hybridSearchDetails = {
+      index: CHUNKS_INDEX,
+      vectorField: VECTOR_FIELD,
+      textField: TEXT_FIELD,
+      vectorLength: queryVector.length,
+      queryText: queryText.substring(0, 100),
+      size: options.size || 10,
+      filters: filters.length,
+      hasMinScore: !!options.minScore
+    };
+    // console.log('🔍 Hybrid search details:', JSON.stringify(hybridSearchDetails, null, 2));
+    logger.info('🔍 Hybrid search request body:', JSON.stringify(body, null, 2));
+    logger.info('🔍 Hybrid search details:', hybridSearchDetails);
+
     const response = await request(`/${CHUNKS_INDEX}/_search`, {
       method: 'POST',
       body: JSON.stringify(body)
+    });
+
+    logger.info('✅ Hybrid search successful:', {
+      totalHits: response.hits?.total?.value || response.hits?.total || 0,
+      hitsReturned: response.hits?.hits?.length || 0
     });
 
   // Filter by file extension if specified in QuerySpec
@@ -672,9 +858,37 @@ export async function searchChunksHybrid(
 
   return results;
   } catch (error: any) {
-    if (error.message?.includes('not knn_vector type')) {
-      console.log('🔧 Vector field mapping issue detected in hybrid search, falling back to text-only...');
-      console.log('⚠️ Using text-only search until index mapping is fixed');
+    const errorMsg = error.message || String(error);
+    const errorDetails = {
+      errorMessage: errorMsg,
+      errorType: error.constructor?.name,
+      errorStack: error.stack,
+      fullError: JSON.stringify(error, Object.getOwnPropertyNames(error), 2),
+      vectorField: VECTOR_FIELD,
+      textField: TEXT_FIELD,
+      index: CHUNKS_INDEX
+    };
+    
+    // Use console.log to ensure visibility
+    // console.error('❌ Hybrid search error details:', JSON.stringify(errorDetails, null, 2));
+    // console.error('❌ Hybrid search error message:', errorMsg);
+    // console.error('❌ Hybrid search error type:', error.constructor?.name);
+    // console.error('❌ Hybrid search full error:', JSON.stringify(error, Object.getOwnPropertyNames(error), 2));
+    // console.error('❌ Vector field being used:', VECTOR_FIELD);
+    // console.error('❌ Text field being used:', TEXT_FIELD);
+    // console.error('❌ Index being used:', CHUNKS_INDEX);
+    
+    logger.error('❌ Hybrid search error details:', errorDetails);
+    
+    if (errorMsg.includes('not knn_vector type') || 
+        errorMsg.includes('embedding') || 
+        errorMsg.includes('field') || 
+        errorMsg.includes('mapping') ||
+        errorMsg.includes('Unknown key')) {
+      // console.log('🔧 Vector field mapping issue detected in hybrid search, falling back to text-only...');
+      // console.log('⚠️ Using text-only search until index mapping is fixed');
+      logger.info('🔧 Vector field mapping issue detected in hybrid search, falling back to text-only...');
+      logger.info('⚠️ Using text-only search until index mapping is fixed');
       return await searchChunksByText(queryText, options);
     }
     throw error;
@@ -732,7 +946,7 @@ export async function getDocumentChunks(
   docId: string,
   options: SearchOptions & { s3Key?: string } = {}
 ): Promise<SearchResult[]> {
-  console.log(`🔍 getDocumentChunks called:`, {
+  logger.info(`🔍 getDocumentChunks called:`, {
     docId,
     s3Key: options.s3Key,
     size: options.size || 1000,
@@ -760,14 +974,14 @@ export async function getDocumentChunks(
     ]
   };
 
-  console.log(`🔍 getDocumentChunks query body (by doc_id, without tenant filter):`, JSON.stringify(body, null, 2));
+  logger.info(`🔍 getDocumentChunks query body (by doc_id, without tenant filter):`, JSON.stringify(body, null, 2));
 
   let response = await request(`/${CHUNKS_INDEX}/_search`, {
     method: 'POST',
     body: JSON.stringify(body)
   });
 
-  console.log(`📊 getDocumentChunks response (by doc_id, without tenant filter):`, {
+  logger.info(`📊 getDocumentChunks response (by doc_id, without tenant filter):`, {
     totalHits: response.hits?.total?.value || response.hits?.total || 0,
     hitsLength: response.hits?.hits?.length || 0,
     docId
@@ -775,7 +989,7 @@ export async function getDocumentChunks(
 
   // If no results and s3Key is provided, try searching by s3_key
   if ((response.hits?.hits?.length || 0) === 0 && options.s3Key) {
-    console.log(`⚠️ No chunks found by doc_id, trying to search by s3_key: ${options.s3Key}`);
+    logger.info(`⚠️ No chunks found by doc_id, trying to search by s3_key: ${options.s3Key}`);
     body = {
       size: options.size || 1000,
       query: {
@@ -797,7 +1011,7 @@ export async function getDocumentChunks(
       body: JSON.stringify(body)
     });
     
-    console.log(`📊 getDocumentChunks response (by s3_key):`, {
+    logger.info(`📊 getDocumentChunks response (by s3_key):`, {
       totalHits: response.hits?.total?.value || response.hits?.total || 0,
       hitsLength: response.hits?.hits?.length || 0,
       s3Key: options.s3Key
@@ -806,7 +1020,7 @@ export async function getDocumentChunks(
 
   // If still no results and tenantId is provided, try with tenant_id filter as fallback
   if ((response.hits?.hits?.length || 0) === 0 && options.tenantId) {
-    console.log(`⚠️ No chunks found without tenant filter, trying with tenant_id filter...`);
+    logger.info(`⚠️ No chunks found without tenant filter, trying with tenant_id filter...`);
     // Try doc_id with tenant filter first
     body = {
       size: options.size || 1000,
@@ -831,7 +1045,7 @@ export async function getDocumentChunks(
       body: JSON.stringify(body)
     });
     
-    console.log(`📊 getDocumentChunks response (by doc_id, with tenant filter):`, {
+    logger.info(`📊 getDocumentChunks response (by doc_id, with tenant filter):`, {
       totalHits: response.hits?.total?.value || response.hits?.total || 0,
       hitsLength: response.hits?.hits?.length || 0,
       docId
@@ -839,7 +1053,7 @@ export async function getDocumentChunks(
     
     // If still nothing and s3Key is available, try s3_key with tenant filter
     if ((response.hits?.hits?.length || 0) === 0 && options.s3Key) {
-      console.log(`⚠️ No chunks found by doc_id with tenant filter, trying s3_key with tenant filter...`);
+      logger.info(`⚠️ No chunks found by doc_id with tenant filter, trying s3_key with tenant filter...`);
       body = {
         size: options.size || 1000,
         query: {
@@ -863,7 +1077,7 @@ export async function getDocumentChunks(
         body: JSON.stringify(body)
       });
       
-      console.log(`📊 getDocumentChunks response (by s3_key, with tenant filter):`, {
+      logger.info(`📊 getDocumentChunks response (by s3_key, with tenant filter):`, {
         totalHits: response.hits?.total?.value || response.hits?.total || 0,
         hitsLength: response.hits?.hits?.length || 0,
         s3Key: options.s3Key
@@ -902,7 +1116,7 @@ export async function getDocumentChunks(
     ...(options.includeMetadata && { metadata: hit._source })
   }));
 
-  console.log(`✅ getDocumentChunks returning ${results.length} chunks for docId ${docId}`);
+  logger.info(`✅ getDocumentChunks returning ${results.length} chunks for docId ${docId}`);
   
   return results;
 }
@@ -983,7 +1197,7 @@ export async function getAllChunksForReindexing(size = 1000): Promise<SearchResu
   }));
 }
 
-// Update chunk with S3 URL (for re-indexing without requiring knn_vector)
+// Update chunk with S3 URL (for re-indexing without requiring embedding)
 export async function updateChunkS3Url(chunkId: string, s3Url: string, s3Key: string, originalFileName?: string): Promise<void> {
   try {
     const updateDoc: any = {
@@ -1004,9 +1218,9 @@ export async function updateChunkS3Url(chunkId: string, s3Url: string, s3Key: st
       body: JSON.stringify(updateBody)
     });
 
-    console.log(`✅ Updated chunk ${chunkId} with S3 URL${originalFileName ? ` and filename ${originalFileName}` : ''}`);
+    logger.info(`✅ Updated chunk ${chunkId} with S3 URL${originalFileName ? ` and filename ${originalFileName}` : ''}`);
   } catch (error) {
-    console.error(`❌ Failed to update chunk ${chunkId}:`, error);
+    logger.error(`❌ Failed to update chunk ${chunkId}:`, error);
     throw error;
   }
 }
@@ -1029,7 +1243,7 @@ export async function updateDocumentS3KeyReferences(params: {
   }
 
   if (should.length === 0) {
-    console.log('ℹ️ updateDocumentS3KeyReferences skipped - no matching criteria provided');
+    logger.info('ℹ️ updateDocumentS3KeyReferences skipped - no matching criteria provided');
     return;
   }
 
@@ -1070,13 +1284,13 @@ export async function updateDocumentS3KeyReferences(params: {
       method: 'POST',
       body: JSON.stringify(body)
     });
-    console.log('✅ Updated document S3 key references in OpenSearch', {
+    logger.info('✅ Updated document S3 key references in OpenSearch', {
       docId: params.docId,
       oldKey: params.oldKey,
       newKey: params.newKey
     });
   } catch (error) {
-    console.error('❌ Failed to update document S3 references:', {
+    logger.error('❌ Failed to update document S3 references:', {
       docId: params.docId,
       oldKey: params.oldKey,
       newKey: params.newKey,

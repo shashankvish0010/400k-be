@@ -6,6 +6,7 @@ import { getPresignedPutUrl, s3Client } from '../services/s3Service';
 import { v4 as uuidv4 } from 'uuid';
 import { enqueueIngest } from '../services/sqsService';
 import { HeadObjectCommand } from '@aws-sdk/client-s3';
+import logger from '../utils/logger';
 
 const MAX_ITEMS_PER_BATCH = 50;
 const ALLOWED_CONTENT_TYPES = new Set([
@@ -106,8 +107,7 @@ export const initBatch = async (req: Request, res: Response) => {
       data: { batchId: batch.id, items: presignResults },
     });
   } catch (error: any) {
-    // eslint-disable-next-line no-console
-    console.error('initBatch error', error);
+    logger.error('initBatch error', error);
     return res.status(500).json({ success: false, message: 'Failed to initialize batch', error: error?.message });
   }
 };
@@ -143,8 +143,7 @@ export const getBatch = async (req: Request, res: Response) => {
 
     return res.json({ success: true, message: 'Batch retrieved', data: { batch, items } });
   } catch (error: any) {
-    // eslint-disable-next-line no-console
-    console.error('getBatch error', error);
+    logger.error('getBatch error', error);
     return res.status(500).json({ success: false, message: 'Failed to get batch', error: error?.message });
   }
 };
@@ -172,8 +171,7 @@ export const requeueFailedItems = async (req: Request, res: Response) => {
 
     return res.json({ success: true, message: 'Requeued failed items', data: { items: results } });
   } catch (error: any) {
-    // eslint-disable-next-line no-console
-    console.error('requeueFailedItems error', error);
+    logger.error('requeueFailedItems error', error);
     return res.status(500).json({ success: false, message: 'Failed to requeue items', error: error?.message });
   }
 };
@@ -193,8 +191,7 @@ export const presignSingleItem = async (req: Request, res: Response) => {
     await itemRepo.save(item);
     return res.json({ success: true, message: 'Presigned URL generated', data: { itemId: item.id, presignedUrl } });
   } catch (error: any) {
-    // eslint-disable-next-line no-console
-    console.error('presignSingleItem error', error);
+    logger.error('presignSingleItem error', error);
     return res.status(500).json({ success: false, message: 'Failed to presign item', error: error?.message });
   }
 };
@@ -223,8 +220,7 @@ export const verifyItem = async (req: Request, res: Response) => {
       return res.status(500).json({ success: false, message: 'Verification failed', error: err?.message });
     }
   } catch (error: any) {
-    // eslint-disable-next-line no-console
-    console.error('verifyItem error', error);
+    logger.error('verifyItem error', error);
     return res.status(500).json({ success: false, message: 'Failed to verify item', error: error?.message });
   }
 };

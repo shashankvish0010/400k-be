@@ -95,6 +95,18 @@ TEXTRACT_REGION=us-east-1
 
 **Note:** Hybrid extraction is always enabled with default thresholds (100 chars/page minimum for OCR trigger).
 
+### OCR API Configuration
+```env
+# External OCR API service configuration
+OCR_API_BASE=https://api.eusdr.com
+OCR_API_TOKEN=your_ocr_api_token
+
+# OCR job management
+OCR_MAX_CONCURRENT_JOBS=7
+OCR_MAX_DISK_USAGE_MB=300
+OCR_POLL_INTERVAL_MS=10000
+```
+
 ### Frontend Configuration
 ```env
 # Frontend API URL (for CORS and API calls)
@@ -147,9 +159,15 @@ NEXT_PUBLIC_API_URL=http://localhost:5000
 | `MAX_SQS_MESSAGES` | Max SQS messages per poll | No | 10 |
 | `ENABLE_TEXTRACT` | Enable AWS Textract for OCR | No | false |
 | `TEXTRACT_REGION` | AWS region for Textract service | No | AWS_REGION |
+| `OCR_API_BASE` | External OCR API base URL | Yes* | https://api.eusdr.com |
+| `OCR_API_TOKEN` | OCR API authentication token | Yes* | - |
+| `OCR_MAX_CONCURRENT_JOBS` | Maximum concurrent OCR jobs | No | 7 |
+| `OCR_MAX_DISK_USAGE_MB` | Maximum disk usage for OCR files (MB) | No | 300 |
+| `OCR_POLL_INTERVAL_MS` | Polling interval for OCR jobs (ms) | No | 10000 |
 | `NEXT_PUBLIC_API_URL` | Frontend API URL | No | http://localhost:5000 |
 
 *At least one AI provider API key is required (OpenAI or Anthropic)
+*OCR API configuration is required for PDF and image text extraction
 
 ## Production Notes
 

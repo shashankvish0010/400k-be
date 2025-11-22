@@ -12,6 +12,9 @@
 
 import aiService from './aiService';
 
+import { ENTITY_EXTRACTION_SYSTEM_PROMPT, getEntityExtractionUserPrompt } from '../prompts/entityExtractionPrompts';
+import logger from '../utils/logger';
+
 export interface ExtractedEntities {
   judiciary?: string[];        // Court names, judge names
   parties?: string[];          // Party names (plaintiff, defendant, etc.)
@@ -36,34 +39,8 @@ export async function extractEntitiesFromText(text: string): Promise<ExtractedEn
   // Truncate very long text to first 3000 chars for efficiency
   const textToAnalyze = text.length > 3000 ? text.substring(0, 3000) + '...' : text;
 
-  const systemPrompt = `You are a legal document entity extractor. Extract entities from the given text.
-
-Extract:
-1. judiciary: Court names (e.g., "Supreme Court of India", "High Court of Delhi") or judge names
-2. parties: Party names (plaintiff, defendant, petitioner, respondent, appellant, etc.)
-3. dates: Important dates mentioned (format as YYYY-MM-DD when possible)
-4. jurisdictions: Jurisdictions/countries mentioned (use ISO codes: IN, US, UK, etc.)
-5. case_names: Full case name references (e.g., "John Doe v. State of California")
-6. topics: Legal topics/subjects (e.g., "contract law", "data privacy", "wrongful termination")
-7. case_numbers: Case numbers or docket numbers mentioned
-8. language: Primary language(s) of the document (use ISO 639-1 codes: en, ko, hi, es, fr, de, ja, zh, etc.)
-
-Respond ONLY with a JSON object in this format:
-{
-  "judiciary": ["Supreme Court of India"],
-  "parties": ["John Doe", "State of California"],
-  "dates": ["2024-03-15"],
-  "jurisdictions": ["IN"],
-  "case_names": ["John Doe v. State of California"],
-  "topics": ["contract law"],
-  "case_numbers": ["2024/123"],
-  "language": ["en"]
-}
-
-If a field has no entities, omit it from the response.
-Be concise - extract only clear, unambiguous entities.`;
-
-  const userPrompt = `Extract legal entities from this text:\n\n${textToAnalyze}`;
+  const systemPrompt = ENTITY_EXTRACTION_SYSTEM_PROMPT;
+  const userPrompt = getEntityExtractionUserPrompt(textToAnalyze);
 
   try {
     // Add timeout wrapper for entity extraction (30 seconds max)
@@ -90,7 +67,7 @@ Be concise - extract only clear, unambiguous entities.`;
         entities = JSON.parse(jsonMatch[0]);
       }
     } catch (parseError) {
-      console.warn('⚠️ Failed to parse entity extraction response, using fallback');
+      logger.warn('⚠️ Failed to parse entity extraction response, using fallback');
       // Fallback to pattern-based extraction
       entities = await extractEntitiesFallback(text);
     }
@@ -121,9 +98,9 @@ Be concise - extract only clear, unambiguous entities.`;
                      error?.cause?.code === 'UND_ERR_HEADERS_TIMEOUT';
     
     if (isTimeout) {
-      console.warn('⚠️ Entity extraction timed out, using fallback pattern-based extraction');
+      logger.warn('⚠️ Entity extraction timed out, using fallback pattern-based extraction');
     } else {
-      console.warn('⚠️ Entity extraction failed, using fallback:', error?.message || error);
+      logger.warn('⚠️ Entity extraction failed, using fallback:', error?.message || error);
     }
     // Fallback to pattern-based extraction (non-blocking)
     return await extractEntitiesFallback(text);

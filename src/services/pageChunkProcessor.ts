@@ -15,6 +15,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { optimizeMemory, checkMemoryThreshold, logMemoryUsage } from '../utils/memoryUtils';
 import { extractEntitiesFromText } from './entityExtractionService';
 import { isCorruptedPdfError } from '../utils/pdfErrorHandler';
+import logger from '../utils/logger';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
@@ -45,7 +46,7 @@ export interface ChunkResult {
  * Download a file from S3 to temporary location
  */
 async function downloadFromS3ToFile(bucket: string, key: string, outputPath: string): Promise<void> {
-  console.log(`⬇️ Downloading from S3: s3://${bucket}/${key}`);
+  logger.info(`⬇️ Downloading from S3: s3://${bucket}/${key}`);
   
   const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
   const bodyStream: any = getRes.Body;
@@ -68,7 +69,7 @@ async function downloadFromS3ToFile(bucket: string, key: string, outputPath: str
     
     bodyStream.on('end', async () => {
       await writeStream.close();
-      console.log(`✅ Downloaded to: ${outputPath}`);
+      logger.info(`✅ Downloaded to: ${outputPath}`);
       resolve();
     });
   });
@@ -94,7 +95,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     contentType = 'application/pdf'
   } = options;
   
-  console.log(`🔧 Processing page chunk ${chunkIndex}: pages ${startPage}-${endPage}`, {
+  logger.info(`🔧 Processing page chunk ${chunkIndex}: pages ${startPage}-${endPage}`, {
     jobId,
     key,
     requiresOCR
@@ -106,7 +107,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
   const rssMB = Math.round(memUsage.rss / 1024 / 1024);
   
   if (rssMB > 800) { // 80% of 1GB dyno limit
-    console.warn(`⚠️ Memory too high (${rssMB}MB), deferring chunk ${chunkIndex} to prevent OOM`);
+    logger.warn(`⚠️ Memory too high (${rssMB}MB), deferring chunk ${chunkIndex} to prevent OOM`);
     await updateChunkProgress(jobId, chunkIndex, 'failed', 0, 'Memory threshold exceeded');
     return {
       success: false,
@@ -134,28 +135,16 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     // Check file size
     const stats = await fs.stat(fullPdfPath);
     const fileSizeMB = Math.round(stats.size / 1024 / 1024);
-    console.log(`📄 Downloaded PDF: ${fileSizeMB}MB for chunk ${chunkIndex}`);
-    
-    if (fileSizeMB > 200) {
-      console.warn(`⚠️ File exceeds 200MB limit (${fileSizeMB}MB), skipping chunk processing`);
-      await updateChunkProgress(jobId, chunkIndex, 'failed', 0, `File size (${fileSizeMB}MB) exceeds 200MB processing limit`);
-      return {
-        success: false,
-        chunkIndex,
-        textLength: 0,
-        chunksIndexed: 0,
-        error: `File size (${fileSizeMB}MB) exceeds 200MB processing limit`
-      };
-    }
+    logger.info(`📄 Downloaded PDF: ${fileSizeMB}MB for chunk ${chunkIndex}`);
     
     if (fileSizeMB > 50) {
-      console.warn(`⚠️ Large PDF (${fileSizeMB}MB) - using aggressive memory management`);
+      logger.warn(`⚠️ Large PDF (${fileSizeMB}MB) - using aggressive memory management`);
     }
     
     logMemoryUsage(`after downloading PDF for chunk ${chunkIndex}`);
     
     // Step 2: Extract only the pages we need
-    console.log(`✂️ Extracting pages ${startPage}-${endPage} from PDF...`);
+    logger.info(`✂️ Extracting pages ${startPage}-${endPage} from PDF...`);
     const chunkOutputDir = path.join(tempDir, 'chunks');
     await fs.mkdir(chunkOutputDir, { recursive: true });
     
@@ -177,7 +166,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       '--'
     ]);
     
-      console.log(`✅ Extracted pages ${startPage}-${endPage} to chunk PDF using qpdf`);
+      logger.info(`✅ Extracted pages ${startPage}-${endPage} to chunk PDF using qpdf`);
       
       // Delete full PDF immediately to free up space
       await fs.unlink(fullPdfPath);
@@ -189,11 +178,11 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     } catch (qpdfError: any) {
       // qpdf not available or failed - use fallback
       const qpdfErrorMsg = qpdfError?.message || String(qpdfError);
-      console.warn(`⚠️ qpdf not available (${qpdfErrorMsg.substring(0, 200)}), using fallback method...`);
+      logger.warn(`⚠️ qpdf not available (${qpdfErrorMsg.substring(0, 200)}), using fallback method...`);
       
       if (isSinglePage) {
         // For single-page chunks, just use the full PDF directly
-        console.log(`📄 Single page chunk, using full PDF directly`);
+        logger.info(`📄 Single page chunk, using full PDF directly`);
         if (fullPdfPath) {
           await fs.copyFile(fullPdfPath, chunkPdfPath);
           await fs.unlink(fullPdfPath);
@@ -224,7 +213,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           const chunkPdfBytes = await chunkPdfDoc.save();
           await fs.writeFile(chunkPdfPath, chunkPdfBytes);
           
-          console.log(`✅ Extracted pages ${startPage}-${endPage} using pdf-lib fallback`);
+          logger.info(`✅ Extracted pages ${startPage}-${endPage} using pdf-lib fallback`);
     
     // Delete full PDF to free up space
     await fs.unlink(fullPdfPath);
@@ -238,9 +227,9 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
                              pdfLibErrorMsg.includes('Failed to parse PDF document');
           
           if (isCorrupted) {
-            console.warn(`⚠️ pdf-lib fallback failed due to corrupted PDF (${pdfLibErrorMsg.substring(0, 200)}), using full PDF with page-range text extraction`);
+            logger.warn(`⚠️ pdf-lib fallback failed due to corrupted PDF (${pdfLibErrorMsg.substring(0, 200)}), using full PDF with page-range text extraction`);
           } else {
-            console.warn(`⚠️ pdf-lib fallback also failed (${pdfLibErrorMsg.substring(0, 200)}), using full PDF with page-range text extraction`);
+            logger.warn(`⚠️ pdf-lib fallback also failed (${pdfLibErrorMsg.substring(0, 200)}), using full PDF with page-range text extraction`);
           }
           
           // Use full PDF but we'll extract text only from the relevant pages
@@ -264,7 +253,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     logMemoryUsage(`after loading chunk PDF ${chunkIndex}`);
     
     // Step 3a: Try normal text extraction first (fast, no OCR) using pdf-parse
-    console.log(`📝 Extracting text from chunk ${chunkIndex} using pdf-parse (without OCR first)...`);
+    logger.info(`📝 Extracting text from chunk ${chunkIndex} using pdf-parse (without OCR first)...`);
     try {
       // Validate PDF buffer before parsing
       if (!chunkBuffer || chunkBuffer.length === 0) {
@@ -330,7 +319,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       console.log = originalLog;
       console.error = originalError;
       text = String(res?.text || '');
-      console.log(`✅ pdf-parse extraction completed: ${text.length} characters`);
+      logger.info(`✅ pdf-parse extraction completed: ${text.length} characters`);
       
       // Free memory after extraction
       chunkBuffer = Buffer.alloc(0); // Clear buffer
@@ -340,9 +329,9 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       
       // Use general corrupted PDF detection
       if (isCorruptedPdfError(pdfParseError)) {
-        console.warn(`⚠️ pdf-parse encountered corrupted PDF for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+        logger.warn(`⚠️ pdf-parse encountered corrupted PDF for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
       } else {
-        console.warn(`⚠️ pdf-parse failed for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+        logger.warn(`⚠️ pdf-parse failed for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
       }
       text = ''; // Will trigger OCR fallback
     }
@@ -354,7 +343,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     
     // Step 3c: Fall back to OCR only if needed
     if (requiresOCR && (text.trim().length === 0 || charsPerPage < MIN_CHARS_PER_PAGE)) {
-      console.log(`⚠️ Low text quality (${charsPerPage.toFixed(1)} chars/page), falling back to OCR for chunk ${chunkIndex}...`);
+      logger.info(`⚠️ Low text quality (${charsPerPage.toFixed(1)} chars/page), falling back to OCR for chunk ${chunkIndex}...`);
       try {
         const ocrResult = await ocrPdfBuffer(chunkBuffer, ocrJobs);
         // ocrPdfBuffer returns { text, outPdfPath, workdir }
@@ -367,7 +356,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         // Use the text from OCR sidecar, or re-extract
         if (ocrResult.text && ocrResult.text.trim().length > 0) {
           text = ocrResult.text;
-          console.log(`✅ OCR completed for chunk ${chunkIndex}, using OCR sidecar text: ${text.length} characters`);
+          logger.info(`✅ OCR completed for chunk ${chunkIndex}, using OCR sidecar text: ${text.length} characters`);
         } else {
         // Re-extract text after OCR using pdf-parse
           try {
@@ -434,26 +423,26 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             console.log = originalLog;
             console.error = originalError;
             text = String(res?.text || '');
-            console.log(`✅ pdf-parse extraction after OCR completed: ${text.length} characters`);
+            logger.info(`✅ pdf-parse extraction after OCR completed: ${text.length} characters`);
           } catch (pdfParseError2: any) {
             const errorMsg = pdfParseError2?.message || String(pdfParseError2);
             
             // Use general corrupted PDF detection
             if (isCorruptedPdfError(pdfParseError2)) {
-              console.warn(`⚠️ pdf-parse encountered corrupted PDF after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+              logger.warn(`⚠️ pdf-parse encountered corrupted PDF after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
             } else {
-              console.warn(`⚠️ pdf-parse failed after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+              logger.warn(`⚠️ pdf-parse failed after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
             }
             text = '';
           }
         }
-        console.log(`✅ OCR completed for chunk ${chunkIndex}, extracted ${text.length} characters`);
+        logger.info(`✅ OCR completed for chunk ${chunkIndex}, extracted ${text.length} characters`);
         
         // Cleanup OCR temp directory immediately
         try {
           await fs.rm(ocrResult.workdir, { recursive: true, force: true });
         } catch (cleanupError) {
-          console.warn(`⚠️ Could not cleanup OCR temp directory: ${cleanupError}`);
+          logger.warn(`⚠️ Could not cleanup OCR temp directory: ${cleanupError}`);
         }
         
         // Free processed buffer after use
@@ -463,18 +452,18 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         optimizeMemory();
         
       } catch (ocrError: any) {
-        console.warn(`⚠️ OCR failed for chunk ${chunkIndex}, using original PDF:`, ocrError.message);
+        logger.warn(`⚠️ OCR failed for chunk ${chunkIndex}, using original PDF:`, ocrError.message);
         processedPdfBuffer = chunkBuffer;
         // Keep the original text extraction result
       }
     } else {
-      console.log(`✅ Sufficient text found (${charsPerPage.toFixed(1)} chars/page), skipping OCR for chunk ${chunkIndex}`);
+      logger.info(`✅ Sufficient text found (${charsPerPage.toFixed(1)} chars/page), skipping OCR for chunk ${chunkIndex}`);
     }
     
     // Step 4: Use extracted text (already extracted above)
     
     if (!text || text.trim().length === 0) {
-      console.warn(`⚠️ No text extracted from chunk ${chunkIndex}`);
+      logger.warn(`⚠️ No text extracted from chunk ${chunkIndex}`);
       await updateChunkProgress(jobId, chunkIndex, 'completed', 0);
       return {
         success: true,
@@ -484,14 +473,14 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       };
     }
     
-    console.log(`📄 Extracted ${text.length} characters from chunk ${chunkIndex}`);
+    logger.info(`📄 Extracted ${text.length} characters from chunk ${chunkIndex}`);
     
     // Step 5: Chunk text with legal structure
-    console.log(`✂️ Chunking text for chunk ${chunkIndex}...`);
+    logger.info(`✂️ Chunking text for chunk ${chunkIndex}...`);
     const textChunks = chunkWithLegalStructure(text, { chunkSize: 2000, overlap: 200 });
     
     if (textChunks.length === 0) {
-      console.warn(`⚠️ No text chunks created for chunk ${chunkIndex}`);
+      logger.warn(`⚠️ No text chunks created for chunk ${chunkIndex}`);
       await updateChunkProgress(jobId, chunkIndex, 'completed', text.length);
       return {
         success: true,
@@ -501,15 +490,15 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       };
     }
     
-    console.log(`📦 Created ${textChunks.length} text chunks for page chunk ${chunkIndex}`);
+    logger.info(`📦 Created ${textChunks.length} text chunks for page chunk ${chunkIndex}`);
     
     // Step 6: Extract entities from the full text (enrich before embedding)
     // Use non-blocking approach - continue even if entity extraction fails
-    console.log(`🔍 Extracting entities for chunk ${chunkIndex}...`);
+    logger.info(`🔍 Extracting entities for chunk ${chunkIndex}...`);
     let entities;
     try {
       entities = await extractEntitiesFromText(text);
-      console.log(`✅ Extracted entities for chunk ${chunkIndex}:`, {
+      logger.info(`✅ Extracted entities for chunk ${chunkIndex}:`, {
         judiciary: entities.judiciary?.length || 0,
         parties: entities.parties?.length || 0,
         dates: entities.dates?.length || 0,
@@ -520,12 +509,12 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         language: entities.language || []
       });
     } catch (entityError: any) {
-      console.warn(`⚠️ Entity extraction failed for chunk ${chunkIndex}, continuing without entities:`, entityError?.message || entityError);
+      logger.warn(`⚠️ Entity extraction failed for chunk ${chunkIndex}, continuing without entities:`, entityError?.message || entityError);
       entities = {}; // Continue with empty entities
     }
     
     // Step 7: Generate embeddings in batches to avoid token limit
-    console.log(`🧠 Generating embeddings for chunk ${chunkIndex} (${textChunks.length} chunks)...`);
+    logger.info(`🧠 Generating embeddings for chunk ${chunkIndex} (${textChunks.length} chunks)...`);
     
     // text-embedding-3-small has a max of 8192 tokens per request
     // Some text can tokenize very densely (1-2 chars per token with numbers/special chars)
@@ -546,10 +535,10 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     
     if (currentMemMB > 700) {
       EMBEDDING_BATCH_SIZE = Math.min(3, maxBatchBySize); // Very small batches if memory high
-      console.warn(`⚠️ High memory (${currentMemMB}MB), using small batch size: ${EMBEDDING_BATCH_SIZE}`);
+      logger.warn(`⚠️ High memory (${currentMemMB}MB), using small batch size: ${EMBEDDING_BATCH_SIZE}`);
     } else if (currentMemMB > 600) {
       EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize); // Small batches if memory moderate
-      console.warn(`⚠️ Moderate memory (${currentMemMB}MB), using batch size: ${EMBEDDING_BATCH_SIZE}`);
+      logger.warn(`⚠️ Moderate memory (${currentMemMB}MB), using batch size: ${EMBEDDING_BATCH_SIZE}`);
     } else if (fileSizeMB > 100) {
       EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize); // Small batches for large files
     } else {
@@ -557,7 +546,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize);
     }
     
-    console.log(`📊 Embedding batch configuration: max=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}, maxBatchChars=${Math.round(MAX_CHARS_PER_BATCH)}`);
+    logger.info(`📊 Embedding batch configuration: max=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}, maxBatchChars=${Math.round(MAX_CHARS_PER_BATCH)}`);
     let allVectors: number[][] = [];
     let modelVersion: string | undefined;
     let indexedCount = 0;
@@ -570,31 +559,31 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       // Check memory before each batch
       const batchMemMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
       if (batchMemMB > 900) { // 90% of 1GB
-        console.warn(`⚠️ Memory critical (${batchMemMB}MB), stopping embedding at batch ${i}/${textChunks.length} for chunk ${chunkIndex}`);
+        logger.warn(`⚠️ Memory critical (${batchMemMB}MB), stopping embedding at batch ${i}/${textChunks.length} for chunk ${chunkIndex}`);
         break; // Stop processing to prevent OOM
       }
       
       const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textChunks.length);
       const batch = textChunks.slice(i, batchEnd);
       
-      console.log(`📦 Processing embedding batch ${i}-${batchEnd} (Memory: ${batchMemMB}MB)`);
+      logger.info(`📦 Processing embedding batch ${i}-${batchEnd} (Memory: ${batchMemMB}MB)`);
       
       // First check: ensure no individual chunk exceeds character limit
       const oversizedChunks = batch.filter(c => c.text.length > MAX_CHARS_PER_CHUNK);
       if (oversizedChunks.length > 0) {
-        console.warn(`⚠️ Found ${oversizedChunks.length} chunks exceeding ${MAX_CHARS_PER_CHUNK} chars, processing individually...`);
+        logger.warn(`⚠️ Found ${oversizedChunks.length} chunks exceeding ${MAX_CHARS_PER_CHUNK} chars, processing individually...`);
         // Process individually to handle oversized chunks
         for (const singleChunk of batch) {
           try {
             if (singleChunk.text.length > MAX_CHARS_PER_CHUNK) {
-              console.warn(`⚠️ Chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
+              logger.warn(`⚠️ Chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
               const zeroVector = new Array(1536).fill(0);
               allVectors.push(zeroVector);
               continue;
             }
             const chunkTokens = Math.ceil(singleChunk.text.length / ESTIMATED_CHARS_PER_TOKEN);
             if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
-              console.warn(`⚠️ Single chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
+              logger.warn(`⚠️ Single chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
               const zeroVector = new Array(1536).fill(0);
               allVectors.push(zeroVector);
               continue;
@@ -606,7 +595,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             }
             allVectors.push(vector);
           } catch (embedError: any) {
-            console.error(`❌ Failed to embed chunk: ${embedError?.message?.substring(0, 100)}`);
+            logger.error(`❌ Failed to embed chunk: ${embedError?.message?.substring(0, 100)}`);
             const zeroVector = new Array(1536).fill(0);
             allVectors.push(zeroVector);
           }
@@ -620,12 +609,12 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       
       // Validate batch doesn't exceed token limit
       if (batchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
-        console.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST} tokens, ${batchChars} chars), processing ${batch.length} chunks individually...`);
+        logger.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST} tokens, ${batchChars} chars), processing ${batch.length} chunks individually...`);
         for (const singleChunk of batch) {
           try {
             // Check character limit first (more reliable than token estimation)
             if (singleChunk.text.length > MAX_CHARS_PER_CHUNK) {
-              console.warn(`⚠️ Single chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
+              logger.warn(`⚠️ Single chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
               // Create a zero vector as placeholder
               const zeroVector = new Array(1536).fill(0);
               const chunk_id = uuidv4();
@@ -645,7 +634,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
                 source_context: singleChunk.sourceContext,
                 start_index: singleChunk.startIndex,
                 end_index: singleChunk.endIndex,
-                knn_vector: zeroVector,
+                embedding: zeroVector,
                 model_version: String(modelVersion || ''),
                 created_at: now,
                 tenant_id: tenantId,
@@ -686,7 +675,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
               source_context: singleChunk.sourceContext,
               start_index: singleChunk.startIndex,
               end_index: singleChunk.endIndex,
-              knn_vector: vector,
+              embedding: vector,
               model_version: String(modelVersion || ''),
               created_at: now,
               tenant_id: tenantId,
@@ -702,7 +691,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             indexedCount++;
           } catch (embedError: any) {
             const errorMsg = embedError?.message || String(embedError);
-            console.error(`❌ Failed to embed chunk ${i} in page chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+            logger.error(`❌ Failed to embed chunk ${i} in page chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
             // Continue with next chunk - don't fail entire batch
           }
         }
@@ -716,20 +705,20 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         // Double-check batch size before embedding
         const finalBatchTokens = Math.ceil(batchTexts.reduce((sum, t) => sum + t.length, 0) / ESTIMATED_CHARS_PER_TOKEN);
         if (finalBatchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
-          console.warn(`⚠️ Final batch check: exceeds token limit (${finalBatchTokens}/${MAX_TOKENS_PER_REQUEST} tokens), reducing batch size`);
+          logger.warn(`⚠️ Final batch check: exceeds token limit (${finalBatchTokens}/${MAX_TOKENS_PER_REQUEST} tokens), reducing batch size`);
           // Process individually instead
           for (const singleChunk of batch) {
             try {
               // Check character limit first
               if (singleChunk.text.length > MAX_CHARS_PER_CHUNK) {
-                console.warn(`⚠️ Single chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
+                logger.warn(`⚠️ Single chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
                 const zeroVector = new Array(1536).fill(0);
                 allVectors.push(zeroVector);
                 continue;
               }
               const chunkTokens = Math.ceil(singleChunk.text.length / ESTIMATED_CHARS_PER_TOKEN);
               if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
-                console.warn(`⚠️ Single chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
+                logger.warn(`⚠️ Single chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
                 const zeroVector = new Array(1536).fill(0);
                 allVectors.push(zeroVector);
                 continue;
@@ -741,7 +730,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
               }
               allVectors.push(vector);
             } catch (embedError: any) {
-              console.error(`❌ Failed to embed individual chunk: ${embedError?.message?.substring(0, 100)}`);
+              logger.error(`❌ Failed to embed individual chunk: ${embedError?.message?.substring(0, 100)}`);
               // Use zero vector as fallback
               const zeroVector = new Array(1536).fill(0);
               allVectors.push(zeroVector);
@@ -778,7 +767,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             source_context: chunkData.sourceContext,
             start_index: chunkData.startIndex,
             end_index: chunkData.endIndex,
-            knn_vector: vectors[j],
+            embedding: vectors[j],
         model_version: String(modelVersion || ''),
         created_at: now,
             tenant_id: tenantId,
@@ -811,13 +800,13 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
                             errorMsg.includes('context length');
         
         if (isTokenLimit) {
-          console.warn(`⚠️ Batch ${i}-${batchEnd} exceeded token limit, processing chunks individually...`);
+          logger.warn(`⚠️ Batch ${i}-${batchEnd} exceeded token limit, processing chunks individually...`);
           // Retry each chunk individually
           for (const singleChunk of batch) {
             try {
               const chunkTokens = Math.ceil(singleChunk.text.length / ESTIMATED_CHARS_PER_TOKEN);
               if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.9) {
-                console.warn(`⚠️ Individual chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
+                logger.warn(`⚠️ Individual chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
                 const zeroVector = new Array(1536).fill(0);
                 const chunk_id = uuidv4();
                 const now = new Date().toISOString();
@@ -836,7 +825,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
                   source_context: singleChunk.sourceContext,
                   start_index: singleChunk.startIndex,
                   end_index: singleChunk.endIndex,
-                  knn_vector: zeroVector,
+                  embedding: zeroVector,
                   model_version: String(modelVersion || ''),
                   created_at: now,
                   tenant_id: tenantId,
@@ -877,7 +866,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
                 source_context: singleChunk.sourceContext,
                 start_index: singleChunk.startIndex,
                 end_index: singleChunk.endIndex,
-                knn_vector: vector,
+                embedding: vector,
                 model_version: String(modelVersion || ''),
                 created_at: now,
                 tenant_id: tenantId,
@@ -894,23 +883,23 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             } catch (embedError: any) {
               const embedErrorMsg = embedError?.message || String(embedError);
               if (embedErrorMsg.includes('max_tokens') || embedErrorMsg.includes('token')) {
-                console.warn(`⚠️ Individual chunk still exceeds token limit, using zero vector`);
+                logger.warn(`⚠️ Individual chunk still exceeds token limit, using zero vector`);
                 const zeroVector = new Array(1536).fill(0);
                 // Store the vector anyway
               } else {
-                console.error(`❌ Failed to embed individual chunk in page chunk ${chunkIndex}: ${embedErrorMsg.substring(0, 200)}`);
+                logger.error(`❌ Failed to embed individual chunk in page chunk ${chunkIndex}: ${embedErrorMsg.substring(0, 200)}`);
               }
               // Continue with next chunk
             }
           }
         } else {
-          console.error(`❌ Failed to embed batch ${i}-${batchEnd} in page chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
+          logger.error(`❌ Failed to embed batch ${i}-${batchEnd} in page chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
           // Continue with next batch - don't fail entire chunk processing
         }
       }
     }
     
-    console.log(`✅ Generated and indexed ${indexedCount} embeddings for chunk ${chunkIndex} (out of ${textChunks.length} chunks)`);
+    logger.info(`✅ Generated and indexed ${indexedCount} embeddings for chunk ${chunkIndex} (out of ${textChunks.length} chunks)`);
     
     // Clear text chunks to free memory
     textChunks.length = 0;
@@ -929,7 +918,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     
     logMemoryUsage(`after completing chunk ${chunkIndex}`);
     
-    console.log(`🎉 Page chunk ${chunkIndex} processing completed successfully`);
+    logger.info(`🎉 Page chunk ${chunkIndex} processing completed successfully`);
     
     return {
       success: true,
@@ -939,7 +928,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     };
     
   } catch (error: any) {
-    console.error(`❌ Failed to process page chunk ${chunkIndex}:`, error);
+    logger.error(`❌ Failed to process page chunk ${chunkIndex}:`, error);
     
     // Update chunk progress to failed
     await updateChunkProgress(jobId, chunkIndex, 'failed', 0, error.message);
@@ -950,7 +939,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         await fs.rm(tempDir, { recursive: true, force: true });
       }
     } catch (cleanupError) {
-      console.warn('⚠️ Could not cleanup temp directory:', cleanupError);
+      logger.warn('⚠️ Could not cleanup temp directory:', cleanupError);
     }
     
     return {

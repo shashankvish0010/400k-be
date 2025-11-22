@@ -2,12 +2,13 @@ import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { AppDataSource } from '../Database/config/database';
 import { User } from '../Database/models/User';
+import logger from '../utils/logger';
 
 const userRepository = AppDataSource.getRepository(User);
 
 export const authenticateToken = async (req: Request, res: Response, next: NextFunction): Promise<Response | void> => {
   try {
-    console.log('🔐 Auth middleware - Request details:', {
+    logger.info('🔐 Auth middleware - Request details:', {
       method: req.method,
       url: req.url,
       headers: {
@@ -22,14 +23,14 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
     const authHeader = req.headers['authorization'];
     const token = authHeader && authHeader.split(' ')[1]; // Bearer TOKEN
     
-    console.log('🔑 Token extraction:', {
+    logger.info('🔑 Token extraction:', {
       authHeader: authHeader ? 'Present' : 'Not present',
       token: token ? 'Present' : 'Not present',
       tokenLength: token ? token.length : 0
     });
     
     if (!token) {
-      console.log('❌ No token provided');
+      logger.info('❌ No token provided');
       return res.status(401).json({
         success: false,
         message: 'Access denied. No token provided.',
@@ -38,9 +39,9 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
     }
 
     // Verify token
-    console.log('🔍 Verifying token...');
+    logger.info('🔍 Verifying token...');
     const decoded = jwt.verify(token, process.env.JWT_SECRET || 'your-secret-key') as any;
-    console.log('✅ Token decoded successfully:', {
+    logger.info('✅ Token decoded successfully:', {
       userId: decoded.userId,
       iat: decoded.iat,
       exp: decoded.exp,
@@ -48,11 +49,11 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
     });
     
     // Get user from database
-    console.log('👤 Looking up user in database...');
+    logger.info('👤 Looking up user in database...');
     const user = await userRepository.findOne({ where: { id: decoded.userId } });
     
     if (!user) {
-      console.log('❌ User not found in database:', { userId: decoded.userId });
+      logger.info('❌ User not found in database:', { userId: decoded.userId });
       return res.status(401).json({
         success: false,
         message: 'Invalid token.',
@@ -60,7 +61,7 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
       });
     }
     
-    console.log('✅ User found:', {
+    logger.info('✅ User found:', {
       id: user.id,
       email: user.email,
       isActive: user.isActive
@@ -68,7 +69,7 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
 
     // Check if user is active
     if (!user.isActive) {
-      console.log('❌ User account is deactivated:', { userId: user.id, isActive: user.isActive });
+      logger.info('❌ User account is deactivated:', { userId: user.id, isActive: user.isActive });
       return res.status(401).json({
         success: false,
         message: 'Account is deactivated.',
@@ -77,15 +78,15 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
     }
 
     // Add user to request object
-    console.log('✅ Authentication successful, proceeding to route handler');
+    logger.info('✅ Authentication successful, proceeding to route handler');
     (req as any).user = user;
     next();
     
   } catch (error) {
-    console.error('❌ Auth middleware error:', error);
+    logger.error('❌ Auth middleware error:', error);
     
     if (error instanceof jwt.JsonWebTokenError) {
-      console.log('❌ JWT verification failed:', error.message);
+      logger.info('❌ JWT verification failed:', error.message);
       return res.status(401).json({
         success: false,
         message: 'Invalid token.',
@@ -94,7 +95,7 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
     }
     
     if (error instanceof jwt.TokenExpiredError) {
-      console.log('❌ Token expired:', error.message);
+      logger.info('❌ Token expired:', error.message);
       return res.status(401).json({
         success: false,
         message: 'Token expired.',
@@ -102,7 +103,7 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
       });
     }
     
-    console.log('❌ Unexpected auth error:', error);
+    logger.info('❌ Unexpected auth error:', error);
     return res.status(500).json({
       success: false,
       message: 'Server error in auth middleware',

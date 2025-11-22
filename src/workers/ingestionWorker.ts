@@ -14,6 +14,9 @@ import { v4 as uuidv4 } from 'uuid';
 import pLimit from 'p-limit';
 import { optimizeMemory } from '../utils/memoryUtils';
 import { extractEntitiesFromText } from '../services/entityExtractionService';
+import { ocrJobTracker } from '../services/ocrJobTracker';
+import { startPollingService, stopPollingService } from '../services/ocrPollingService';
+import logger from '../utils/logger';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
@@ -21,6 +24,8 @@ const BUCKET = process.env.AWS_S3_BUCKET as string;
 // Reduced from 5 to 2 to prevent memory issues with large files
 const MAX_CONCURRENT_PROCESSING = parseInt(process.env.MAX_CONCURRENT_PROCESSING || '2');
 const MAX_SQS_MESSAGES = parseInt(process.env.MAX_SQS_MESSAGES || '5');
+const OCR_MAX_CONCURRENT_JOBS = parseInt(process.env.OCR_MAX_CONCURRENT_JOBS || '7');
+const OCR_MAX_DISK_USAGE_MB = parseInt(process.env.OCR_MAX_DISK_USAGE_MB || '300');
 
 // Polling optimization settings
 const MAX_CONSECUTIVE_EMPTY_POLLS = parseInt(process.env.MAX_CONSECUTIVE_EMPTY_POLLS || '10');
@@ -70,7 +75,7 @@ async function streamToText(stream: any, contentType: string, fileName?: string)
         stream.on('end', async () => {
           try {
             const buffer = Buffer.concat(chunks);
-            console.log(`📦 Loaded ${Math.round(buffer.length / 1024 / 1024)}MB into memory for processing`);
+            logger.info(`Loaded ${Math.round(buffer.length / 1024 / 1024)}MB into memory for processing`);
             
             // Memory check before processing
             const memUsage = process.memoryUsage();
@@ -119,12 +124,18 @@ export class IngestionWorker {
     if (this.running) return;
     // Note: Indices should be created during deployment, not at worker startup
     this.running = true;
-    console.log(`🧵 Worker started (${MAX_CONCURRENT_PROCESSING} concurrent)`);
+    logger.info(`Worker started (${MAX_CONCURRENT_PROCESSING} concurrent)`);
+    
+    // Start OCR polling service
+    startPollingService();
+    
     this.loopPromise = this.loop();
   }
 
   stop() {
     this.running = false;
+    // Stop OCR polling service
+    stopPollingService();
   }
 
   getHealthStatus() {
@@ -171,7 +182,24 @@ export class IngestionWorker {
         const rssMB = Math.round(memUsage.rss / 1024 / 1024);
         
         if (rssMB > 700) {
-          console.warn(`⚠️ Memory too high (${rssMB}MB), skipping message fetch to prevent OOM`);
+          logger.warn(`Memory too high (${rssMB}MB), skipping message fetch to prevent OOM`);
+          await sleep(5000); // Wait 5 seconds before checking again
+          continue;
+        }
+
+        // Check OCR job limits before fetching messages
+        const activeJobCount = ocrJobTracker.getJobCount();
+        const totalDiskUsage = ocrJobTracker.getTotalDiskUsage();
+        const totalDiskUsageMB = Math.round(totalDiskUsage / 1024 / 1024);
+        
+        if (activeJobCount >= OCR_MAX_CONCURRENT_JOBS) {
+          logger.info(`Max concurrent OCR jobs (${activeJobCount}/${OCR_MAX_CONCURRENT_JOBS}) reached, skipping SQS poll`);
+          await sleep(5000); // Wait 5 seconds before checking again
+          continue;
+        }
+        
+        if (totalDiskUsageMB >= OCR_MAX_DISK_USAGE_MB) {
+          logger.info(`Max disk usage (${totalDiskUsageMB}MB/${OCR_MAX_DISK_USAGE_MB}MB) reached, skipping SQS poll`);
           await sleep(5000); // Wait 5 seconds before checking again
           continue;
         }
@@ -200,7 +228,7 @@ export class IngestionWorker {
         // Reset consecutive empty polls counter when we get messages
         consecutiveEmptyPolls = 0;
 
-        console.log(`📦 Processing ${messages.length} messages`);
+        logger.info(`Processing ${messages.length} messages`);
         
         // Process messages in parallel with controlled concurrency
         const processingPromises = messages.map(message => 
@@ -214,7 +242,7 @@ export class IngestionWorker {
         const successful = results.filter(r => r.status === 'fulfilled').length;
         const failed = results.filter(r => r.status === 'rejected').length;
         
-        console.log(`✅ Batch: ${successful} success, ${failed} failed`);
+        logger.info(`Batch: ${successful} success, ${failed} failed`);
         
         // Update stats
         this.processingStats.totalProcessed += successful;
@@ -228,19 +256,19 @@ export class IngestionWorker {
       } catch (error: any) {
         const errorMsg = error?.message || String(error);
         const errorStack = error?.stack || '';
-        console.error('❌ Transient error in worker loop:', errorMsg);
+        logger.error('Transient error in worker loop:', errorMsg);
         if (errorStack) {
-          console.error('Stack:', errorStack);
+          logger.error('Stack:', errorStack);
         }
         // Check for the specific "getBytes" error from pdf-parse
         if (errorMsg.includes('getBytes') || errorMsg.includes('Cannot read properties of null')) {
-          console.error('⚠️ This appears to be a pdf-parse error - the document may be corrupted');
+          logger.warn('This appears to be a pdf-parse error - the document may be corrupted');
         }
         await sleep(1000);
       }
     }
     
-    console.log('🛑 SQS ingestion worker loop stopped');
+    logger.info('SQS ingestion worker loop stopped');
   }
 
   private async processMessage(message: any): Promise<void> {
@@ -249,7 +277,7 @@ export class IngestionWorker {
     
     try {
       const body = JSON.parse(message.Body || '{}');
-      console.log('📋 Processing message:', {
+      logger.debug('Processing message:', {
         messageId: message.MessageId,
         bodyType: typeof body,
         hasRecords: Array.isArray(body.Records),
@@ -258,143 +286,27 @@ export class IngestionWorker {
       
       // Handle S3 event notifications (SNS messages)
       if (body.Records && Array.isArray(body.Records)) {
-        console.log('🔄 Processing S3 event notification...');
+        logger.info('Processing S3 event notification...');
         await this.processS3Event(body);
       }
       // Handle custom INGEST_OBJECT messages
       else if (body.type === 'INGEST_OBJECT') {
-        console.log('🔄 Processing custom ingest message...');
-        
-        // Check file size before processing (200MB limit)
-        const key = body.key || '';
-        const bucket = body.bucket || BUCKET;
-        const fileSizeBytes = await getS3ObjectSize(key);
-        
-        if (fileSizeBytes !== null) {
-          const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
-          console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
-          
-          if (fileSizeMB > 200) {
-            console.warn(`⚠️ File exceeds 200MB limit (${fileSizeMB}MB), skipping processing`);
-            
-            // Update item status if itemId is provided
-            if (body.itemId) {
-              try {
-                const repo = AppDataSource.getRepository(UploadItem);
-                const item = await repo.findOne({ where: { id: body.itemId } });
-                if (item) {
-                  item.errorMessage = `File size (${fileSizeMB}MB) exceeds 200MB processing limit`;
-                  await repo.save(item);
-                  console.log(`✅ Upload item marked with size limit error`);
-                }
-              } catch (dbError: any) {
-                console.error('❌ Error updating item status:', dbError.message);
-              }
-            }
-            
-            // DO NOT delete message - leave it in queue for manual handling
-            console.log('⚠️ Large file message kept in queue (not deleted) - requires manual handling');
-            return;
-          }
-        }
-        
+        logger.info('Processing custom ingest message...');
         await this.processObject(body);
       }
       // Handle large PDF processing
       else if (body.type === 'PROCESS_LARGE_PDF') {
-        console.log('🔄 Processing large PDF message...');
-        
-        // Check file size before processing (200MB limit)
-        const key = body.key || '';
-        const bucket = body.bucket || BUCKET;
-        const fileSizeBytes = await getS3ObjectSize(key);
-        
-        if (fileSizeBytes !== null) {
-          const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
-          console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
-          
-          if (fileSizeMB > 200) {
-            console.warn(`⚠️ File exceeds 200MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
-            
-            // Update job status to LARGEFILE if itemId exists
-            if (body.itemId) {
-              try {
-                const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
-                // Find job by itemId or s3Key
-                const job = await jobRepo.findOne({ 
-                  where: [
-                    { itemId: body.itemId },
-                    { s3Key: key }
-                  ]
-                });
-                if (job) {
-                  job.status = ProcessingStatus.LARGEFILE;
-                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 200MB processing limit`;
-                  await jobRepo.save(job);
-                  console.log(`✅ Job ${job.jobId} marked as LARGEFILE`);
-                }
-              } catch (dbError: any) {
-                console.error('❌ Error updating job status to LARGEFILE:', dbError.message);
-              }
-            }
-            
-            // DO NOT delete message - leave it in queue for manual handling
-            console.log('⚠️ Large file message kept in queue (not deleted) - requires manual handling');
-            return;
-          }
-        }
-        
+        logger.info('Processing large PDF message...');
         await this.processLargePdf(body);
       }
       // Handle many pages PDF processing
       else if (body.type === 'PROCESS_MANY_PAGES_PDF') {
-        console.log('🔄 Processing many pages PDF message...');
-        
-        // Check file size before processing (200MB limit)
-        const key = body.key || '';
-        const bucket = body.bucket || BUCKET;
-        const fileSizeBytes = await getS3ObjectSize(key);
-        
-        if (fileSizeBytes !== null) {
-          const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
-          console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
-          
-          if (fileSizeMB > 200) {
-            console.warn(`⚠️ File exceeds 200MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
-            
-            // Update job status to LARGEFILE if itemId exists
-            if (body.itemId) {
-              try {
-                const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
-                // Find job by itemId or s3Key
-                const job = await jobRepo.findOne({ 
-                  where: [
-                    { itemId: body.itemId },
-                    { s3Key: key }
-                  ]
-                });
-                if (job) {
-                  job.status = ProcessingStatus.LARGEFILE;
-                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 200MB processing limit`;
-                  await jobRepo.save(job);
-                  console.log(`✅ Job ${job.jobId} marked as LARGEFILE`);
-                }
-              } catch (dbError: any) {
-                console.error('❌ Error updating job status to LARGEFILE:', dbError.message);
-              }
-            }
-            
-            // DO NOT delete message - leave it in queue for manual handling
-            console.log('⚠️ Large file message kept in queue (not deleted) - requires manual handling');
-            return;
-          }
-        }
-        
+        logger.info('Processing many pages PDF message...');
         await this.processManyPagesPdf(body);
       }
       // Handle image processing
       else if (body.type === 'PROCESS_IMAGE') {
-        console.log('🔄 Processing image message...');
+        logger.info('Processing image message...');
         await this.processImage(body);
       }
       // Handle document splitting (PDFs only)
@@ -405,108 +317,38 @@ export class IngestionWorker {
         const isPdf = contentType === 'application/pdf' || key.toLowerCase().endsWith('.pdf');
         
         if (!isPdf) {
-          console.warn(`⚠️ SPLIT_DOCUMENT message received for non-PDF file: ${key} (${contentType}). Redirecting to INGEST_OBJECT.`);
+          logger.warn(`SPLIT_DOCUMENT message received for non-PDF file: ${key} (${contentType}). Redirecting to INGEST_OBJECT.`);
           // Redirect to standard processing instead
           body.type = 'INGEST_OBJECT';
           await this.processObject(body);
         } else {
-          console.log('🔄 Processing document split message...');
-          
-          // Check file size before processing (200MB limit)
-          const bucket = body.bucket || BUCKET;
-          const fileSizeBytes = await getS3ObjectSize(key);
-          
-          if (fileSizeBytes !== null) {
-            const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
-            console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
-            
-            if (fileSizeMB > 200) {
-              console.warn(`⚠️ File exceeds 200MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
-              
-              // Update job status to LARGEFILE if jobId exists
-              if (body.jobId) {
-                try {
-                  const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
-                  const job = await jobRepo.findOne({ where: { jobId: body.jobId } });
-                  if (job) {
-                    job.status = ProcessingStatus.LARGEFILE;
-                    job.errorMessage = `File size (${fileSizeMB}MB) exceeds 200MB processing limit`;
-                    await jobRepo.save(job);
-                    console.log(`✅ Job ${body.jobId} marked as LARGEFILE`);
-                  }
-                } catch (dbError: any) {
-                  console.error('❌ Error updating job status to LARGEFILE:', dbError.message);
-                }
-              }
-              
-              // DO NOT delete message - leave it in queue for manual handling
-              console.log('⚠️ Large file message kept in queue (not deleted) - requires manual handling');
-              return;
-            }
-          }
-          
+          logger.info('Processing document split message...');
           await this.splitDocument(body);
         }
       }
       // Handle page chunk processing
       else if (body.type === 'PROCESS_PAGE_CHUNK') {
-        console.log('🔄 Processing page chunk message...');
-        
-        // Check file size before processing (500MB limit)
-        const key = body.key || '';
-        const bucket = body.bucket || BUCKET;
-        const fileSizeBytes = await getS3ObjectSize(key);
-        
-        if (fileSizeBytes !== null) {
-          const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
-          console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
-          
-          if (fileSizeMB > 500) {
-            console.warn(`⚠️ File exceeds 500MB limit (${fileSizeMB}MB), marking as LARGEFILE and skipping processing`);
-            
-            // Update job status to LARGEFILE if jobId exists
-            if (body.jobId) {
-              try {
-                const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
-                const job = await jobRepo.findOne({ where: { jobId: body.jobId } });
-                if (job) {
-                  job.status = ProcessingStatus.LARGEFILE;
-                  job.errorMessage = `File size (${fileSizeMB}MB) exceeds 500MB processing limit`;
-                  await jobRepo.save(job);
-                  console.log(`✅ Job ${body.jobId} marked as LARGEFILE`);
-                }
-              } catch (dbError: any) {
-                console.error('❌ Error updating job status to LARGEFILE:', dbError.message);
-              }
-            }
-            
-            // Delete message to prevent retry (file marked in DB)
-            await deleteMessage(receipt);
-            console.log('✅ Large file message deleted from queue (job marked as LARGEFILE)');
-            return;
-          }
-        }
-        
+        logger.info('Processing page chunk message...');
         await this.processPageChunk(body);
       }
       else {
-        console.log('⚠️ Skipping unknown message type:', body.type || 'unknown');
-        // Delete unknown message types to prevent queue buildup
-        await deleteMessage(receipt);
-        console.log('✅ Unknown message type deleted from queue');
+        logger.warn('Skipping unknown message type:', body.type || 'unknown');
+        // TEMPORARILY DISABLED: Delete unknown message types to prevent queue buildup
+        // await deleteMessage(receipt);
+        logger.warn('TEMPORARILY SKIPPING: Unknown message type deletion');
         return;
       }
       
       const processingTime = Date.now() - startTime;
-      console.log(`✅ Message processed successfully in ${processingTime}ms`);
+      logger.info(`Message processed successfully in ${processingTime}ms`);
       
       // Delete message after successful processing
       await deleteMessage(receipt);
-      console.log('✅ Message deleted from queue');
+      logger.info('SQS message deleted after successful processing');
       
     } catch (err: any) {
       const processingTime = Date.now() - startTime;
-      console.error('❌ IngestionWorker error processing message:', {
+      logger.error('IngestionWorker error processing message:', {
         messageId: message.MessageId,
         error: err?.message,
         processingTime: `${processingTime}ms`,
@@ -518,7 +360,7 @@ export class IngestionWorker {
   }
 
   private async processS3Event(s3Event: any): Promise<void> {
-    console.log('📦 Processing S3 event with', s3Event.Records.length, 'record(s)');
+    logger.info(`Processing S3 event with ${s3Event.Records.length} record(s)`);
     
     for (const record of s3Event.Records) {
       try {
@@ -527,17 +369,17 @@ export class IngestionWorker {
           const key = decodeURIComponent(record.s3.object.key.replace(/\+/g, ' '));
           const contentType = record.s3.object.contentType || 'application/octet-stream';
           
-          console.log('📄 Processing S3 object:', { bucket, key, contentType });
+          logger.info('Processing S3 object:', { bucket, key, contentType });
           
           // Detect if this is an image file and route accordingly
           // Check both content type and file extension for robust detection
           const isImageFile = contentType.startsWith('image/') || 
                              key.toLowerCase().match(/\.(tif|tiff|jpg|jpeg|png)$/);
           
-          console.log(`🔍 File detection: contentType="${contentType}", isImageFile=${isImageFile}`);
+          logger.debug(`File detection: contentType="${contentType}", isImageFile=${isImageFile}`);
           
           if (isImageFile) {
-            console.log('🖼️ Detected image file, routing to image processing');
+            logger.info('Detected image file, routing to image processing');
             await this.processImage({
               bucket,
               key,
@@ -545,7 +387,7 @@ export class IngestionWorker {
               imageType: contentType
             });
           } else {
-            console.log('📄 Regular document, using standard processing');
+            logger.info('Regular document, using standard processing');
             // Process the S3 object
             await this.processObject({
               bucket,
@@ -554,10 +396,10 @@ export class IngestionWorker {
             });
           }
         } else {
-          console.log('⚠️ Skipping non-ObjectCreated event:', record.eventName);
+          logger.warn('Skipping non-ObjectCreated event:', record.eventName);
         }
       } catch (err: any) {
-        console.error('❌ Error processing S3 record:', {
+        logger.error('Error processing S3 record:', {
           eventName: record.eventName,
           bucket: record.s3?.bucket?.name,
           key: record.s3?.object?.key,
@@ -758,31 +600,119 @@ export class IngestionWorker {
     console.log('🖼️ Processing image:', key);
     
     try {
-      const { processImageWithGPT4o } = await import('../services/imageProcessor');
+      // Download image from S3
+      console.log('⬇️ Downloading image from S3...');
+      const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket || BUCKET, Key: key }));
+      const bodyStream: any = (getRes as any).Body;
       
-      const result = await processImageWithGPT4o({
-        bucket: bucket || BUCKET,
-        key,
-        itemId,
-        tenantId,
-        userId: createdByUserId
-      });
+      // Convert stream to buffer
+      const chunks: Buffer[] = [];
+      for await (const chunk of bodyStream) {
+        chunks.push(chunk);
+      }
+      const imageBuffer = Buffer.concat(chunks);
       
-      if (result.success) {
-        console.log(`✅ Image processed successfully: ${result.totalChunks} chunks indexed`);
-        this.processingStats.totalChunks += result.totalChunks;
-        
-        // Update item status if itemId is provided
+      console.log(`📦 Downloaded image: ${Math.round(imageBuffer.length / 1024 / 1024)}MB`);
+      
+      // Extract text using OCR API (no conversion needed)
+      const contentType = getRes.ContentType || 'image/jpeg';
+      const fileName = key.split('/').pop();
+      
+      console.log('📝 Extracting text from image using OCR API...');
+      const { extractText } = await import('../services/textExtractors');
+      const extractResult = await extractText(imageBuffer, contentType, fileName);
+      
+      if (!extractResult.text || extractResult.text.trim().length === 0) {
+        console.log('⚠️ No text extracted from image');
         if (itemId) {
           const repo = AppDataSource.getRepository(UploadItem);
           const item = await repo.findOne({ where: { id: itemId } });
           if (item) {
-            item.errorMessage = null;
+            item.errorMessage = 'No text extracted from image';
             await repo.save(item);
           }
         }
-      } else {
-        throw new Error(result.error || 'Image processing failed');
+        return;
+      }
+      
+      console.log(`📄 Extracted ${extractResult.text.length} characters of text from image`);
+
+      // Chunk with legal structure awareness
+      console.log('✂️ Chunking text with legal structure analysis...');
+      const chunksWithMetadata = chunkWithLegalStructure(extractResult.text, { chunkSize: 2000, overlap: 200 });
+      if (chunksWithMetadata.length === 0) {
+        console.log('⚠️ No chunks created from image text');
+        return;
+      }
+      console.log(`📦 Created ${chunksWithMetadata.length} chunks from image text`);
+
+      // Extract entities from full text
+      console.log('🔍 Extracting entities from image text...');
+      const entities = await extractEntitiesFromText(extractResult.text);
+      console.log('✅ Extracted entities from image');
+
+      // Generate embeddings
+      console.log('🧠 Generating embeddings for image chunks...');
+      const chunkTexts = chunksWithMetadata.map(c => c.text);
+      const vectors: number[][] = [];
+      let modelVersion: string | undefined;
+      
+      for (let i = 0; i < chunkTexts.length; i++) {
+        const embedRes = await aiService.embed([chunkTexts[i]]);
+        const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
+        vectors.push(vector);
+        if (!modelVersion) {
+          modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+        }
+      }
+      console.log(`✅ Generated ${vectors.length} embeddings`);
+
+      // Generate S3 URL
+      const { getS3DownloadUrl } = await import('../services/s3Service');
+      const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
+
+      // Index chunks
+      console.log('📇 Indexing image chunks to OpenSearch...');
+      let chunksIndexed = 0;
+      for (let i = 0; i < chunksWithMetadata.length; i++) {
+        const chunk = chunksWithMetadata[i];
+        const chunkId = uuidv4();
+        const now = new Date().toISOString();
+        
+        await indexChunk({
+          chunk_id: chunkId,
+          doc_id: uuidv4(),
+          tenant_id: tenantId || 'default',
+          original_file_name: fileName || key,
+          s3_url: s3Url,
+          s3_key: key,
+          text: chunk.text,
+          page_start: 0,
+          page_end: 0,
+          page_number: 1,
+          section_title: chunk.sectionTitle || '',
+          clause_number: chunk.clauseNumber || '',
+          source_context: chunk.sourceContext || '',
+          start_index: 0,
+          end_index: chunk.text.length,
+          embedding: vectors[i],
+          model_version: modelVersion || 'text-embedding-3-small',
+          created_at: now,
+        });
+        chunksIndexed++;
+      }
+      
+      console.log(`✅ Image processed successfully: ${chunksIndexed} chunks indexed`);
+      this.processingStats.totalChunks += chunksIndexed;
+      
+      // Update item status if itemId is provided
+      if (itemId) {
+        const repo = AppDataSource.getRepository(UploadItem);
+        const item = await repo.findOne({ where: { id: itemId } });
+        if (item) {
+          item.errorMessage = null;
+          await repo.save(item);
+        }
       }
       
     } catch (error: any) {
@@ -1243,7 +1173,7 @@ export class IngestionWorker {
             source_context: chunkData.sourceContext,
             start_index: chunkData.startIndex,
             end_index: chunkData.endIndex,
-            knn_vector: batchVectors[batchIdx],
+            embedding: batchVectors[batchIdx],
             model_version: String(modelVersion || ''),
             created_at: now,
             // Add enriched entity fields

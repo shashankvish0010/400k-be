@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { authenticateToken } from '../middleware/auth';
 import { AppDataSource } from '../Database/config/database';
 import { S3DocumentManifest } from '../Database/models/S3DocumentManifest';
+import logger from '../utils/logger';
 
 const router = Router();
 
@@ -44,7 +45,7 @@ router.get('/stats', async (req: AuthenticatedRequest, res: Response) => {
       }
     });
   } catch (error: any) {
-    console.error('❌ Failed to get migration stats:', error);
+    logger.error('❌ Failed to get migration stats:', error);
     res.status(500).json({
       success: false,
       message: 'Failed to get migration statistics',
@@ -72,7 +73,7 @@ router.post('/discover-recent', async (req: AuthenticatedRequest, res: Response)
       }
     });
   } catch (error: any) {
-    console.error('❌ Failed to trigger discovery:', error);
+    logger.error('❌ Failed to trigger discovery:', error);
     res.status(500).json({
       success: false,
       message: 'Failed to trigger discovery',

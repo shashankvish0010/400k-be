@@ -1,13 +1,14 @@
 import { AppDataSource } from '../Database/config/database';
 import { UploadItem } from '../Database/models/UploadItem';
 import { IsNull } from 'typeorm';
+import logger from '../utils/logger';
 
 /**
  * Migration script to populate folderPath, fileName, and parentPath fields
  * from existing objectKey values in the UploadItem table.
  */
 export async function migrateFolderPaths() {
-  console.log('🔄 Starting folder path migration...');
+  logger.info('🔄 Starting folder path migration...');
   
   try {
     await AppDataSource.initialize();
@@ -18,7 +19,7 @@ export async function migrateFolderPaths() {
       where: { folderPath: IsNull() }
     });
     
-    console.log(`📊 Found ${items.length} items to migrate`);
+    logger.info(`📊 Found ${items.length} items to migrate`);
     
     let migratedCount = 0;
     let skippedCount = 0;
@@ -65,21 +66,21 @@ export async function migrateFolderPaths() {
         migratedCount++;
         
         if (migratedCount % 100 === 0) {
-          console.log(`✅ Migrated ${migratedCount}/${items.length} items`);
+          logger.info(`✅ Migrated ${migratedCount}/${items.length} items`);
         }
         
       } catch (error) {
-        console.error(`❌ Error migrating item ${item.id}:`, error);
+        logger.error(`❌ Error migrating item ${item.id}:`, error);
         skippedCount++;
       }
     }
     
-    console.log(`🎉 Migration completed!`);
-    console.log(`✅ Migrated: ${migratedCount} items`);
-    console.log(`⏭️ Skipped: ${skippedCount} items`);
+    logger.info(`🎉 Migration completed!`);
+    logger.info(`✅ Migrated: ${migratedCount} items`);
+    logger.info(`⏭️ Skipped: ${skippedCount} items`);
     
   } catch (error) {
-    console.error('❌ Migration failed:', error);
+    logger.error('❌ Migration failed:', error);
     throw error;
   } finally {
     await AppDataSource.destroy();
@@ -90,11 +91,11 @@ export async function migrateFolderPaths() {
 if (require.main === module) {
   migrateFolderPaths()
     .then(() => {
-      console.log('✅ Migration script completed successfully');
+      logger.info('✅ Migration script completed successfully');
       process.exit(0);
     })
     .catch((error) => {
-      console.error('❌ Migration script failed:', error);
+      logger.error('❌ Migration script failed:', error);
       process.exit(1);
     });
 }

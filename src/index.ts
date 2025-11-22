@@ -5,6 +5,7 @@ import helmet from 'helmet';
 import dotenv from 'dotenv';
 import { AppDataSource } from './Database/config/database';
 import versionRouter from './routes/versionRouter';
+import logger from './utils/logger';
 
 
 // Load environment variables
@@ -27,14 +28,19 @@ app.use((req: Request, res: Response, next: any) => {
   const start = Date.now();
   
   // Log the incoming request
-  console.log(`🔵 ${new Date().toISOString()} - ${req.method} ${req.url}`);
+  logger.http(`${req.method} ${req.url}`);
   
   // Override res.end to log response
   const originalEnd = res.end.bind(res);
   res.end = function(chunk?: any, encoding?: any, cb?: any) {
     const duration = Date.now() - start;
-    const statusColor = res.statusCode >= 400 ? '🔴' : res.statusCode >= 300 ? '🟡' : '🟢';
-    console.log(`${statusColor} ${new Date().toISOString()} - ${req.method} ${req.url} - ${res.statusCode} - ${duration}ms`);
+    if (res.statusCode >= 400) {
+      logger.error(`${req.method} ${req.url} - ${res.statusCode} - ${duration}ms`);
+    } else if (res.statusCode >= 300) {
+      logger.warn(`${req.method} ${req.url} - ${res.statusCode} - ${duration}ms`);
+    } else {
+      logger.http(`${req.method} ${req.url} - ${res.statusCode} - ${duration}ms`);
+    }
     return originalEnd(chunk, encoding, cb);
   };
   
@@ -44,18 +50,18 @@ app.use((req: Request, res: Response, next: any) => {
 // Initialize database connection
 AppDataSource.initialize()
   .then(async () => {
-    console.log('✅ Database connection established successfully');
+    logger.info('Database connection established successfully');
     // Note: SQS worker runs on separate dyno via npm run dev:worker
     
     // Optionally start S3 discovery worker
     if (process.env.ENABLE_S3_DISCOVERY_WORKER === 'true') {
       const { s3DiscoveryWorker } = await import('./workers/s3DiscoveryWorker');
       await s3DiscoveryWorker.start();
-      console.log('✅ S3 Discovery Worker started');
+      logger.info('S3 Discovery Worker started');
     }
   })
   .catch((error: any) => {
-    console.error('❌ Error during database connection:', error);
+    logger.error('Error during database connection:', error);
     process.exit(1); // Exit if database connection fails
   });
 
@@ -132,8 +138,8 @@ app.use('*', (req: Request, res: Response) => {
 
 // Global error handling middleware
 app.use((err: Error, req: Request, res: Response, next: any) => {
-  console.error('❌ Error:', err.message);
-  console.error('Stack:', err.stack);
+  logger.error('Error:', err.message);
+  logger.error('Stack:', err.stack);
   
   res.status(500).json({
     error: 'Internal server error',
@@ -144,14 +150,14 @@ app.use((err: Error, req: Request, res: Response, next: any) => {
 
 // Start server
 app.listen(PORT, () => {
-  console.log('🚀 ======================================');
-  console.log(`   LawFirm AI Backend Server Started`);
-  console.log('🚀 ======================================');
-  console.log(`📍 Environment: ${process.env.NODE_ENV || 'development'}`);
-  console.log(`🔗 Server URL: http://localhost:${PORT}`);
-  console.log(`💚 Health check: http://localhost:${PORT}/health`);
-  console.log(`🔧 API Base: http://localhost:${PORT}/api/v1`);
-  console.log('🚀 ======================================');
+  logger.info('======================================');
+  logger.info('LawFirm AI Backend Server Started');
+  logger.info('======================================');
+  logger.info(`Environment: ${process.env.NODE_ENV || 'development'}`);
+  logger.info(`Server URL: http://localhost:${PORT}`);
+  logger.info(`Health check: http://localhost:${PORT}/health`);
+  logger.info(`API Base: http://localhost:${PORT}/api/v1`);
+  logger.info('======================================');
 });
 
 export default app; 

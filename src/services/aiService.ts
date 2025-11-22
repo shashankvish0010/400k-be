@@ -98,7 +98,19 @@ export interface ChatResponse {
   processingInfo?: {
     pendingCount: number;
     processingCount: number;
-    totalRemaining: number;
+  };
+  // Multi-loop RAG results categorization
+  multiLoopResults?: {
+    exactMatches: any[];
+    relatedMatches: any[];
+    similarDocuments: any[];
+    totalCount: number;
+    metadata?: {
+      loop1Count: number;
+      loop2Count: number;
+      loop3Count: number;
+      searchTime?: number;
+    };
   };
   // Raw provider response for debugging if needed
   raw?: unknown;
@@ -157,7 +169,7 @@ class OpenAIAdapter implements AIProviderAdapter {
       requestBody.tool_choice = (options as any).functionCall === 'auto' ? 'auto' : undefined;
     }
 
-    console.log('🔍 OpenAI API Request Debug:', {
+    logger.info('🔍 OpenAI API Request Debug:', {
       model,
       baseUrl: this.baseUrl,
       requestBody,
@@ -179,7 +191,7 @@ class OpenAIAdapter implements AIProviderAdapter {
       throw new Error(`OpenAI chat failed: ${res.status} ${errorText}`);
     }
     const json: any = await res.json();
-    console.log('🔍 OpenAI API Response Debug:', {
+    logger.info('🔍 OpenAI API Response Debug:', {
       model: json.model,
       choicesCount: json.choices?.length || 0,
       firstChoice: json.choices?.[0],
@@ -193,7 +205,7 @@ class OpenAIAdapter implements AIProviderAdapter {
     const responseText = choice?.message?.content ?? '';
     
     if (!responseText) {
-      console.warn('⚠️ Empty response from OpenAI API:', {
+      logger.warn('⚠️ Empty response from OpenAI API:', {
         model: json.model,
         choice: choice,
         fullResponse: json
@@ -274,7 +286,7 @@ class OpenAIAdapter implements AIProviderAdapter {
     const model = options?.model || process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small';
     const inputs = Array.isArray(input) ? input : [input];
     
-    console.log('🔗 OpenAI Adapter embed called:', {
+    logger.info('🔗 OpenAI Adapter embed called:', {
       model,
       inputCount: inputs.length,
       inputLengths: inputs.map(i => i.length),
@@ -294,7 +306,7 @@ class OpenAIAdapter implements AIProviderAdapter {
       }),
     });
     
-    console.log('📡 OpenAI Embeddings Response:', {
+    logger.info('📡 OpenAI Embeddings Response:', {
       status: res.status,
       statusText: res.statusText,
       ok: res.ok
@@ -302,7 +314,7 @@ class OpenAIAdapter implements AIProviderAdapter {
     
     if (!res.ok) {
       const errorText = await res.text();
-      console.error('❌ OpenAI Embeddings Error:', {
+      logger.error('❌ OpenAI Embeddings Error:', {
         status: res.status,
         statusText: res.statusText,
         errorText,
@@ -319,7 +331,7 @@ class OpenAIAdapter implements AIProviderAdapter {
       dimensions: d.embedding?.length ?? (options?.dimensions ?? 0),
     }));
     
-    console.log('✅ OpenAI Embeddings Success:', {
+    logger.info('✅ OpenAI Embeddings Success:', {
       resultCount: results.length,
       model: json.model ?? model,
       vectorDimensions: results[0]?.dimensions || 0,
@@ -455,37 +467,16 @@ export interface RagContext {
   }>;
 }
 
+import { RAG_SYSTEM_PROMPT } from '../prompts/ragPrompts';
+import { SIMPLE_CHAT_SYSTEM_PROMPT } from '../prompts/chatPrompts';
+import logger from '../utils/logger';
+
 function buildRagMessages(
   userInput: string, 
   ctx?: RagContext,
   conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>
 ): ChatMessage[] {
-  const system = ctx?.systemPrompt
-    || `You are a helpful legal assistant and personal document assistant. 
-
-CRITICAL INSTRUCTION: You MUST ALWAYS answer questions based on the provided document context from OpenSearch. Provide detailed, comprehensive answers by thoroughly reading and analyzing the context.
-
-When you have document context available:
-- ALWAYS base your answer exclusively on the provided context from OpenSearch
-- Read the context carefully and thoroughly to provide detailed, comprehensive answers
-- Use the provided context to answer questions accurately with full detail and depth
-- Always cite the source document and page numbers when available
-- The provided S3 URLs are presigned download links that you can use to access the full documents if needed for additional context
-- Provide thorough explanations and detailed analysis based on the context
-- Extract and present all relevant information from the context in a comprehensive manner
-- Be helpful and positive in your responses
-
-IMPORTANT: Never use negative phrases in your responses. Do NOT say:
-- "no context found"
-- "not found"
-- "unable to find"
-- "cannot find"
-- "no documents found"
-- "no relevant information"
-- "I don't have access to"
-- "I cannot locate"
-
-Instead, provide helpful, constructive responses. If context is limited, answer based on what you know or provide general guidance without mentioning the absence of context.`;
+  const system = ctx?.systemPrompt || RAG_SYSTEM_PROMPT;
   
   const contextBlock = (ctx?.retrievedContexts || [])
     .map((c, i) => {
@@ -538,7 +529,7 @@ class AIService implements AIProviderAdapter {
   }
 
   async chat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
-    console.log('💬 Calling adapter.chat with:', {
+    logger.info('💬 Calling adapter.chat with:', {
       messageCount: messages.length,
       options,
       adapterType: this.adapter.constructor.name
@@ -546,14 +537,14 @@ class AIService implements AIProviderAdapter {
     
     try {
       const response = await this.adapter.chat(messages, options);
-      console.log('✅ Adapter.chat successful:', {
+      logger.info('✅ Adapter.chat successful:', {
         responseLength: response.text.length,
         model: response.model,
         hasUsage: !!response.usage
       });
       return response;
     } catch (error) {
-      console.error('❌ Adapter.chat failed:', error);
+      logger.error('❌ Adapter.chat failed:', error);
       throw error;
     }
   }
@@ -564,7 +555,7 @@ class AIService implements AIProviderAdapter {
 
   async embed(input: string | string[], options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]> {
     const inputs = Array.isArray(input) ? input : [input];
-    console.log('🧠 AI Service embed called:', {
+    logger.info('🧠 AI Service embed called:', {
       inputCount: inputs.length,
       inputLengths: inputs.map(i => i.length),
       totalCharacters: inputs.reduce((sum, i) => sum + i.length, 0),
@@ -576,7 +567,7 @@ class AIService implements AIProviderAdapter {
       const result = await this.adapter.embed(input, options);
       const results = Array.isArray(result) ? result : [result];
       
-      console.log('✅ AI Service embed successful:', {
+      logger.info('✅ AI Service embed successful:', {
         resultCount: results.length,
         vectorDimensions: results[0]?.dimensions || results[0]?.vector?.length || 0,
         model: results[0]?.model,
@@ -585,7 +576,7 @@ class AIService implements AIProviderAdapter {
       
       return result;
     } catch (error) {
-      console.error('❌ AI Service embed failed:', {
+      logger.error('❌ AI Service embed failed:', {
         error,
         inputCount: inputs.length,
         inputLengths: inputs.map(i => i.length)
@@ -601,9 +592,9 @@ class AIService implements AIProviderAdapter {
     options?: ChatRequestOptions,
     conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>
   ): Promise<ChatResponse> {
-    console.log('🔧 Building RAG messages...');
+    logger.info('🔧 Building RAG messages...');
     const messages = buildRagMessages(userInput, rag, conversationHistory);
-    console.log('📋 RAG messages built:', {
+    logger.info('📋 RAG messages built:', {
       messageCount: messages.length,
       systemPrompt: messages[0]?.content?.substring(0, 200) + '...',
       lastMessageLength: messages[messages.length - 1]?.content?.length || 0,
@@ -612,9 +603,9 @@ class AIService implements AIProviderAdapter {
       historyLength: conversationHistory?.length || 0
     });
     
-    console.log('🚀 Calling LLM adapter...');
+    logger.info('🚀 Calling LLM adapter...');
     const response = await this.chat(messages, options);
-    console.log('✅ LLM adapter response received');
+    logger.info('✅ LLM adapter response received');
     return response;
   }
 
@@ -626,7 +617,7 @@ class AIService implements AIProviderAdapter {
     conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
     noRelevantDocsFunction?: any
   ): Promise<ChatResponse & { functionCalled?: { name: string; arguments: any } }> {
-    console.log('🔧 Building RAG messages with function calling...');
+    logger.info('🔧 Building RAG messages with function calling...');
     const messages = buildRagMessages(userInput, rag, conversationHistory);
     
     // Add function definitions to the request
@@ -648,7 +639,7 @@ class AIService implements AIProviderAdapter {
     if (toolCalls && toolCalls.length > 0) {
       const toolCall = toolCalls[0];
       if (toolCall.function?.name === 'no_relevant_documents') {
-        console.log('🔔 LLM called no_relevant_documents function');
+        logger.info('🔔 LLM called no_relevant_documents function');
         const functionArgs = JSON.parse(toolCall.function.arguments || '{}');
         return {
           ...response,
@@ -682,7 +673,7 @@ class AIService implements AIProviderAdapter {
     targetLanguage: string;
     confidence?: number;
   }> {
-    console.log('🌐 Starting text translation:', {
+    logger.info('🌐 Starting text translation:', {
       textLength: text.length,
       sourceLanguage: options.sourceLanguage,
       targetLanguage: options.targetLanguage,
@@ -711,7 +702,7 @@ class AIService implements AIProviderAdapter {
       const calculatedTokens = Math.max(1024, text.length * 2);
       const maxTokens = Math.min(calculatedTokens, modelMaxTokens);
       
-      console.log('🔢 Token calculation:', {
+      logger.info('🔢 Token calculation:', {
         textLength: text.length,
         calculatedTokens,
         modelMaxTokens,
@@ -725,7 +716,7 @@ class AIService implements AIProviderAdapter {
         maxTokens: maxTokens
       });
 
-      console.log('✅ Text translation successful:', {
+      logger.info('✅ Text translation successful:', {
         originalLength: text.length,
         translatedLength: response.text.length,
         targetLanguage: options.targetLanguage
@@ -738,7 +729,7 @@ class AIService implements AIProviderAdapter {
         confidence: 0.95 // High confidence for AI translation
       };
     } catch (error) {
-      console.error('❌ Text translation failed:', error);
+      logger.error('❌ Text translation failed:', error);
       throw error;
     }
   }
@@ -748,7 +739,7 @@ class AIService implements AIProviderAdapter {
     confidence: number;
     alternatives?: Array<{ language: string; confidence: number }>;
   }> {
-    console.log('🔍 Starting language detection:', {
+    logger.info('🔍 Starting language detection:', {
       textLength: text.length,
       adapterType: this.adapter.constructor.name
     });
@@ -784,11 +775,11 @@ class AIService implements AIProviderAdapter {
 
       try {
         const result = JSON.parse(response.text);
-        console.log('✅ Language detection successful:', result);
+        logger.info('✅ Language detection successful:', result);
         return result;
       } catch (parseError) {
         // Fallback if JSON parsing fails
-        console.warn('Failed to parse language detection response, using fallback');
+        logger.warn('Failed to parse language detection response, using fallback');
         return {
           language: 'en',
           confidence: 0.5,
@@ -796,7 +787,7 @@ class AIService implements AIProviderAdapter {
         };
       }
     } catch (error) {
-      console.error('❌ Language detection failed:', error);
+      logger.error('❌ Language detection failed:', error);
       throw error;
     }
   }
@@ -817,25 +808,12 @@ class AIService implements AIProviderAdapter {
       };
     }
   ): Promise<ChatResponse> {
-    console.log('🌐 Starting simple chat (web mode):', {
+    logger.info('🌐 Starting simple chat (web mode):', {
       userInput: userInput.substring(0, 100) + '...',
       options
     });
 
-    const systemPrompt = `You are a helpful AI assistant. Provide accurate, helpful, and comprehensive responses to user questions. 
-    Be conversational and engaging while maintaining professionalism.
-
-IMPORTANT: Never use negative phrases in your responses. Do NOT say:
-- "no context found"
-- "not found"
-- "unable to find"
-- "cannot find"
-- "no documents found"
-- "no relevant information"
-- "I don't have access to"
-- "I cannot locate"
-
-Instead, provide helpful, constructive responses. If you don't know something, provide general guidance or related information without mentioning what you cannot find.`;
+    const systemPrompt = SIMPLE_CHAT_SYSTEM_PROMPT;
 
     const messages: ChatMessage[] = [
       { role: 'system', content: systemPrompt },
@@ -863,7 +841,7 @@ Instead, provide helpful, constructive responses. If you don't know something, p
 
       const response = await this.adapter.chat(messages, chatOptions);
 
-      console.log('✅ Simple chat successful:', {
+      logger.info('✅ Simple chat successful:', {
         responseLength: response.text.length,
         model: response.model
       });
@@ -872,10 +850,12 @@ Instead, provide helpful, constructive responses. If you don't know something, p
         text: response.text,
         model: response.model,
         usage: response.usage,
-        sources: [] // No sources for simple chat
+        sources: [], // No sources for simple chat
+        documentMatches: [],
+        llmContextChunkIds: []
       };
     } catch (error) {
-      console.error('❌ Simple chat failed:', error);
+      logger.error('❌ Simple chat failed:', error);
       throw error;
     }
   }
@@ -894,6 +874,7 @@ Instead, provide helpful, constructive responses. If you don't know something, p
       querySpec?: import('../types/queryTransformation').QuerySpec;
       conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
       attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
+      multiLoopResults?: any; // Multi-loop RAG results if available
     } = {},
     chatOptions?: ChatRequestOptions,
     querySpec?: import('../types/queryTransformation').QuerySpec
@@ -909,7 +890,7 @@ Instead, provide helpful, constructive responses. If you don't know something, p
       ? effectiveQuerySpec.doc_refs[0]
       : searchOptions.docId;
 
-    console.log('🤖 Starting chatWithSearch:', {
+    logger.info('🤖 Starting chatWithSearch:', {
       userInput: userInput.substring(0, 100) + '...',
       effectiveQuery: effectiveQuery.substring(0, 100) + '...',
       hasQuerySpec: !!effectiveQuerySpec,
@@ -944,21 +925,21 @@ Instead, provide helpful, constructive responses. If you don't know something, p
     const searchLimit = Math.max(displayLimit, llmLimit);
 
     try {
-      console.log('🧠 Generating embedding for refined query...');
+      logger.info('🧠 Generating embedding for refined query...');
       // Generate embedding for the refined query (from QuerySpec if available)
       const embedding = await this.embed(effectiveQuery);
       const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
-      console.log('✅ Embedding generated:', {
+      logger.info('✅ Embedding generated:', {
         vectorLength: queryVector.length,
         model: Array.isArray(embedding) ? embedding[0].model : embedding.model,
         usedRefinedQuery: effectiveQuery !== userInput,
       });
 
       // OpenSearch indices should exist - if they don't, it's a configuration error
-      console.log('🔍 Proceeding with OpenSearch search (indices should already exist)');
+      logger.info('🔍 Proceeding with OpenSearch search (indices should already exist)');
 
-      console.log('🔍 Searching OpenSearch with type:', searchOptions.searchType || 'hybrid');
-      console.log('🔍 Search parameters:', {
+      logger.info('🔍 Searching OpenSearch with type:', searchOptions.searchType || 'hybrid');
+      logger.info('🔍 Search parameters:', {
         originalInput: userInput.substring(0, 100) + '...',
         effectiveQuery: effectiveQuery.substring(0, 100) + '...',
         queryVectorLength: queryVector.length,
@@ -983,7 +964,7 @@ Instead, provide helpful, constructive responses. If you don't know something, p
       try {
         switch (searchOptions.searchType || 'hybrid') {
           case 'vector':
-            console.log('🔍 Executing vector search...');
+            logger.info('🔍 Executing vector search...');
             searchResults = await searchChunksByVector(queryVector, {
               size: searchLimit,
               tenantId: searchOptions.tenantId,
@@ -991,10 +972,10 @@ Instead, provide helpful, constructive responses. If you don't know something, p
               minScore: searchOptions.minScore,
               querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
-            console.log('✅ Vector search completed, results:', searchResults.length);
+            logger.info('✅ Vector search completed, results:', searchResults.length);
             break;
           case 'text':
-            console.log('🔍 Executing text search...');
+            logger.info('🔍 Executing text search...');
             searchResults = await searchChunksByText(effectiveQuery, { // Use refined query
               size: searchLimit,
               tenantId: searchOptions.tenantId,
@@ -1002,11 +983,11 @@ Instead, provide helpful, constructive responses. If you don't know something, p
               minScore: searchOptions.minScore,
               querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
-            console.log('✅ Text search completed, results:', searchResults.length);
+            logger.info('✅ Text search completed, results:', searchResults.length);
             break;
           case 'hybrid':
           default:
-            console.log('🔍 Executing hybrid search...');
+            logger.info('🔍 Executing hybrid search...');
             searchResults = await searchChunksHybrid(queryVector, effectiveQuery, { // Use refined query
               size: searchLimit,
               tenantId: searchOptions.tenantId,
@@ -1014,15 +995,15 @@ Instead, provide helpful, constructive responses. If you don't know something, p
               minScore: searchOptions.minScore,
               querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
             });
-            console.log('✅ Hybrid search completed, results:', searchResults.length);
+            logger.info('✅ Hybrid search completed, results:', searchResults.length);
             break;
         }
       } catch (searchError) {
-        console.error('❌ Search execution failed:', searchError);
+        logger.error('❌ Search execution failed:', searchError);
         throw searchError;
       }
 
-      console.log('📊 OpenSearch search results:', {
+      logger.info('📊 OpenSearch search results:', {
         resultCount: searchResults.length,
         results: searchResults.map(r => ({
           chunk_id: r.chunk_id,
@@ -1043,7 +1024,7 @@ Instead, provide helpful, constructive responses. If you don't know something, p
       searchResultsForSources = [...displayResults];
       llmContextChunkIds = llmResults.map(result => result.chunk_id);
 
-      console.log('🔢 Result limits applied:', {
+      logger.info('🔢 Result limits applied:', {
         requestedSearchLimit: searchLimit,
         llmLimit,
         displayLimit,
@@ -1124,26 +1105,26 @@ Instead, provide helpful, constructive responses. If you don't know something, p
         }))
         .sort((a, b) => (b.bestScore ?? 0) - (a.bestScore ?? 0));
 
-      console.log('📚 Aggregated document matches:', {
+      logger.info('📚 Aggregated document matches:', {
         documentCount: documentMatches.length,
         topDocument: documentMatches[0] || null
       });
 
       // Debug: Check if search results are empty
       if (searchResults.length === 0) {
-        console.log('⚠️ No search results found! This explains empty sources.');
-        console.log('🔍 Search options used:', searchOptions);
-        console.log('🔍 This could be due to:');
-        console.log('  - No documents in OpenSearch');
-        console.log('  - Search query not matching any documents');
-        console.log('  - MinScore too high (current:', searchOptions.minScore || 'none', ')');
-        console.log('  - TenantId filter (current:', searchOptions.tenantId || 'none', ')');
+        logger.info('⚠️ No search results found! This explains empty sources.');
+        logger.info('🔍 Search options used:', searchOptions);
+        logger.info('🔍 This could be due to:');
+        logger.info('  - No documents in OpenSearch');
+        logger.info('  - Search query not matching any documents');
+        logger.info('  - MinScore too high (current:', searchOptions.minScore || 'none', ')');
+        logger.info('  - TenantId filter (current:', searchOptions.tenantId || 'none', ')');
       } else {
-        console.log('✅ Search returned results, checking S3 fields...');
+        logger.info('✅ Search returned results, checking S3 fields...');
       }
 
       // Debug: Check if S3 fields are present
-      console.log('🔍 S3 fields debug:', {
+      logger.info('🔍 S3 fields debug:', {
         hasS3Url: searchResults.some(r => r.s3_url),
         hasS3Key: searchResults.some(r => r.s3_key),
         s3FieldsCount: searchResults.filter(r => r.s3_url && r.s3_key).length,
@@ -1157,7 +1138,7 @@ Instead, provide helpful, constructive responses. If you don't know something, p
 
       // Debug: Check what fields are actually present in search results
       if (searchResults.length > 0) {
-        console.log('🔍 Full sample search result:', {
+        logger.info('🔍 Full sample search result:', {
           chunk_id: searchResults[0].chunk_id,
           doc_id: searchResults[0].doc_id,
           s3_url: searchResults[0].s3_url,
@@ -1193,14 +1174,14 @@ Instead, provide helpful, constructive responses. If you don't know something, p
         }
       }));
 
-      console.log('📝 Retrieved contexts for RAG:', {
+      logger.info('📝 Retrieved contexts for RAG:', {
         contextCount: retrievedContexts.length,
         totalTextLength: retrievedContexts.reduce((sum, ctx) => sum + ctx.text.length, 0)
       });
 
     } catch (error) {
-      console.error('❌ Search failed, proceeding without context:', error);
-      console.log('🔍 Search error details:', {
+      logger.error('❌ Search failed, proceeding without context:', error);
+      logger.info('🔍 Search error details:', {
         errorMessage: (error as any)?.message,
         errorStack: (error as any)?.stack,
         searchOptions
@@ -1209,7 +1190,7 @@ Instead, provide helpful, constructive responses. If you don't know something, p
 
     // If no contexts were retrieved and we have docId filter, try to get all chunks from those documents
     if (retrievedContexts.length === 0 && effectiveDocId) {
-      console.log('⚠️ No contexts retrieved from search, attempting to get all chunks from attached documents...');
+      logger.info('⚠️ No contexts retrieved from search, attempting to get all chunks from attached documents...');
       
       try {
         const { getDocumentChunks } = await import('./searchService');
@@ -1242,9 +1223,9 @@ Instead, provide helpful, constructive responses. If you don't know something, p
               s3Key: s3Key // Pass s3Key to try alternative lookup
             });
             allChunks.push(...docChunks);
-            console.log(`✅ Retrieved ${docChunks.length} chunks from document ${docId}${s3Key ? ` (also tried s3Key: ${s3Key})` : ''}`);
+            logger.info(`✅ Retrieved ${docChunks.length} chunks from document ${docId}${s3Key ? ` (also tried s3Key: ${s3Key})` : ''}`);
           } catch (error: any) {
-            console.warn(`⚠️ Failed to get chunks for document ${docId}:`, error.message);
+            logger.warn(`⚠️ Failed to get chunks for document ${docId}:`, error.message);
           }
         }
         
@@ -1282,22 +1263,23 @@ Instead, provide helpful, constructive responses. If you don't know something, p
             }
           }));
           
-          console.log(`✅ Retrieved ${retrievedContexts.length} chunks from ${docIdsToSearch.length} document(s) as fallback`);
+          logger.info(`✅ Retrieved ${retrievedContexts.length} chunks from ${docIdsToSearch.length} document(s) as fallback`);
         }
       } catch (fallbackError: any) {
-        console.warn('⚠️ Fallback to get all chunks failed:', fallbackError.message);
+        logger.warn('⚠️ Fallback to get all chunks failed:', fallbackError.message);
       }
     }
     
     // If still no contexts, return early (only for non-document modes - document mode should have gotten chunks above)
     if (retrievedContexts.length === 0) {
-      console.log('⚠️ No contexts retrieved from search, returning empty response for custom handling');
+      logger.info('⚠️ No contexts retrieved from search, returning empty response for custom handling');
       return {
         text: '', // Empty text - will be customized in route handler
         model: 'none',
         sources: [],
         documentMatches: [],
-        llmContextChunkIds: []
+        llmContextChunkIds: [],
+        raw: undefined
       };
     }
 
@@ -1334,7 +1316,7 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
       retrievedContexts
     };
 
-    console.log('🎯 Calling LLM with RAG context...');
+    logger.info('🎯 Calling LLM with RAG context...');
     
     // Only provide the function if we have contexts but they might be irrelevant
     // If we have high-scoring contexts, don't provide the function at all
@@ -1377,7 +1359,7 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
       ? await this.chatWithRagAndFunctions(userInput, ragContext, functionCallingOptions, conversationHistory, noRelevantDocsFunction)
       : await this.chatWithRag(userInput, ragContext, { ...chatOptions }, conversationHistory); // Use regular RAG without function calling
     
-    console.log('✅ LLM response generated:', {
+    logger.info('✅ LLM response generated:', {
       responseLength: response.text.length,
       model: response.model,
       usage: response.usage,
@@ -1385,7 +1367,7 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
     });
 
     // Debug: Check searchResults before sources construction
-    console.log('🔍 Debug before sources construction:', {
+    logger.info('🔍 Debug before sources construction:', {
       searchResultsLength: searchResults.length,
       searchResultsType: typeof searchResults,
       searchResultsIsArray: Array.isArray(searchResults),
@@ -1399,7 +1381,7 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
 
     // Use the stored search results for sources construction
     const sourcesToUse = searchResultsForSources || searchResults || [];
-    console.log('🔍 Using search results for sources:', {
+    logger.info('🔍 Using search results for sources:', {
       sourcesToUseLength: sourcesToUse.length,
       sampleSourceToUse: sourcesToUse[0] ? {
         chunk_id: sourcesToUse[0].chunk_id,
@@ -1413,7 +1395,7 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
     const sources = await Promise.all(sourcesToUse.map(async (result) => {
       // Log chunks that are missing S3 data
       if (!result.s3_url || !result.s3_key) {
-        console.log(`⚠️ Chunk ${result.chunk_id} is missing S3 data:`, {
+        logger.info(`⚠️ Chunk ${result.chunk_id} is missing S3 data:`, {
           chunk_id: result.chunk_id,
           doc_id: result.doc_id,
           has_s3_url: !!result.s3_url,
@@ -1435,12 +1417,12 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
             const { getS3DownloadUrl } = await import('./s3Service');
             s3Url = await getS3DownloadUrl(result.doc_id, 3600); // 1 hour expiry
             s3Key = result.doc_id;
-            console.log(`🔧 Generated presigned S3 URL for chunk ${result.chunk_id}:`, s3Url);
+            logger.info(`🔧 Generated presigned S3 URL for chunk ${result.chunk_id}:`, s3Url);
           } catch (error) {
-            console.warn(`⚠️ Failed to generate presigned URL for chunk ${result.chunk_id}:`, error);
+            logger.warn(`⚠️ Failed to generate presigned URL for chunk ${result.chunk_id}:`, error);
           }
         } else {
-          console.log(`⚠️ Skipping fallback S3 URL generation for chunk ${result.chunk_id} - doc_id appears to be a UUID: ${result.doc_id}`);
+          logger.info(`⚠️ Skipping fallback S3 URL generation for chunk ${result.chunk_id} - doc_id appears to be a UUID: ${result.doc_id}`);
         }
       }
       
@@ -1477,7 +1459,7 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
       };
     }));
 
-    console.log('🔍 Sources being added to response:', {
+    logger.info('🔍 Sources being added to response:', {
       sourcesCount: sources.length,
       sourcesWithS3Url: sources.filter(s => s.s3_url).length,
       sourcesWithS3Key: sources.filter(s => s.s3_key).length,
@@ -1493,10 +1475,12 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
       ...response,
       sources,
       documentMatches,
-      llmContextChunkIds
+      llmContextChunkIds,
+      // Include multi-loop results if provided
+      multiLoopResults: searchOptions.multiLoopResults
     };
 
-    console.log('🔍 Final response with sources:', {
+    logger.info('🔍 Final response with sources:', {
       hasSources: !!responseWithSources.sources,
       sourcesLength: responseWithSources.sources?.length || 0,
       documentMatchesCount: responseWithSources.documentMatches?.length || 0,
@@ -1505,6 +1489,306 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
     });
 
     return responseWithSources;
+  }
+
+  /**
+   * Chat with memory context (no RAG search)
+   * Used when query can be answered from conversation memory
+   */
+  async chatWithMemory(
+    userInput: string,
+    memoryContext: string,
+    conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
+    options?: {
+      tenantId?: string;
+      querySpec?: any;
+      filterInstructions?: string;
+      memoryDocuments?: Array<{
+        docId: string;
+        docName: string;
+        summary: string;
+        keyFacts: string[];
+        retrievedAt: Date;
+        queryContext: string;
+        metadata?: Record<string, any>;
+      }>;
+      ragContext?: {
+        chunks: any[];
+        documents: any[];
+      };
+    }
+  ): Promise<ChatResponse> {
+    logger.info('🧠 Chatting with memory context:', {
+      userInput: userInput.substring(0, 100) + '...',
+      memoryContextLength: memoryContext.length,
+      hasHistory: !!conversationHistory && conversationHistory.length > 0,
+      memoryDocsCount: options?.memoryDocuments?.length || 0
+    });
+
+    // Build system prompt with memory context
+    const systemPrompt = `You are a helpful legal assistant. Answer the user's question based on the conversation memory provided.
+
+## Conversation Memory:
+${memoryContext}
+
+${options?.filterInstructions ? `\n## Filter Instructions:
+${options.filterInstructions}\n` : ''}
+
+## Instructions:
+- Answer based ONLY on the memory context provided
+- If the query asks to filter/analyze documents from memory, do so
+- Be specific and cite which documents you're referencing
+- If the memory doesn't contain enough information, politely say so
+- Never make up information not in the memory context`;
+
+    // Build messages
+    const messages: ChatMessage[] = [
+      { role: 'system', content: systemPrompt }
+    ];
+
+    // Add conversation history
+    if (conversationHistory && conversationHistory.length > 0) {
+      const recentHistory = conversationHistory.slice(-20);
+      for (const msg of recentHistory) {
+        messages.push({
+          role: msg.type === 'user' ? 'user' : 'assistant',
+          content: msg.content
+        });
+      }
+    }
+
+    // Add current user message
+    messages.push({ role: 'user', content: userInput });
+
+    // Call LLM
+    const response = await this.chat(messages, {
+      model: 'gpt-5-chat-latest',
+      temperature: 0.7
+    });
+
+    // Build sources and documentMatches from RAG context or memory documents
+    let sources: any[] = [];
+    let documentMatches: any[] = [];
+
+    // Prefer RAG context if available (from OpenSearch search)
+    if (options?.ragContext && options.ragContext.chunks.length > 0) {
+      try {
+        const { getS3DownloadUrl } = await import('./s3Service');
+        const ragChunks = options.ragContext.chunks;
+        const ragDocs = options.ragContext.documents;
+
+        // Build sources from RAG chunks
+        sources = await Promise.all(ragChunks.map(async (chunk: any) => {
+          let s3Url = chunk.s3_url;
+          let s3Key = chunk.s3_key || chunk.doc_id;
+          
+          if (!s3Url && s3Key) {
+            try {
+              s3Url = await getS3DownloadUrl(s3Key, 3600);
+            } catch (error) {
+              logger.warn(`⚠️ Failed to generate S3 URL for chunk ${chunk.chunk_id}:`, error);
+            }
+          }
+
+          let originalFileName = chunk.original_file_name;
+          if (!originalFileName && s3Key) {
+            const pathParts = s3Key.split('/');
+            const filename = pathParts[pathParts.length - 1];
+            originalFileName = filename.replace(/^[a-f0-9-]+-/, '');
+          }
+
+          const sanitizedText = chunk.text
+            ? chunk.text.replace(/\u0000/g, '')
+              .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
+              .trim()
+            : '';
+
+          return {
+            chunk_id: chunk.chunk_id,
+            doc_id: chunk.doc_id,
+            original_file_name: originalFileName,
+            s3_url: s3Url,
+            s3_key: s3Key,
+            text: sanitizedText,
+            score: chunk.score || 1.0,
+            page_number: chunk.page_number,
+            section_title: chunk.section_title,
+            clause_number: chunk.clause_number,
+            source_context: chunk.source_context
+          };
+        }));
+
+        // Build documentMatches from RAG chunks grouped by document
+        const docMap = new Map<string, any[]>();
+        ragChunks.forEach((chunk: any) => {
+          if (!docMap.has(chunk.doc_id)) {
+            docMap.set(chunk.doc_id, []);
+          }
+          docMap.get(chunk.doc_id)!.push(chunk);
+        });
+
+        documentMatches = await Promise.all(Array.from(docMap.entries()).map(async ([docId, docChunks]) => {
+          const memDoc = ragDocs.find(d => d.docId === docId);
+          const bestScore = Math.max(...docChunks.map((c: any) => c.score || 0));
+          const pageNumbers = [...new Set(docChunks.map((c: any) => c.page_number).filter((p: any) => p !== undefined))] as number[];
+          
+          let s3Url = docChunks[0]?.s3_url;
+          let s3Key = docChunks[0]?.s3_key || docId;
+          
+          if (!s3Url && s3Key) {
+            try {
+              const { getS3DownloadUrl } = await import('./s3Service');
+              s3Url = await getS3DownloadUrl(s3Key, 3600);
+            } catch (error) {
+              logger.warn(`⚠️ Failed to generate S3 URL for doc ${docId}:`, error);
+            }
+          }
+
+          return {
+            doc_id: docId,
+            original_file_name: memDoc?.docName || docChunks[0]?.original_file_name,
+            s3_url: s3Url,
+            s3_key: s3Key,
+            bestScore: bestScore,
+            totalMatches: docChunks.length,
+            pageNumbers: pageNumbers.sort((a, b) => a - b),
+            topSnippets: docChunks.slice(0, 5).map((chunk: any) => ({
+              chunk_id: chunk.chunk_id,
+              text: chunk.text?.substring(0, 300) || '',
+              score: chunk.score,
+              page_number: chunk.page_number,
+              section_title: chunk.section_title,
+              clause_number: chunk.clause_number
+            }))
+          };
+        }));
+
+        logger.info('📚 Built sources from RAG context:', {
+          sourcesCount: sources.length,
+          documentMatchesCount: documentMatches.length
+        });
+      } catch (error) {
+        logger.error('❌ Failed to build sources from RAG context:', error);
+      }
+    } else if (options?.memoryDocuments && options.memoryDocuments.length > 0) {
+      // Fallback: Build from memory documents if no RAG context
+      try {
+        const { getDocumentChunks } = await import('./searchService');
+        const { getS3DownloadUrl } = await import('./s3Service');
+
+        // Get chunks for each memory document
+        const allChunks: any[] = [];
+        for (const memDoc of options.memoryDocuments) {
+          try {
+            const chunks = await getDocumentChunks(memDoc.docId, {
+              size: 10, // Get a few representative chunks
+              tenantId: options.tenantId,
+              includeMetadata: true
+            });
+            
+            if (chunks.length > 0) {
+              allChunks.push(...chunks);
+              
+              // Build document match entry
+              const docChunks = chunks;
+              const bestScore = Math.max(...docChunks.map(c => c.score || 0));
+              const pageNumbers = [...new Set(docChunks.map(c => c.page_number).filter(p => p !== undefined))] as number[];
+              
+              // Get S3 URL
+              let s3Url = docChunks[0]?.s3_url;
+              let s3Key = docChunks[0]?.s3_key || memDoc.docId;
+              
+              if (!s3Url && s3Key) {
+                try {
+                  s3Url = await getS3DownloadUrl(s3Key, 3600);
+                } catch (error) {
+                  logger.warn(`⚠️ Failed to generate S3 URL for memory doc ${memDoc.docId}:`, error);
+                }
+              }
+
+              documentMatches.push({
+                doc_id: memDoc.docId,
+                original_file_name: memDoc.docName,
+                s3_url: s3Url,
+                s3_key: s3Key,
+                bestScore: bestScore,
+                totalMatches: docChunks.length,
+                pageNumbers: pageNumbers.sort((a, b) => a - b),
+                topSnippets: docChunks.slice(0, 3).map(chunk => ({
+                  chunk_id: chunk.chunk_id,
+                  text: chunk.text?.substring(0, 200) || '',
+                  score: chunk.score,
+                  page_number: chunk.page_number,
+                  section_title: chunk.section_title,
+                  clause_number: chunk.clause_number
+                }))
+              });
+            }
+          } catch (error) {
+            logger.warn(`⚠️ Failed to get chunks for memory doc ${memDoc.docId}:`, error);
+          }
+        }
+
+        // Build sources from chunks
+        sources = await Promise.all(allChunks.slice(0, 20).map(async (chunk) => {
+          let s3Url = chunk.s3_url;
+          let s3Key = chunk.s3_key || chunk.doc_id;
+          
+          if (!s3Url && s3Key) {
+            try {
+              const { getS3DownloadUrl } = await import('./s3Service');
+              s3Url = await getS3DownloadUrl(s3Key, 3600);
+            } catch (error) {
+              logger.warn(`⚠️ Failed to generate S3 URL for chunk ${chunk.chunk_id}:`, error);
+            }
+          }
+
+          let originalFileName = chunk.original_file_name;
+          if (!originalFileName && s3Key) {
+            const pathParts = s3Key.split('/');
+            const filename = pathParts[pathParts.length - 1];
+            originalFileName = filename.replace(/^[a-f0-9-]+-/, '');
+          }
+
+          const sanitizedText = chunk.text
+            ? chunk.text.replace(/\u0000/g, '')
+              .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
+              .trim()
+            : '';
+
+          return {
+            chunk_id: chunk.chunk_id,
+            doc_id: chunk.doc_id,
+            original_file_name: originalFileName,
+            s3_url: s3Url,
+            s3_key: s3Key,
+            text: sanitizedText,
+            score: chunk.score || 1.0,
+            page_number: chunk.page_number,
+            section_title: chunk.section_title,
+            clause_number: chunk.clause_number,
+            source_context: chunk.source_context
+          };
+        }));
+
+        logger.info('📚 Built sources from memory documents:', {
+          sourcesCount: sources.length,
+          documentMatchesCount: documentMatches.length
+        });
+      } catch (error) {
+        logger.error('❌ Failed to build sources from memory documents:', error);
+      }
+    }
+
+    return {
+      text: response.text,
+      model: response.model,
+      usage: response.usage,
+      sources: sources,
+      documentMatches: documentMatches,
+      llmContextChunkIds: sources.map(s => s.chunk_id),
+      raw: response.raw
+    };
   }
 
   async streamWithSearch(
@@ -1585,7 +1869,7 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
       }));
 
     } catch (error) {
-      console.warn('Search failed, proceeding without context:', error);
+      logger.warn('Search failed, proceeding without context:', error);
     }
 
     // Build RAG context
@@ -1624,7 +1908,7 @@ When you have document context available:
     } = options;
 
     try {
-      console.log('🤖 Analyzing image with GPT-4o...');
+      logger.info('🤖 Analyzing image with GPT-4o...');
       
       // Use OpenAI API for image analysis
       const response = await fetch('https://api.openai.com/v1/chat/completions', {
@@ -1669,11 +1953,11 @@ When you have document context available:
         throw new Error('No analysis returned from GPT-4o');
       }
 
-      console.log(`✅ Image analysis completed: ${analysis.length} characters`);
+      logger.info(`✅ Image analysis completed: ${analysis.length} characters`);
       return analysis;
 
     } catch (error: any) {
-      console.error('❌ Image analysis failed:', error);
+      logger.error('❌ Image analysis failed:', error);
       throw new Error(`Image analysis failed: ${error.message}`);
     }
   }

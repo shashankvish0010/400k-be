@@ -11,6 +11,8 @@ import aiService from './aiService';
 import { indexChunk } from './searchService';
 import { v4 as uuidv4 } from 'uuid';
 import { optimizeMemory } from '../utils/memoryUtils';
+import { IMAGE_ANALYSIS_PROMPT } from '../prompts/imagePrompts';
+import logger from '../utils/logger';
 
 const run = promisify(execFile);
 
@@ -30,9 +32,9 @@ async function convertImageToJpeg(inputPath: string, outputPath: string): Promis
       '-strip',          // Remove metadata to reduce file size
       outputPath
     ]);
-    console.log(`✅ Converted image to JPEG: ${outputPath}`);
+    logger.info(`✅ Converted image to JPEG: ${outputPath}`);
   } catch (error) {
-    console.warn('⚠️ ImageMagick conversion failed, trying with different options:', error);
+    logger.warn('⚠️ ImageMagick conversion failed, trying with different options:', error);
     try {
       // Fallback: try with different quality settings
       await run('convert', [
@@ -42,7 +44,7 @@ async function convertImageToJpeg(inputPath: string, outputPath: string): Promis
         '-compress', 'JPEG',
         outputPath
       ]);
-      console.log(`✅ Converted image to JPEG (fallback): ${outputPath}`);
+      logger.info(`✅ Converted image to JPEG (fallback): ${outputPath}`);
     } catch (fallbackError) {
       throw new Error(`Image conversion failed: ${fallbackError}`);
     }
@@ -77,7 +79,7 @@ interface ImageProcessingResult {
  * Download an image file from S3 to /tmp directory
  */
 async function downloadImageFromS3(bucket: string, key: string, outputPath: string): Promise<void> {
-  console.log(`⬇️ Downloading image from S3: s3://${bucket}/${key}`);
+  logger.info(`⬇️ Downloading image from S3: s3://${bucket}/${key}`);
   
   const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
   const bodyStream: any = getRes.Body;
@@ -101,7 +103,7 @@ async function downloadImageFromS3(bucket: string, key: string, outputPath: stri
     
     bodyStream.on('end', async () => {
       await writeStream.close();
-      console.log(`✅ Image downloaded to: ${outputPath}`);
+      logger.info(`✅ Image downloaded to: ${outputPath}`);
       resolve();
     });
   });
@@ -139,7 +141,7 @@ export async function processImageWithGPT4o(options: ImageProcessingOptions): Pr
     userId
   } = options;
   
-  console.log('🖼️ Processing image with GPT-4o:', key);
+  logger.info('🖼️ Processing image with GPT-4o:', key);
   
   let tempFilePath: string | null = null;
   
@@ -152,14 +154,14 @@ export async function processImageWithGPT4o(options: ImageProcessingOptions): Pr
     // Check file size
     const stats = await fs.stat(tempFilePath);
     const fileSizeMB = Math.round(stats.size / 1024 / 1024);
-    console.log(`📊 Image size: ${fileSizeMB}MB`);
+    logger.info(`📊 Image size: ${fileSizeMB}MB`);
     
     // Step 2: Convert to supported format if needed
     let finalImagePath = tempFilePath;
     let finalMimeType = 'image/jpeg'; // Default to JPEG
     
     if (!isSupportedFormat(tempFilePath)) {
-      console.log('🔄 Converting unsupported format to JPEG...');
+      logger.info('🔄 Converting unsupported format to JPEG...');
       const jpegPath = path.join(os.tmpdir(), `image-${uuidv4()}_converted.jpg`);
       await convertImageToJpeg(tempFilePath, jpegPath);
       finalImagePath = jpegPath;
@@ -179,34 +181,27 @@ export async function processImageWithGPT4o(options: ImageProcessingOptions): Pr
     const base64Image = imageBuffer.toString('base64');
     
     // Step 3: Analyze image with GPT-4o vision
-    console.log('🤖 Analyzing image with GPT-4o...');
+    logger.info('🤖 Analyzing image with GPT-4o...');
     
     const insights = await aiService.analyzeImage({
       image: base64Image,
       mimeType: finalMimeType,
-      prompt: `Analyze this image and provide detailed insights. Focus on:
-1. Text content (if any) - extract all readable text
-2. Visual elements - describe what you see
-3. Document type - is this a scanned document, photo, diagram, etc.?
-4. Key information - important details, numbers, dates, names
-5. Context - what this image appears to be about
-
-Provide a comprehensive analysis that would be useful for search and retrieval.`
+      prompt: IMAGE_ANALYSIS_PROMPT
     });
     
-    console.log(`📝 GPT-4o analysis: ${insights.length} characters`);
+    logger.info(`📝 GPT-4o analysis: ${insights.length} characters`);
     
     if (!insights || insights.trim().length === 0) {
       throw new Error('No insights generated from image analysis');
     }
     
     // Step 4: Chunk the insights for indexing
-    console.log('✂️ Chunking insights for indexing...');
+    logger.info('✂️ Chunking insights for indexing...');
     const textChunks = chunkWithLegalStructure(insights, { chunkSize: 2000, overlap: 200 });
-    console.log(`📦 Created ${textChunks.length} chunks for indexing`);
+    logger.info(`📦 Created ${textChunks.length} chunks for indexing`);
     
     // Step 5: Generate embeddings and index
-    console.log('🧠 Generating embeddings and indexing...');
+    logger.info('🧠 Generating embeddings and indexing...');
     
     // text-embedding-3-small has a max of 8192 tokens per request
     const MAX_TOKENS_PER_REQUEST = 8192;
@@ -219,7 +214,7 @@ Provide a comprehensive analysis that would be useful for search and retrieval.`
     const maxBatchBySize = Math.max(1, Math.floor(MAX_CHARS_PER_BATCH / avgChunkSize));
     const EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize); // Conservative batch size
     
-    console.log(`📊 Embedding config: batch=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}`);
+    logger.info(`📊 Embedding config: batch=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}`);
     let indexedCount = 0;
     
     for (let i = 0; i < textChunks.length; i += EMBEDDING_BATCH_SIZE) {
@@ -233,13 +228,13 @@ Provide a comprehensive analysis that would be useful for search and retrieval.`
         // Validate batch size before embedding
         const batchTokens = Math.ceil(batchTexts.reduce((sum, t) => sum + t.length, 0) / ESTIMATED_CHARS_PER_TOKEN);
         if (batchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
-          console.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST}), processing individually...`);
+          logger.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST}), processing individually...`);
           const vectors = [];
           let modelVersion: string | undefined;
           for (const text of batchTexts) {
             const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
             if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.9) {
-              console.warn(`⚠️ Single chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
+              logger.warn(`⚠️ Single chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
               vectors.push(new Array(1536).fill(0));
             } else {
               const embedRes = await aiService.embed([text]);
@@ -275,7 +270,7 @@ Provide a comprehensive analysis that would be useful for search and retrieval.`
               source_context: chunkData.sourceContext,
               start_index: chunkData.startIndex,
               end_index: chunkData.endIndex,
-              knn_vector: vectors[j],
+              embedding: vectors[j],
               model_version: String(modelVersion || ''),
               created_at: now,
             });
@@ -313,7 +308,7 @@ Provide a comprehensive analysis that would be useful for search and retrieval.`
             source_context: chunkData.sourceContext,
             start_index: chunkData.startIndex,
             end_index: chunkData.endIndex,
-            knn_vector: vectors[j],
+            embedding: vectors[j],
             model_version: String(modelVersion || ''),
             created_at: now,
           });
@@ -325,12 +320,12 @@ Provide a comprehensive analysis that would be useful for search and retrieval.`
         optimizeMemory();
         
       } catch (batchError) {
-        console.error(`❌ Failed to process batch ${Math.floor(i / EMBEDDING_BATCH_SIZE) + 1}:`, batchError);
+        logger.error(`❌ Failed to process batch ${Math.floor(i / EMBEDDING_BATCH_SIZE) + 1}:`, batchError);
         throw batchError;
       }
     }
     
-    console.log(`✅ Indexed: ${indexedCount} chunks`);
+    logger.info(`✅ Indexed: ${indexedCount} chunks`);
     
     // Step 6: Cleanup
     if (tempFilePath) {
@@ -338,17 +333,17 @@ Provide a comprehensive analysis that would be useful for search and retrieval.`
         // Check if file exists before trying to delete
         await fs.access(tempFilePath);
         await fs.unlink(tempFilePath);
-        console.log(`🗑️ Cleaned up temp file: ${tempFilePath}`);
+        logger.info(`🗑️ Cleaned up temp file: ${tempFilePath}`);
       } catch (cleanupError: any) {
         if (cleanupError.code === 'ENOENT') {
-          console.log(`ℹ️ Temp file already cleaned up: ${tempFilePath}`);
+          logger.info(`ℹ️ Temp file already cleaned up: ${tempFilePath}`);
         } else {
-          console.warn(`⚠️ Could not cleanup temp file ${tempFilePath}:`, cleanupError);
+          logger.warn(`⚠️ Could not cleanup temp file ${tempFilePath}:`, cleanupError);
         }
       }
     }
     
-    console.log('🎉 Image processing completed!');
+    logger.info('🎉 Image processing completed!');
     
     return {
       success: true,
@@ -357,7 +352,7 @@ Provide a comprehensive analysis that would be useful for search and retrieval.`
     };
     
   } catch (error: any) {
-    console.error('❌ Image processing failed:', error);
+    logger.error('❌ Image processing failed:', error);
     
     // Cleanup on error
     if (tempFilePath) {
@@ -365,12 +360,12 @@ Provide a comprehensive analysis that would be useful for search and retrieval.`
         // Check if file exists before trying to delete
         await fs.access(tempFilePath);
         await fs.unlink(tempFilePath);
-        console.log(`🗑️ Cleaned up temp file on error: ${tempFilePath}`);
+        logger.info(`🗑️ Cleaned up temp file on error: ${tempFilePath}`);
       } catch (cleanupError: any) {
         if (cleanupError.code === 'ENOENT') {
-          console.log(`ℹ️ Temp file already cleaned up on error: ${tempFilePath}`);
+          logger.info(`ℹ️ Temp file already cleaned up on error: ${tempFilePath}`);
         } else {
-          console.warn(`⚠️ Could not cleanup temp file ${tempFilePath}:`, cleanupError);
+          logger.warn(`⚠️ Could not cleanup temp file ${tempFilePath}:`, cleanupError);
         }
       }
     }

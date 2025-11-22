@@ -8,6 +8,7 @@ import { getPdfPageCount } from '../utils/qpdf';
 import { AppDataSource } from '../Database/config/database';
 import { DocumentProcessingJob, ProcessingStatus, ChunkProgress } from '../Database/models/DocumentProcessingJob';
 import { v4 as uuidv4 } from 'uuid';
+import logger from '../utils/logger';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
@@ -44,7 +45,7 @@ async function getPageCountFromPdf(bucket: string, key: string): Promise<number>
   }
   
   try {
-    console.log(`⬇️ Downloading PDF to get page count: s3://${bucket}/${key}`);
+    logger.info(`⬇️ Downloading PDF to get page count: s3://${bucket}/${key}`);
     
     const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
     const bodyStream: any = getRes.Body;
@@ -126,7 +127,7 @@ async function getPageCountFromPdf(bucket: string, key: string): Promise<number>
         throw new Error('PDF has no pages or could not parse page count');
       }
       
-      console.log(`📄 Document has ${pageCount} pages`);
+      logger.info(`📄 Document has ${pageCount} pages`);
       
       return pageCount;
     } catch (parseError: any) {
@@ -135,7 +136,7 @@ async function getPageCountFromPdf(bucket: string, key: string): Promise<number>
       
       if (isCorruptedPdfError(parseError)) {
         const errorMsg = parseError?.message || String(parseError);
-        console.warn(`⚠️ PDF has corrupted structure: ${errorMsg.substring(0, 200)}`);
+        logger.warn(`⚠️ PDF has corrupted structure: ${errorMsg.substring(0, 200)}`);
         // Re-throw with CORRUPTED_PDF prefix for consistent error handling
         throw new Error(`CORRUPTED_PDF: Cannot get page count - ${errorMsg.substring(0, 100)}`);
       }
@@ -155,20 +156,20 @@ async function getPageCountFromPdf(bucket: string, key: string): Promise<number>
       const { isCorruptedPdfError } = await import('../utils/pdfErrorHandler');
       if (isCorruptedPdfError(error)) {
         // Log as warning instead of error since this is expected for corrupted PDFs
-        console.warn(`⚠️ Failed to get page count (corrupted PDF): ${errorMsg.substring(0, 200)}`);
+        logger.warn(`⚠️ Failed to get page count (corrupted PDF): ${errorMsg.substring(0, 200)}`);
         // Return a special error that can be handled gracefully
         throw new Error(`CORRUPTED_PDF: ${errorMsg.substring(0, 200)}`);
       }
     } catch (importError) {
       // If pdfErrorHandler doesn't exist, check error message directly
       if (errorMsg.includes('corrupted') || errorMsg.includes('bad XRef') || errorMsg.includes('FormatError') || errorMsg.includes('Illegal character')) {
-        console.warn(`⚠️ Failed to get page count (corrupted PDF): ${errorMsg.substring(0, 200)}`);
+        logger.warn(`⚠️ Failed to get page count (corrupted PDF): ${errorMsg.substring(0, 200)}`);
         throw new Error(`CORRUPTED_PDF: ${errorMsg.substring(0, 200)}`);
       }
     }
     
     // For non-corrupted PDF errors, log as error
-    console.error('❌ Failed to get page count:', errorMsg);
+    logger.error('❌ Failed to get page count:', errorMsg);
     throw error;
   }
 }
@@ -196,7 +197,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
   
   const jobId = uuidv4();
   
-  console.log('🔪 Starting document splitting:', {
+  logger.info('🔪 Starting document splitting:', {
     jobId,
     key,
     pagesPerChunk,
@@ -211,60 +212,6 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
     throw new Error(`Document splitting is only supported for PDF files. File ${key} is of type ${contentType}. Use INGEST_OBJECT for text files, PROCESS_IMAGE for images, etc.`);
   }
   
-  // Check file size before processing (200MB limit)
-  try {
-    const { getS3ObjectSize } = await import('./s3Service');
-    const fileSizeBytes = await getS3ObjectSize(key);
-    
-    if (fileSizeBytes !== null) {
-      const fileSizeMB = Math.round(fileSizeBytes / 1024 / 1024);
-      console.log(`📊 File size check: ${fileSizeMB}MB for ${key}`);
-      
-      if (fileSizeMB > 200) {
-        console.warn(`⚠️ File exceeds 200MB limit (${fileSizeMB}MB), marking job as LARGEFILE`);
-        
-        // Create a LARGEFILE job record
-        const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
-        const largeFileJob = jobRepo.create({
-          jobId,
-          itemId,
-          tenantId,
-          userId,
-          s3Bucket: bucket,
-          s3Key: key,
-          status: ProcessingStatus.LARGEFILE,
-          totalChunks: 0,
-          completedChunks: 0,
-          failedChunks: 0,
-          totalPages: 0,
-          pagesPerChunk,
-          errorMessage: `File size (${fileSizeMB}MB) exceeds 200MB processing limit`,
-          contentType,
-          fileSizeBytes,
-          startedAt: new Date(),
-          completedAt: new Date()
-        });
-        
-        try {
-          await jobRepo.save(largeFileJob);
-          console.log(`✅ Created LARGEFILE job record: ${jobId}`);
-        } catch (dbError: any) {
-          console.error('❌ Failed to save LARGEFILE job record:', dbError.message);
-        }
-        
-        return {
-          success: false,
-          jobId,
-          totalChunks: 0,
-          totalPages: 0,
-          error: `File size (${fileSizeMB}MB) exceeds 200MB processing limit`
-        };
-      }
-    }
-  } catch (sizeCheckError: any) {
-    console.warn(`⚠️ Could not check file size, proceeding anyway: ${sizeCheckError.message}`);
-    // Continue processing if size check fails
-  }
   
   try {
     // Step 1: Get page count (downloads PDF and parses it)
@@ -281,7 +228,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
                          isCorruptedPdfError(pageCountError);
       
       if (isCorrupted) {
-        console.warn(`⚠️ PDF is corrupted, marking job as failed: ${key}`);
+        logger.warn(`⚠️ PDF is corrupted, marking job as failed: ${key}`);
         
         // Extract clean error message
         let cleanErrorMsg = errorMsg;
@@ -315,9 +262,9 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
         
         try {
           await jobRepo.save(failedJob);
-          console.log(`✅ Created failed job record for corrupted PDF: ${jobId}`);
+          logger.info(`✅ Created failed job record for corrupted PDF: ${jobId}`);
         } catch (dbError: any) {
-          console.error('❌ Failed to save failed job record:', dbError.message);
+          logger.error('❌ Failed to save failed job record:', dbError.message);
         }
         
         return {
@@ -339,7 +286,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
     
     // Step 2: Calculate chunks
     const totalChunks = Math.ceil(totalPages / pagesPerChunk);
-    console.log(`📊 Will create ${totalChunks} chunks (${pagesPerChunk} pages per chunk)`);
+    logger.info(`📊 Will create ${totalChunks} chunks (${pagesPerChunk} pages per chunk)`);
     
     // Step 3: Create chunk progress array
     const chunkProgress: ChunkProgress[] = [];
@@ -389,12 +336,12 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
           });
           
           await jobRepo.save(job);
-          console.log(`✅ Created processing job: ${jobId}`);
+          logger.info(`✅ Created processing job: ${jobId}`);
           return;
         } catch (dbError: any) {
           const errorMsg = dbError?.message || String(dbError);
           if (errorMsg.includes('timeout') || errorMsg.includes('Connection terminated') || errorMsg.includes('ECONNRESET')) {
-            console.warn(`⚠️ Database connection issue (attempt ${i + 1}/${retries}): ${errorMsg.substring(0, 100)}`);
+            logger.warn(`⚠️ Database connection issue (attempt ${i + 1}/${retries}): ${errorMsg.substring(0, 100)}`);
             if (i < retries - 1) {
               // Wait before retry (exponential backoff)
               await new Promise(resolve => setTimeout(resolve, 1000 * Math.pow(2, i)));
@@ -405,7 +352,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
                 }
                 await AppDataSource.initialize();
               } catch (reconnectError) {
-                console.warn('⚠️ Failed to reconnect to database, will retry...');
+                logger.warn('⚠️ Failed to reconnect to database, will retry...');
               }
             } else {
               throw new Error(`Database connection failed after ${retries} attempts: ${errorMsg}`);
@@ -444,7 +391,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
                 // Continue to next retry
               }
             } else {
-              console.error(`❌ Failed to update job status after ${retries} attempts`);
+              logger.error(`❌ Failed to update job status after ${retries} attempts`);
             }
           } else {
             throw dbError;
@@ -456,7 +403,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
     await updateJobStatus();
     
     // Step 6: Process chunks directly (synchronously) instead of enqueueing to SQS
-    console.log(`🔄 Processing ${totalChunks} chunks directly...`);
+    logger.info(`🔄 Processing ${totalChunks} chunks directly...`);
     
     const { processPageChunk } = await import('./pageChunkProcessor');
     
@@ -466,7 +413,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
       const startPage = chunkIndex * pagesPerChunk + 1;
       const endPage = Math.min((chunkIndex + 1) * pagesPerChunk, totalPages);
       
-      console.log(`📄 Processing chunk ${chunkIndex + 1}/${totalChunks} (pages ${startPage}-${endPage})...`);
+      logger.info(`📄 Processing chunk ${chunkIndex + 1}/${totalChunks} (pages ${startPage}-${endPage})...`);
       
       try {
         // Process chunk (this may take a while - don't hold DB connection)
@@ -486,17 +433,17 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
         });
         
         if (chunkResult.success) {
-          console.log(`  ✅ Chunk ${chunkIndex + 1}/${totalChunks} processed: ${chunkResult.textLength} chars, ${chunkResult.chunksIndexed} indexed`);
+          logger.info(`  ✅ Chunk ${chunkIndex + 1}/${totalChunks} processed: ${chunkResult.textLength} chars, ${chunkResult.chunksIndexed} indexed`);
         } else {
-          console.warn(`  ⚠️ Chunk ${chunkIndex + 1}/${totalChunks} failed: ${chunkResult.error}`);
+          logger.warn(`  ⚠️ Chunk ${chunkIndex + 1}/${totalChunks} failed: ${chunkResult.error}`);
         }
       } catch (chunkError: any) {
-        console.error(`  ❌ Chunk ${chunkIndex + 1}/${totalChunks} error:`, chunkError.message);
+        logger.error(`  ❌ Chunk ${chunkIndex + 1}/${totalChunks} error:`, chunkError.message);
         // Update chunk status to failed (with retry for DB connection issues)
         try {
           await updateChunkProgress(jobId, chunkIndex, 'failed', 0, chunkError.message);
         } catch (dbError: any) {
-          console.warn(`  ⚠️ Failed to update chunk progress in DB: ${dbError.message}`);
+          logger.warn(`  ⚠️ Failed to update chunk progress in DB: ${dbError.message}`);
           // Continue processing - DB update is not critical
         }
       }
@@ -530,13 +477,13 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
               finalJob.processingTimeSeconds = Math.round((finalJob.completedAt.getTime() - finalJob.startedAt.getTime()) / 1000);
             }
             await jobRepo.save(finalJob);
-            console.log(`✅ Final job status updated: ${finalJob.status}`);
+            logger.info(`✅ Final job status updated: ${finalJob.status}`);
             return;
           }
         } catch (dbError: any) {
           const errorMsg = dbError?.message || String(dbError);
           if ((errorMsg.includes('timeout') || errorMsg.includes('Connection terminated')) && i < retries - 1) {
-            console.warn(`⚠️ Database connection issue updating final status (attempt ${i + 1}/${retries})`);
+            logger.warn(`⚠️ Database connection issue updating final status (attempt ${i + 1}/${retries})`);
             await new Promise(resolve => setTimeout(resolve, 1000 * Math.pow(2, i)));
             try {
               if (AppDataSource.isInitialized) {
@@ -547,7 +494,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
               // Continue to next retry
             }
           } else {
-            console.error(`❌ Failed to update final job status: ${errorMsg}`);
+            logger.error(`❌ Failed to update final job status: ${errorMsg}`);
             // Don't throw - job processing is complete even if status update fails
             return;
           }
@@ -557,7 +504,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
     
     await updateFinalJobStatus();
     
-    console.log(`🎉 Document processing completed: ${totalChunks} chunks processed`);
+    logger.info(`🎉 Document processing completed: ${totalChunks} chunks processed`);
     
     return {
       success: true,
@@ -567,7 +514,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
     };
     
   } catch (error: any) {
-    console.error('❌ Document splitting failed:', error);
+    logger.error('❌ Document splitting failed:', error);
     
     // Update job status to FAILED if it was created
     try {
@@ -579,7 +526,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
         await jobRepo.save(job);
       }
     } catch (updateError) {
-      console.error('❌ Failed to update job status:', updateError);
+      logger.error('❌ Failed to update job status:', updateError);
     }
     
     return {
@@ -607,7 +554,7 @@ export async function updateChunkProgress(
     const job = await jobRepo.findOne({ where: { jobId } });
     
     if (!job) {
-      console.warn(`⚠️ Job ${jobId} not found for chunk progress update`);
+      logger.warn(`⚠️ Job ${jobId} not found for chunk progress update`);
       return;
     }
     
@@ -637,15 +584,15 @@ export async function updateChunkProgress(
     if (totalProcessed === job.totalChunks) {
       if (job.failedChunks === 0) {
         job.status = ProcessingStatus.AGGREGATING;
-        console.log(`✅ All chunks completed for job ${jobId}, ready for aggregation`);
+        logger.info(`✅ All chunks completed for job ${jobId}, ready for aggregation`);
       } else if (job.failedChunks === job.totalChunks) {
         job.status = ProcessingStatus.FAILED;
         job.errorMessage = 'All chunks failed';
-        console.error(`❌ All chunks failed for job ${jobId}`);
+        logger.error(`❌ All chunks failed for job ${jobId}`);
       } else {
         job.status = ProcessingStatus.COMPLETED;
         job.errorMessage = `Completed with ${job.failedChunks} failed chunks`;
-        console.warn(`⚠️ Job ${jobId} completed with ${job.failedChunks} failed chunks`);
+        logger.warn(`⚠️ Job ${jobId} completed with ${job.failedChunks} failed chunks`);
       }
       
       job.completedAt = new Date();
@@ -656,10 +603,10 @@ export async function updateChunkProgress(
     
     await jobRepo.save(job);
     
-    console.log(`📊 Job ${jobId} progress: ${job.completedChunks}/${job.totalChunks} completed, ${job.failedChunks} failed`);
+    logger.info(`📊 Job ${jobId} progress: ${job.completedChunks}/${job.totalChunks} completed, ${job.failedChunks} failed`);
     
   } catch (error) {
-    console.error('❌ Failed to update chunk progress:', error);
+    logger.error('❌ Failed to update chunk progress:', error);
   }
 }
 
@@ -671,7 +618,7 @@ export async function getProcessingJobStatus(jobId: string): Promise<DocumentPro
     const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
     return await jobRepo.findOne({ where: { jobId } });
   } catch (error) {
-    console.error('❌ Failed to get job status:', error);
+    logger.error('❌ Failed to get job status:', error);
     return null;
   }
 }

@@ -12,6 +12,7 @@ import { ChatMessage } from '../Database/models/ChatMessage';
 import { transformQuery, logQueryTransformation } from './queryTransformationService';
 import { ConversationContext } from '../types/queryTransformation';
 import aiService from './aiService';
+import logger from '../utils/logger';
 
 /**
  * Process a query asynchronously
@@ -44,7 +45,7 @@ export async function processQueryAsync(
     processing.startedAt = new Date();
     await processingRepo.save(processing);
 
-    console.log('🔄 Starting async query processing:', {
+    logger.info('🔄 Starting async query processing:', {
       processingId,
       rawQuery: processing.rawQuery.substring(0, 100) + '...',
     });
@@ -77,7 +78,7 @@ export async function processQueryAsync(
     processing.status = 'searching';
     await processingRepo.save(processing);
 
-    console.log('✅ Query transformation complete:', {
+    logger.info('✅ Query transformation complete:', {
       processingId,
       intent: querySpec.intent,
       confidence: querySpec.confidence,
@@ -118,7 +119,7 @@ export async function processQueryAsync(
       );
       searchTime = Date.now() - searchStart;
     } catch (searchError: any) {
-      console.error('❌ Search failed in async processor:', {
+      logger.error('❌ Search failed in async processor:', {
         processingId,
         error: searchError.message,
         searchError: searchError,
@@ -134,7 +135,7 @@ export async function processQueryAsync(
       await processingRepo.save(processing);
       
       // Fallback: Generate response without search context
-      console.log('🔄 Falling back to LLM without search context...');
+      logger.info('🔄 Falling back to LLM without search context...');
       const fallbackResponse = await aiService.chat([
         { 
           role: 'system', 
@@ -259,7 +260,7 @@ Instead, provide helpful, constructive responses based on your knowledge.`
       await sessionRepo.save(processing.session);
     }
 
-    console.log('✅ Async query processing complete:', {
+    logger.info('✅ Async query processing complete:', {
       processingId,
       totalTime,
       transformationTime,
@@ -284,7 +285,7 @@ Instead, provide helpful, constructive responses based on your knowledge.`
       },
     });
   } catch (error: any) {
-    console.error('❌ Async query processing failed:', {
+    logger.error('❌ Async query processing failed:', {
       processingId,
       error: error.message,
       stack: error.stack,
@@ -344,7 +345,7 @@ export async function createAndProcessQuery(
 
   // Start async processing (don't await)
   processQueryAsync(savedProcessing.id).catch((error) => {
-    console.error('❌ Failed to process query asynchronously:', error);
+    logger.error('❌ Failed to process query asynchronously:', error);
   });
 
   return savedProcessing;

@@ -3,6 +3,8 @@ import { UploadItem } from '../Database/models/UploadItem';
 import { aiService } from './aiService';
 import { extractText } from './textExtractors';
 import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
+import { getSummaryPrompt, getChunkSummaryPrompt, getCombinedSummaryPrompt } from '../prompts/summaryPrompts';
+import logger from '../utils/logger';
 
 const s3Client = new S3Client({
   region: process.env.AWS_REGION as string,
@@ -25,7 +27,7 @@ export class SummaryService {
     const uploadItemRepository = AppDataSource.getRepository(UploadItem);
     
     try {
-      console.log(`📄 Starting document summarization for: ${fileName}`);
+      logger.info(`📄 Starting document summarization for: ${fileName}`);
 
       // Update status to processing
       await uploadItemRepository.update(uploadItemId, {
@@ -35,7 +37,7 @@ export class SummaryService {
       });
 
       // Extract text from the document
-      console.log(`🔍 Extracting text from ${contentType} file...`);
+      logger.info(`🔍 Extracting text from ${contentType} file...`);
       
       const extractResult = await extractText(fileBuffer, contentType, fileName);
       
@@ -43,13 +45,13 @@ export class SummaryService {
         throw new Error('Could not extract text from the document. The file might be corrupted or in an unsupported format.');
       }
 
-      console.log(`✅ Extracted ${extractResult.text.length} characters of text`);
+      logger.info(`✅ Extracted ${extractResult.text.length} characters of text`);
 
       // Generate summary using AI service
-      console.log(`🤖 Generating summary using AI...`);
+      logger.info(`🤖 Generating summary using AI...`);
       const summary = await this.generateSummary(extractResult.text, fileName);
 
-      console.log(`✅ Summary generated successfully (${summary.length} characters)`);
+      logger.info(`✅ Summary generated successfully (${summary.length} characters)`);
 
       // Update the database with the summary
       await uploadItemRepository.update(uploadItemId, {
@@ -60,7 +62,7 @@ export class SummaryService {
       });
 
     } catch (error: any) {
-      console.error('Document summarization error:', error);
+      logger.error('Document summarization error:', error);
       await uploadItemRepository.update(uploadItemId, {
         summaryStatus: 'failed',
         summaryError: error.message,
@@ -93,7 +95,7 @@ export class SummaryService {
 
       // Process the document asynchronously
       this.processDocumentSummary(uploadItem).catch(async (error) => {
-        console.error('Summary processing error:', error);
+        logger.error('Summary processing error:', error);
         await uploadItemRepository.update(uploadItemId, {
           summaryStatus: 'failed',
           summaryError: error.message,
@@ -102,7 +104,7 @@ export class SummaryService {
       });
 
     } catch (error: any) {
-      console.error('Error starting summarization:', error);
+      logger.error('Error starting summarization:', error);
       await uploadItemRepository.update(uploadItemId, {
         summaryStatus: 'failed',
         summaryError: error.message,
@@ -118,7 +120,7 @@ export class SummaryService {
     const uploadItemRepository = AppDataSource.getRepository(UploadItem);
     
     try {
-      console.log(`📄 Starting document summarization for: ${uploadItem.originalFileName}`);
+      logger.info(`📄 Starting document summarization for: ${uploadItem.originalFileName}`);
 
       // Get the file from S3
       const getObjectCommand = new GetObjectCommand({
@@ -149,7 +151,7 @@ export class SummaryService {
 
       // Extract text from the document
       const contentType = s3Response.ContentType || 'application/pdf';
-      console.log(`🔍 Extracting text from ${contentType} file...`);
+      logger.info(`🔍 Extracting text from ${contentType} file...`);
       
       const extractResult = await extractText(fileBuffer, contentType, uploadItem.originalFileName);
       
@@ -157,13 +159,13 @@ export class SummaryService {
         throw new Error('Could not extract text from the document. The file might be corrupted or in an unsupported format.');
       }
 
-      console.log(`✅ Extracted ${extractResult.text.length} characters of text`);
+      logger.info(`✅ Extracted ${extractResult.text.length} characters of text`);
 
       // Generate summary using AI service
-      console.log(`🤖 Generating summary using AI...`);
+      logger.info(`🤖 Generating summary using AI...`);
       const summary = await this.generateSummary(extractResult.text, uploadItem.originalFileName);
 
-      console.log(`✅ Summary generated successfully (${summary.length} characters)`);
+      logger.info(`✅ Summary generated successfully (${summary.length} characters)`);
 
       // Update the database with the summary
       await uploadItemRepository.update(uploadItem.id, {
@@ -174,7 +176,7 @@ export class SummaryService {
       });
 
     } catch (error: any) {
-      console.error('Document summarization error:', error);
+      logger.error('Document summarization error:', error);
       await uploadItemRepository.update(uploadItem.id, {
         summaryStatus: 'failed',
         summaryError: error.message,
@@ -192,17 +194,7 @@ export class SummaryService {
 
     if (text.length <= CHUNK_SIZE) {
       // Small text - summarize directly
-      const summaryPrompt = `Please provide a comprehensive summary of the following document "${fileName}".
-
-Requirements:
-- Include key points and main topics
-- Highlight important details and findings
-- Identify any legal implications if applicable
-- Keep the summary concise but informative (2-3 paragraphs)
-- Use clear, professional language
-
-Document content:
-${text}`;
+      const summaryPrompt = getSummaryPrompt(fileName, text);
 
       const summaryResponse = await aiService.chat([
         { role: 'user', content: summaryPrompt }
@@ -214,7 +206,7 @@ ${text}`;
       return summaryResponse.text;
     } else {
       // Large text - chunk and summarize
-      console.log(`📦 Document is large (${text.length} chars), chunking for processing...`);
+      logger.info(`📦 Document is large (${text.length} chars), chunking for processing...`);
       
       const chunks = [];
       for (let i = 0; i < text.length; i += CHUNK_SIZE - OVERLAP) {
@@ -222,7 +214,7 @@ ${text}`;
         chunks.push(chunk);
       }
       
-      console.log(`📊 Chunking details:`, {
+      logger.info(`📊 Chunking details:`, {
         textLength: text.length,
         chunkSize: CHUNK_SIZE,
         overlap: OVERLAP,
@@ -235,16 +227,9 @@ ${text}`;
       // Summarize each chunk
       const chunkSummaries = [];
       for (let i = 0; i < chunks.length; i++) {
-        console.log(`🔄 Processing chunk ${i + 1}/${chunks.length}...`);
+        logger.info(`🔄 Processing chunk ${i + 1}/${chunks.length}...`);
         
-        const chunkPrompt = `Please provide a summary of this section of the document "${fileName}":
-
-${chunks[i]}
-
-Requirements:
-- Focus on key points from this section
-- Keep it concise (1-2 paragraphs)
-- Use clear, professional language`;
+        const chunkPrompt = getChunkSummaryPrompt(fileName, chunks[i]);
 
         const chunkResponse = await aiService.chat([
           { role: 'user', content: chunkPrompt }
@@ -257,17 +242,7 @@ Requirements:
       }
 
       // Combine chunk summaries
-      const combinedPrompt = `Please create a comprehensive summary by combining these section summaries of a document:
-
-Requirements:
-- Create a cohesive, well-structured summary
-- Include all key points from each section
-- Remove redundancy and overlap
-- Maintain 2-3 paragraphs maximum
-- Use clear, professional language
-
-Section summaries:
-${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).join('\n\n')}`;
+      const combinedPrompt = getCombinedSummaryPrompt(chunkSummaries);
 
       const combinedResponse = await aiService.chat([
         { role: 'user', content: combinedPrompt }
@@ -346,7 +321,7 @@ ${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).jo
         updatedAt: item.summaryUpdatedAt
       }));
     } catch (error) {
-      console.error('Error fetching user summaries:', error);
+      logger.error('Error fetching user summaries:', error);
       // Return empty array instead of throwing error for first-time users
       return [];
     }

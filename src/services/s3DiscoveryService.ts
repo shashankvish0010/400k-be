@@ -5,6 +5,7 @@ import { HeadObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { sqsClient, SQS_QUEUE_URL } from './sqsService';
 import { SendMessageBatchCommand } from '@aws-sdk/client-sqs';
 import { IngestMessageBody } from './sqsService';
+import logger from '../utils/logger';
 
 const BUCKET_NAME = process.env.AWS_S3_BUCKET as string;
 
@@ -32,7 +33,7 @@ export async function getS3ObjectMetadata(s3Key: string): Promise<{
       versionId: response.VersionId || null
     };
   } catch (error: any) {
-    console.warn(`⚠️ Failed to get metadata for ${s3Key}:`, error.message);
+    logger.warn(`⚠️ Failed to get metadata for ${s3Key}:`, error.message);
     return {
       etag: null,
       size: null,
@@ -132,7 +133,7 @@ export async function enqueueBatchToSQS(documents: S3DocumentManifest[]): Promis
       }
       if (response.Failed) {
         failed += response.Failed.length;
-        console.error(`❌ Failed to enqueue ${response.Failed.length} messages:`, response.Failed);
+        logger.error(`❌ Failed to enqueue ${response.Failed.length} messages:`, response.Failed);
       }
       
       // Small delay to avoid throttling
@@ -140,7 +141,7 @@ export async function enqueueBatchToSQS(documents: S3DocumentManifest[]): Promis
         await new Promise(resolve => setTimeout(resolve, 100));
       }
     } catch (error: any) {
-      console.error(`❌ Error enqueueing batch ${i}-${i + batchSize}:`, error);
+      logger.error(`❌ Error enqueueing batch ${i}-${i + batchSize}:`, error);
       failed += batch.length;
     }
   }
@@ -160,7 +161,7 @@ export async function updateManifestStatus(
   const doc = await manifestRepo.findOne({ where: { doc_id: docId } });
   
   if (!doc) {
-    console.warn(`⚠️ Manifest entry not found: ${docId}`);
+    logger.warn(`⚠️ Manifest entry not found: ${docId}`);
     return;
   }
   

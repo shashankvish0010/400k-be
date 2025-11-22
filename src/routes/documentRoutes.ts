@@ -24,6 +24,9 @@ import {
   SearchOptions 
 } from '../services/searchService';
 import aiService from '../services/aiService';
+import { getDraftingPrompt, getRedraftingPrompt } from '../prompts/documentPrompts';
+import { getSummaryPrompt, getChunkSummaryPrompt, getCombinedSummaryPrompt } from '../prompts/summaryPrompts';
+import logger from '../utils/logger';
 
 // Extend Request type to include user
 interface AuthenticatedRequest extends Request {
@@ -71,19 +74,19 @@ function extractFileNameFromS3Key(s3Key: string | undefined | null): string | un
 // Public upload endpoint: single file field name "document"
 router.post('/upload', upload.single('document'), async (req, res) => {
   try {
-    console.log('📤 Upload request received');
+    logger.info('📤 Upload request received');
     
     if (!req.file) {
-      console.log('❌ No file uploaded');
+      logger.info('❌ No file uploaded');
       return res.status(400).json({ success: false, message: 'No file uploaded. Use field name "document".' });
     }
     
     if (!process.env.AWS_S3_BUCKET) {
-      console.log('❌ S3 bucket not configured');
+      logger.info('❌ S3 bucket not configured');
       return res.status(503).json({ success: false, message: 'S3 is not configured' });
     }
 
-    console.log('📁 File details:', {
+    logger.info('📁 File details:', {
       originalname: req.file.originalname,
       mimetype: req.file.mimetype,
       size: req.file.size,
@@ -105,11 +108,11 @@ router.post('/upload', upload.single('document'), async (req, res) => {
       ? `${normalizedFolderPath}${uuidv4()}-${sanitizedFileName}`
       : `documents/${normalizedFolderPath}${uuidv4()}-${sanitizedFileName}`;
 
-    console.log('☁️ Uploading to S3:', objectKey);
+    logger.info('☁️ Uploading to S3:', objectKey);
     await uploadBufferToS3(objectKey, file.buffer, file.mimetype);
-    console.log('✅ S3 upload successful');
+    logger.info('✅ S3 upload successful');
 
-    console.log('🎉 Upload completed successfully');
+    logger.info('🎉 Upload completed successfully');
     return res.status(201).json({
       success: true,
       message: 'File uploaded successfully',
@@ -120,7 +123,7 @@ router.post('/upload', upload.single('document'), async (req, res) => {
       },
     });
   } catch (error: any) {
-    console.error('❌ Upload error:', error);
+    logger.error('❌ Upload error:', error);
     return res.status(500).json({ success: false, message: 'Upload failed', error: error?.message });
   }
 });
@@ -128,19 +131,19 @@ router.post('/upload', upload.single('document'), async (req, res) => {
 // Upload and process document for chat attachment
 router.post('/upload-and-process', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    console.log('📤 Upload and process request received');
+    logger.info('📤 Upload and process request received');
     
     if (!req.file) {
-      console.log('❌ No file uploaded');
+      logger.info('❌ No file uploaded');
       return res.status(400).json({ success: false, message: 'No file uploaded. Use field name "document".' });
     }
     
     if (!process.env.AWS_S3_BUCKET) {
-      console.log('❌ S3 bucket not configured');
+      logger.info('❌ S3 bucket not configured');
       return res.status(503).json({ success: false, message: 'S3 is not configured' });
     }
 
-    console.log('📁 File details:', {
+    logger.info('📁 File details:', {
       originalname: req.file.originalname,
       mimetype: req.file.mimetype,
       size: req.file.size
@@ -196,13 +199,13 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
     const docId = uuidv4();
     const objectKey = `documents/${docId}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 
-    console.log('☁️ Uploading to S3:', objectKey);
+    logger.info('☁️ Uploading to S3:', objectKey);
     await uploadBufferToS3(objectKey, file.buffer, file.mimetype);
-    console.log('✅ S3 upload successful');
+    logger.info('✅ S3 upload successful');
 
     // Extract text from the document
     const contentType = file.mimetype || 'application/pdf';
-    console.log(`🔍 Extracting text from ${contentType} file...`);
+    logger.info(`🔍 Extracting text from ${contentType} file...`);
     
     const { extractText } = await import('../services/textExtractors');
     const extractResult = await extractText(file.buffer, contentType, file.originalname);
@@ -215,10 +218,10 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
       });
     }
 
-    console.log(`✅ Extracted ${extractResult.text.length} characters of text`);
+    logger.info(`✅ Extracted ${extractResult.text.length} characters of text`);
 
     // Generate embedding for the text
-    console.log('🧠 Generating embedding...');
+    logger.info('🧠 Generating embedding...');
     const embedding = await aiService.embed(extractResult.text);
     const vector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
 
@@ -247,12 +250,12 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
       source_context: '',
       start_index: 0,
       end_index: extractResult.text.length,
-      knn_vector: vector,
+      embedding: vector,
       model_version: 'text-embedding-3-small',
       created_at: now,
     });
 
-    console.log('✅ Document processed and indexed successfully');
+    logger.info('✅ Document processed and indexed successfully');
 
     return res.status(201).json({
       success: true,
@@ -268,7 +271,7 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
       },
     });
   } catch (error: any) {
-    console.error('❌ Upload and process error:', error);
+    logger.error('❌ Upload and process error:', error);
     
     // Provide more specific error messages based on the error type
     let errorMessage = 'Upload and process failed';
@@ -344,7 +347,7 @@ router.post('/search/vector', authenticateToken, async (req: AuthenticatedReques
       }
     });
   } catch (error: any) {
-    console.error('Vector search error:', error);
+    logger.error('Vector search error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Vector search failed', 
@@ -379,7 +382,7 @@ router.post('/search/text', authenticateToken, async (req: AuthenticatedRequest,
       }
     });
   } catch (error: any) {
-    console.error('Text search error:', error);
+    logger.error('Text search error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Text search failed', 
@@ -418,7 +421,7 @@ router.post('/search/hybrid', authenticateToken, async (req: AuthenticatedReques
       }
     });
   } catch (error: any) {
-    console.error('Hybrid search error:', error);
+    logger.error('Hybrid search error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Hybrid search failed', 
@@ -453,7 +456,7 @@ router.post('/search/documents', authenticateToken, async (req: AuthenticatedReq
       }
     });
   } catch (error: any) {
-    console.error('Document search error:', error);
+    logger.error('Document search error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Document search failed', 
@@ -483,7 +486,7 @@ router.get('/search/document/:docId/chunks', authenticateToken, async (req: Auth
       }
     });
   } catch (error: any) {
-    console.error('Get document chunks error:', error);
+    logger.error('Get document chunks error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to get document chunks', 
@@ -504,7 +507,7 @@ router.delete('/search/document/:docId/chunks', authenticateToken, async (req: A
       message: `All chunks for document ${docId} have been deleted`
     });
   } catch (error: any) {
-    console.error('Delete document chunks error:', error);
+    logger.error('Delete document chunks error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to delete document chunks', 
@@ -523,7 +526,7 @@ router.get('/search/stats', authenticateToken, async (req: AuthenticatedRequest,
       data: stats
     });
   } catch (error: any) {
-    console.error('Get search stats error:', error);
+    logger.error('Get search stats error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to get search statistics', 
@@ -556,7 +559,7 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
       }
     });
   } catch (error: any) {
-    console.error('Generate download URL error:', error);
+    logger.error('Generate download URL error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to generate download URL', 
@@ -609,14 +612,14 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
         let jpegBuffer: Buffer;
         if (sharp && sharp.default) {
           // Use sharp to convert buffer directly (preferred method)
-          console.log('🔄 Converting TIF to JPEG using sharp for preview...');
+          logger.info('🔄 Converting TIF to JPEG using sharp for preview...');
           jpegBuffer = await sharp.default(imageBuffer)
             .jpeg({ quality: 85, mozjpeg: true })
             .toBuffer();
-          console.log('✅ TIF converted to JPEG successfully');
+          logger.info('✅ TIF converted to JPEG successfully');
         } else {
           // Fallback: use ImageMagick via temp file
-          console.log('⚠️ Sharp not available, using ImageMagick fallback...');
+          logger.info('⚠️ Sharp not available, using ImageMagick fallback...');
           const tempInputPath = path.join(os.tmpdir(), `tif-input-${uuidv4()}.tmp`);
           const tempOutputPath = path.join(os.tmpdir(), `preview-${uuidv4()}.jpg`);
           
@@ -649,7 +652,7 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
           }
         });
       } catch (conversionError: any) {
-        console.error('TIF conversion error:', conversionError);
+        logger.error('TIF conversion error:', conversionError);
         // Fallback to regular presigned URL if conversion fails
         const previewUrl = await getPresignedGetUrl(s3Key, expiresIn);
         return res.json({
@@ -677,7 +680,7 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
       }
     });
   } catch (error: any) {
-    console.error('Generate preview URL error:', error);
+    logger.error('Generate preview URL error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to generate preview URL', 
@@ -713,7 +716,7 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
       });
     }
 
-    console.log(`📝 Starting document drafting with ${s3Urls.length} source documents`);
+    logger.info(`📝 Starting document drafting with ${s3Urls.length} source documents`);
 
     // Check if we have extracted text in context (from frontend text extraction)
     const hasExtractedText = context.includes('Extracted text from uploaded file:');
@@ -722,7 +725,7 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
     
     if (hasExtractedText) {
       // Use the extracted text from context instead of processing S3 URLs
-      console.log('📄 Using extracted text from context (no S3 processing needed)');
+      logger.info('📄 Using extracted text from context (no S3 processing needed)');
       documentsText = context; // The context already contains the extracted text
     } else if (s3Urls.length > 0) {
       // Extract text from S3 documents (legacy flow)
@@ -738,7 +741,7 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
       for (let i = 0; i < s3Urls.length; i++) {
         const s3Key = s3Urls[i];
         try {
-          console.log(`📄 Processing document ${i + 1}/${s3Urls.length}: ${s3Key}`);
+          logger.info(`📄 Processing document ${i + 1}/${s3Urls.length}: ${s3Key}`);
           
           // Get the file from S3
           const getObjectCommand = new GetObjectCommand({
@@ -749,7 +752,7 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
           const s3Response = await s3Client.send(getObjectCommand);
           
           if (!s3Response.Body) {
-            console.warn(`⚠️ File not found in S3: ${s3Key}`);
+            logger.warn(`⚠️ File not found in S3: ${s3Key}`);
             continue;
           }
 
@@ -774,12 +777,12 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
               length: extractResult.text.length,
               extractedAt: new Date().toISOString()
             });
-            console.log(`✅ Extracted ${extractResult.text.length} characters from ${s3Key}`);
+            logger.info(`✅ Extracted ${extractResult.text.length} characters from ${s3Key}`);
           } else {
-            console.warn(`⚠️ Could not extract text from ${s3Key}`);
+            logger.warn(`⚠️ Could not extract text from ${s3Key}`);
           }
         } catch (error) {
-          console.error(`❌ Error processing document ${s3Key}:`, error);
+          logger.error(`❌ Error processing document ${s3Key}:`, error);
           // Continue with other documents
         }
       }
@@ -792,7 +795,7 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
         });
       }
 
-      console.log(`✅ Successfully processed ${documentContents.length} documents`);
+      logger.info(`✅ Successfully processed ${documentContents.length} documents`);
 
       // Build the drafting prompt
       documentsText = documentContents
@@ -809,31 +812,10 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
       });
     }
 
-    const draftingPrompt = `You are an expert legal document drafter. Based on the provided source documents and context, create a new document according to the specifications.
-
-CONTEXT:
-${context}
-
-INSTRUCTIONS:
-${instructions}
-
-DOCUMENT TYPE: ${documentType || 'General Document'}
-
-SOURCE DOCUMENTS:
-${documentsText}
-
-REQUIREMENTS:
-1. Create a well-structured document that addresses the specified requirements
-2. Use information from the source documents as reference material
-3. Maintain professional legal writing standards
-4. Ensure the document is coherent and logically organized
-5. ${includeReferences ? 'Include references to source documents where applicable' : 'Do not include references to source documents'}
-6. Output format: ${outputFormat}
-
-Please draft the document now:`;
+    const draftingPrompt = getDraftingPrompt(context, instructions, documentsText, documentType);
 
     // Generate the drafted document using AI
-    console.log(`🤖 Generating drafted document using AI...`);
+    logger.info(`🤖 Generating drafted document using AI...`);
     const draftResponse = await aiService.chat([
       { role: 'user', content: draftingPrompt }
     ], {
@@ -841,7 +823,7 @@ Please draft the document now:`;
       temperature: 0.3
     });
 
-    console.log(`✅ Document drafted successfully`);
+    logger.info(`✅ Document drafted successfully`);
 
     return res.json({
       success: true,
@@ -864,7 +846,7 @@ Please draft the document now:`;
       }
     });
   } catch (error: any) {
-    console.error('Document drafting error:', error);
+    logger.error('Document drafting error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to draft document', 
@@ -904,7 +886,7 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
       });
     }
 
-    console.log(`📝 Starting document redrafting for: ${originalDocumentS3Key || 'extracted text'}`);
+    logger.info(`📝 Starting document redrafting for: ${originalDocumentS3Key || 'extracted text'}`);
 
     // Extract text from the original document or use extracted text from context
     let originalDocumentText = '';
@@ -924,7 +906,7 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
 
     if (hasExtractedText) {
       // Use extracted text from context
-      console.log('📄 Using extracted text from context for original document');
+      logger.info('📄 Using extracted text from context for original document');
       originalDocumentText = context; // The context already contains the extracted text
       originalDocumentMetadata = {
         s3Key: 'extracted-text',
@@ -972,9 +954,9 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
         extractedAt: new Date().toISOString()
       };
 
-      console.log(`✅ Extracted ${extractResult.text.length} characters from original document`);
+      logger.info(`✅ Extracted ${extractResult.text.length} characters from original document`);
       } catch (error: any) {
-        console.error('Error processing original document:', error);
+        logger.error('Error processing original document:', error);
         return res.status(400).json({
           success: false,
           message: 'Could not extract text from the original document',
@@ -996,7 +978,7 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
     for (let i = 0; i < referenceS3Urls.length; i++) {
       const s3Key = referenceS3Urls[i];
       try {
-        console.log(`📄 Processing reference document ${i + 1}/${referenceS3Urls.length}: ${s3Key}`);
+        logger.info(`📄 Processing reference document ${i + 1}/${referenceS3Urls.length}: ${s3Key}`);
         
         const getObjectCommand = new GetObjectCommand({
           Bucket: process.env.AWS_S3_BUCKET as string,
@@ -1006,7 +988,7 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
         const s3Response = await s3Client.send(getObjectCommand);
         
         if (!s3Response.Body) {
-          console.warn(`⚠️ Reference document not found in S3: ${s3Key}`);
+          logger.warn(`⚠️ Reference document not found in S3: ${s3Key}`);
           continue;
         }
 
@@ -1031,10 +1013,10 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
             length: extractResult.text.length,
             extractedAt: new Date().toISOString()
           });
-          console.log(`✅ Extracted ${extractResult.text.length} characters from reference document`);
+          logger.info(`✅ Extracted ${extractResult.text.length} characters from reference document`);
         }
       } catch (error) {
-        console.error(`❌ Error processing reference document ${s3Key}:`, error);
+        logger.error(`❌ Error processing reference document ${s3Key}:`, error);
         // Continue with other documents
       }
     }
@@ -1047,36 +1029,20 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
       })
       .join('\n');
 
-    const redraftingPrompt = `You are an expert legal document redrafter. Based on the original document and the provided context, redraft the document according to the specifications.
-
-CONTEXT:
-${context}
-
-INSTRUCTIONS:
-${instructions}
-
-DOCUMENT TYPE: ${documentType || 'General Document'}
-
-ORIGINAL DOCUMENT:
---- ${originalDocumentMetadata.fileName} ---
-${originalDocumentText}
-
-${referenceContents.length > 0 ? `REFERENCE DOCUMENTS:
-${referenceDocumentsText}` : ''}
-
-REQUIREMENTS:
-1. ${preserveStructure ? 'Maintain the original document structure and format' : 'Create a well-structured document that addresses the specified requirements'}
-2. Use information from the reference documents as additional context
-3. Maintain professional legal writing standards
-4. Ensure the document is coherent and logically organized
-5. ${includeReferences ? 'Include references to source documents where applicable' : 'Do not include references to source documents'}
-6. Output format: ${outputFormat}
-7. Clearly indicate what changes were made from the original document
-
-Please redraft the document now:`;
+    const redraftingPrompt = getRedraftingPrompt(
+      context,
+      instructions,
+      originalDocumentText,
+      originalDocumentMetadata,
+      referenceContents.length > 0 ? referenceDocumentsText : '',
+      documentType,
+      preserveStructure,
+      includeReferences,
+      outputFormat
+    );
 
     // Generate the redrafted document using AI
-    console.log(`🤖 Generating redrafted document using AI...`);
+    logger.info(`🤖 Generating redrafted document using AI...`);
     const redraftResponse = await aiService.chat([
       { role: 'user', content: redraftingPrompt }
     ], {
@@ -1084,7 +1050,7 @@ Please redraft the document now:`;
       temperature: 0.3
     });
 
-    console.log(`✅ Document redrafted successfully`);
+    logger.info(`✅ Document redrafted successfully`);
 
     return res.json({
       success: true,
@@ -1103,7 +1069,7 @@ Please redraft the document now:`;
       }
     });
   } catch (error: any) {
-    console.error('Document redrafting error:', error);
+    logger.error('Document redrafting error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to redraft document', 
@@ -1115,7 +1081,7 @@ Please redraft the document now:`;
 // Upload and start document summarization (dedicated endpoint for summarizer)
 router.post('/summarize-file', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    console.log('📄 Document summarization request received');
+    logger.info('📄 Document summarization request received');
     
     const file = req.file;
     if (!file) {
@@ -1125,7 +1091,7 @@ router.post('/summarize-file', upload.single('document'), authenticateToken, asy
       });
     }
 
-    console.log('📁 File details:', {
+    logger.info('📁 File details:', {
       originalname: file.originalname,
       mimetype: file.mimetype,
       size: file.size
@@ -1168,7 +1134,7 @@ router.post('/summarize-file', upload.single('document'), authenticateToken, asy
     });
     await uploadItemRepository.save(uploadItem);
 
-    console.log(`✅ Upload item created with ID: ${uploadItem.id}`);
+    logger.info(`✅ Upload item created with ID: ${uploadItem.id}`);
 
     // Import the summary service
     const { SummaryService } = await import('../services/summaryService');
@@ -1176,7 +1142,7 @@ router.post('/summarize-file', upload.single('document'), authenticateToken, asy
     // Start the summarization process asynchronously (don't await)
     SummaryService.processDocumentFromBuffer(uploadItem.id, file.buffer, file.mimetype, file.originalname)
       .catch((error) => {
-        console.error('Background summarization error:', error);
+        logger.error('Background summarization error:', error);
       });
 
     return res.json({
@@ -1189,7 +1155,7 @@ router.post('/summarize-file', upload.single('document'), authenticateToken, asy
       }
     });
   } catch (error: any) {
-    console.error('Document summarization error:', error);
+    logger.error('Document summarization error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to start document summarization', 
@@ -1201,7 +1167,7 @@ router.post('/summarize-file', upload.single('document'), authenticateToken, asy
 // Extract text from uploaded document (Step 1 of two-step summarization)
 router.post('/extract-text', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    console.log('📄 Text extraction request received');
+    logger.info('📄 Text extraction request received');
     
     const file = req.file;
     
@@ -1221,11 +1187,11 @@ router.post('/extract-text', upload.single('document'), authenticateToken, async
       });
     }
 
-    console.log(`📄 Starting text extraction for: ${file.originalname}`);
+    logger.info(`📄 Starting text extraction for: ${file.originalname}`);
 
     // Extract text from the document
     const contentType = file.mimetype || 'application/pdf';
-    console.log(`🔍 Extracting text from ${contentType} file...`);
+    logger.info(`🔍 Extracting text from ${contentType} file...`);
     
     const { extractText } = await import('../services/textExtractors');
     const extractResult = await extractText(file.buffer, contentType, file.originalname);
@@ -1248,7 +1214,7 @@ router.post('/extract-text', upload.single('document'), authenticateToken, async
       });
     }
 
-    console.log(`✅ Text extraction successful (${extractResult.text.length} characters)`);
+    logger.info(`✅ Text extraction successful (${extractResult.text.length} characters)`);
 
     return res.json({
       success: true,
@@ -1262,7 +1228,7 @@ router.post('/extract-text', upload.single('document'), authenticateToken, async
       }
     });
   } catch (error: any) {
-    console.error('Text extraction error:', error);
+    logger.error('Text extraction error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to extract text from document', 
@@ -1283,7 +1249,7 @@ router.post('/summarize-text', authenticateToken, async (req: AuthenticatedReque
       });
     }
 
-    console.log(`📄 Starting text summarization for: ${fileName || 'Document'}`);
+    logger.info(`📄 Starting text summarization for: ${fileName || 'Document'}`);
 
     // Check text length limits
     const MAX_TEXT_LENGTH = 200000;
@@ -1296,7 +1262,7 @@ router.post('/summarize-text', authenticateToken, async (req: AuthenticatedReque
     }
 
     // Generate summary using AI service
-    console.log(`🤖 Generating summary using AI...`);
+    logger.info(`🤖 Generating summary using AI...`);
     
     const CHUNK_SIZE = 8000;
     const OVERLAP = 200;
@@ -1304,19 +1270,9 @@ router.post('/summarize-text', authenticateToken, async (req: AuthenticatedReque
 
     if (text.length <= CHUNK_SIZE) {
       // Small text - summarize directly
-      console.log(`📝 Document is small (${text.length} chars), summarizing directly...`);
+      logger.info(`📝 Document is small (${text.length} chars), summarizing directly...`);
       
-      const summaryPrompt = `Please provide a comprehensive summary of the following document "${fileName || 'Document'}".
-
-Requirements:
-- Include key points and main topics
-- Highlight important details and findings
-- Identify any legal implications if applicable
-- Keep the summary concise but informative (2-3 paragraphs)
-- Use clear, professional language
-
-Document content:
-${text}`;
+      const summaryPrompt = getSummaryPrompt(fileName || 'Document', text);
 
       const summaryResponse = await aiService.chat([
         { role: 'user', content: summaryPrompt }
@@ -1328,7 +1284,7 @@ ${text}`;
       summary = summaryResponse.text;
     } else {
       // Large text - chunk and summarize
-      console.log(`📦 Document is large (${text.length} chars), chunking for processing...`);
+      logger.info(`📦 Document is large (${text.length} chars), chunking for processing...`);
       
       const chunks = [];
       for (let i = 0; i < text.length; i += CHUNK_SIZE - OVERLAP) {
@@ -1336,7 +1292,7 @@ ${text}`;
         chunks.push(chunk);
       }
       
-      console.log(`📊 Chunking details:`, {
+      logger.info(`📊 Chunking details:`, {
         textLength: text.length,
         chunkSize: CHUNK_SIZE,
         overlap: OVERLAP,
@@ -1349,17 +1305,9 @@ ${text}`;
       // Summarize each chunk
       const chunkSummaries = [];
       for (let i = 0; i < chunks.length; i++) {
-        console.log(`🔄 Processing chunk ${i + 1}/${chunks.length}...`);
+        logger.info(`🔄 Processing chunk ${i + 1}/${chunks.length}...`);
         
-        const chunkPrompt = `Please provide a concise summary of this section of a document:
-
-Requirements:
-- Focus on key points and important details
-- Keep it brief (1-2 paragraphs)
-- Maintain professional tone
-
-Document section:
-${chunks[i]}`;
+        const chunkPrompt = getChunkSummaryPrompt(fileName || 'Document', chunks[i]);
 
         const chunkResponse = await aiService.chat([
           { role: 'user', content: chunkPrompt }
@@ -1372,18 +1320,8 @@ ${chunks[i]}`;
       }
       
       // Combine chunk summaries into final summary
-      console.log(`🔗 Combining ${chunkSummaries.length} chunk summaries...`);
-      const combinedPrompt = `Please create a comprehensive summary by combining these section summaries of a document:
-
-Requirements:
-- Create a cohesive, well-structured summary
-- Include all key points from each section
-- Remove redundancy and overlap
-- Maintain 2-3 paragraphs maximum
-- Use clear, professional language
-
-Section summaries:
-${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).join('\n\n')}`;
+      logger.info(`🔗 Combining ${chunkSummaries.length} chunk summaries...`);
+      const combinedPrompt = getCombinedSummaryPrompt(chunkSummaries);
 
       const combinedResponse = await aiService.chat([
         { role: 'user', content: combinedPrompt }
@@ -1395,7 +1333,7 @@ ${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).jo
       summary = combinedResponse.text;
     }
 
-    console.log(`✅ Summary generated successfully (${summary.length} characters)`);
+    logger.info(`✅ Summary generated successfully (${summary.length} characters)`);
 
     return res.json({
       success: true,
@@ -1408,7 +1346,7 @@ ${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).jo
       }
     });
   } catch (error: any) {
-    console.error('Text summarization error:', error);
+    logger.error('Text summarization error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to summarize text', 
@@ -1420,23 +1358,23 @@ ${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).jo
 // Summarize uploaded document directly (without S3 storage) - DEPRECATED: Use two-step process instead
 router.post('/summarize-upload', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    console.log('📄 Summarize upload request received');
-    console.log('📁 Request body keys:', Object.keys(req.body || {}));
-    console.log('📁 Request file:', req.file ? 'Present' : 'Not present');
-    console.log('📁 Request headers:', req.headers['content-type']);
-    console.log('📁 Multer error:', (req as any).multerError);
+    logger.info('📄 Summarize upload request received');
+    logger.info('📁 Request body keys:', Object.keys(req.body || {}));
+    logger.info('📁 Request file:', req.file ? 'Present' : 'Not present');
+    logger.info('📁 Request headers:', req.headers['content-type']);
+    logger.info('📁 Multer error:', (req as any).multerError);
     
     const file = req.file;
     
     if (!file) {
-      console.log('❌ No file uploaded');
+      logger.info('❌ No file uploaded');
       return res.status(400).json({ 
         success: false, 
         message: 'No file uploaded' 
       });
     }
     
-    console.log('📁 File details:', {
+    logger.info('📁 File details:', {
       originalname: file.originalname,
       mimetype: file.mimetype,
       size: file.size
@@ -1451,11 +1389,11 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
       });
     }
 
-    console.log(`📄 Starting direct document summarization for: ${file.originalname}`);
+    logger.info(`📄 Starting direct document summarization for: ${file.originalname}`);
 
     // Extract text from the document
     const contentType = file.mimetype || 'application/pdf';
-    console.log(`🔍 Extracting text from ${contentType} file...`);
+    logger.info(`🔍 Extracting text from ${contentType} file...`);
     
     const { extractText } = await import('../services/textExtractors');
     const extractResult = await extractText(file.buffer, contentType, file.originalname);
@@ -1478,7 +1416,7 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
       });
     }
 
-    console.log(`✅ Extracted ${extractResult.text.length} characters of text`);
+    logger.info(`✅ Extracted ${extractResult.text.length} characters of text`);
 
     // For large documents, chunk and summarize progressively
     const text = extractResult.text;
@@ -1489,18 +1427,8 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
     
     if (text.length <= CHUNK_SIZE) {
       // Small document - summarize directly
-      console.log(`🤖 Generating summary for small document...`);
-      const summaryPrompt = `Please provide a comprehensive summary of the following document:
-
-Requirements:
-- Include key points and main topics
-- Highlight important details and findings
-- Identify any legal implications if applicable
-- Keep the summary concise but informative (2-3 paragraphs)
-- Use clear, professional language
-
-Document content:
-${text}`;
+      logger.info(`🤖 Generating summary for small document...`);
+      const summaryPrompt = getSummaryPrompt('Document', text);
 
       const summaryResponse = await aiService.chat([
         { role: 'user', content: summaryPrompt }
@@ -1512,7 +1440,7 @@ ${text}`;
       summary = summaryResponse.text;
     } else {
       // Large document - chunk and summarize
-      console.log(`📦 Document is large (${text.length} chars), chunking for processing...`);
+      logger.info(`📦 Document is large (${text.length} chars), chunking for processing...`);
       
       const chunks = [];
       for (let i = 0; i < text.length; i += CHUNK_SIZE - OVERLAP) {
@@ -1520,7 +1448,7 @@ ${text}`;
         chunks.push(chunk);
       }
       
-      console.log(`📊 Chunking details:`, {
+      logger.info(`📊 Chunking details:`, {
         textLength: text.length,
         chunkSize: CHUNK_SIZE,
         overlap: OVERLAP,
@@ -1533,17 +1461,9 @@ ${text}`;
       // Summarize each chunk
       const chunkSummaries = [];
       for (let i = 0; i < chunks.length; i++) {
-        console.log(`🔄 Processing chunk ${i + 1}/${chunks.length}...`);
+        logger.info(`🔄 Processing chunk ${i + 1}/${chunks.length}...`);
         
-        const chunkPrompt = `Please provide a concise summary of this section of a document:
-
-Requirements:
-- Focus on key points and important details
-- Keep it brief (1-2 paragraphs)
-- Maintain professional tone
-
-Document section:
-${chunks[i]}`;
+        const chunkPrompt = getChunkSummaryPrompt(file.originalname || 'Document', chunks[i]);
 
         const chunkResponse = await aiService.chat([
           { role: 'user', content: chunkPrompt }
@@ -1556,18 +1476,8 @@ ${chunks[i]}`;
       }
       
       // Combine chunk summaries into final summary
-      console.log(`🔗 Combining ${chunkSummaries.length} chunk summaries...`);
-      const combinedPrompt = `Please create a comprehensive summary by combining these section summaries of a document:
-
-Requirements:
-- Create a cohesive, well-structured summary
-- Include all key points from each section
-- Remove redundancy and overlap
-- Maintain 2-3 paragraphs maximum
-- Use clear, professional language
-
-Section summaries:
-${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).join('\n\n')}`;
+      logger.info(`🔗 Combining ${chunkSummaries.length} chunk summaries...`);
+      const combinedPrompt = getCombinedSummaryPrompt(chunkSummaries);
 
       const combinedResponse = await aiService.chat([
         { role: 'user', content: combinedPrompt }
@@ -1579,7 +1489,7 @@ ${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).jo
       summary = combinedResponse.text;
     }
 
-    console.log(`✅ Summary generated successfully (${summary.length} characters)`);
+    logger.info(`✅ Summary generated successfully (${summary.length} characters)`);
 
     return res.json({
       success: true,
@@ -1592,7 +1502,7 @@ ${chunkSummaries.map((summary, index) => `Section ${index + 1}:\n${summary}`).jo
       }
     });
   } catch (error: any) {
-    console.error('Direct document summarization error:', error);
+    logger.error('Direct document summarization error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to summarize document', 
@@ -1630,7 +1540,7 @@ router.get('/summary/:uploadItemId', authenticateToken, async (req: Authenticate
       data: summaryData
     });
   } catch (error: any) {
-    console.error('Get summary error:', error);
+    logger.error('Get summary error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to get summary', 
@@ -1661,7 +1571,7 @@ router.get('/summaries', authenticateToken, async (req: AuthenticatedRequest, re
       data: summaries
     });
   } catch (error: any) {
-    console.error('Get summaries error:', error);
+    logger.error('Get summaries error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to get summaries', 
@@ -1695,7 +1605,7 @@ router.get('/debug/s3-fields', async (req: AuthenticatedRequest, res: Response):
       data: debugInfo
     });
   } catch (error: any) {
-    console.error('Debug S3 fields error:', error);
+    logger.error('Debug S3 fields error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to check S3 fields', 
@@ -1709,11 +1619,11 @@ router.post('/debug/test-search', async (req: AuthenticatedRequest, res: Respons
   try {
     const { query = "Chung" } = req.body;
     
-    console.log('🔍 Testing search with query:', query);
+    logger.info('🔍 Testing search with query:', query);
     
     // First, check if there are any chunks at all
     const allChunks = await getAllChunksForReindexing(10);
-    console.log('🔍 Total chunks in OpenSearch:', allChunks.length);
+    logger.info('🔍 Total chunks in OpenSearch:', allChunks.length);
     
     if (allChunks.length === 0) {
       return res.json({
@@ -1737,7 +1647,7 @@ router.post('/debug/test-search', async (req: AuthenticatedRequest, res: Respons
       tenantId: req.user?.tenantId
     });
     
-    console.log('🔍 Test search results:', {
+    logger.info('🔍 Test search results:', {
       resultCount: searchResults.length,
       results: searchResults.map(r => ({
         chunk_id: r.chunk_id,
@@ -1761,7 +1671,7 @@ router.post('/debug/test-search', async (req: AuthenticatedRequest, res: Respons
       }
     });
   } catch (error: any) {
-    console.error('Test search error:', error);
+    logger.error('Test search error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Test search failed', 
@@ -1773,11 +1683,11 @@ router.post('/debug/test-search', async (req: AuthenticatedRequest, res: Respons
 // Re-index chunks to add S3 URLs (admin endpoint)
 router.post('/reindex-s3-urls', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    console.log('🔄 Starting S3 URL re-indexing process...');
+    logger.info('🔄 Starting S3 URL re-indexing process...');
     
     // Get all chunks
     const chunks = await getAllChunksForReindexing(1000);
-    console.log(`📊 Found ${chunks.length} chunks to re-index`);
+    logger.info(`📊 Found ${chunks.length} chunks to re-index`);
     
     let updatedCount = 0;
     let skippedCount = 0;
@@ -1793,17 +1703,17 @@ router.post('/reindex-s3-urls', async (req: AuthenticatedRequest, res: Response)
         // Generate S3 URL from doc_id (assuming doc_id is the S3 key)
         const s3Url = generateS3Url(chunk.doc_id);
         
-        // Update the chunk with S3 URL (without requiring knn_vector)
+        // Update the chunk with S3 URL (without requiring embedding)
         await updateChunkS3Url(chunk.chunk_id, s3Url, chunk.doc_id);
         
         updatedCount++;
         
       } catch (error) {
-        console.error(`❌ Failed to update chunk ${chunk.chunk_id}:`, error);
+        logger.error(`❌ Failed to update chunk ${chunk.chunk_id}:`, error);
       }
     }
     
-    console.log(`🎉 Re-indexing completed: ${updatedCount} updated, ${skippedCount} skipped`);
+    logger.info(`🎉 Re-indexing completed: ${updatedCount} updated, ${skippedCount} skipped`);
     
     return res.json({
       success: true,
@@ -1815,7 +1725,7 @@ router.post('/reindex-s3-urls', async (req: AuthenticatedRequest, res: Response)
       }
     });
   } catch (error: any) {
-    console.error('Re-indexing error:', error);
+    logger.error('Re-indexing error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to re-index chunks', 
@@ -1827,11 +1737,11 @@ router.post('/reindex-s3-urls', async (req: AuthenticatedRequest, res: Response)
 // Re-index chunks to fix missing original_file_name (admin endpoint)
 router.post('/reindex-filenames', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    console.log('🔄 Starting filename re-indexing process...');
+    logger.info('🔄 Starting filename re-indexing process...');
     
     // Get all chunks
     const chunks = await getAllChunksForReindexing(10000);
-    console.log(`📊 Found ${chunks.length} chunks to check`);
+    logger.info(`📊 Found ${chunks.length} chunks to check`);
     
     let updatedCount = 0;
     let skippedCount = 0;
@@ -1879,19 +1789,19 @@ router.post('/reindex-filenames', authenticateToken, async (req: AuthenticatedRe
           const s3Url = chunk.s3_url || generateS3Url(chunk.s3_key);
           await updateChunkS3Url(chunk.chunk_id, s3Url, chunk.s3_key, originalFileName);
           updatedCount++;
-          console.log(`✅ Updated chunk ${chunk.chunk_id} with filename: ${originalFileName}`);
+          logger.info(`✅ Updated chunk ${chunk.chunk_id} with filename: ${originalFileName}`);
         } else {
           skippedCount++;
-          console.log(`⚠️ Could not determine filename for chunk ${chunk.chunk_id}`);
+          logger.info(`⚠️ Could not determine filename for chunk ${chunk.chunk_id}`);
         }
         
       } catch (error) {
         errorCount++;
-        console.error(`❌ Failed to update chunk ${chunk.chunk_id}:`, error);
+        logger.error(`❌ Failed to update chunk ${chunk.chunk_id}:`, error);
       }
     }
     
-    console.log(`🎉 Filename re-indexing completed: ${updatedCount} updated, ${skippedCount} skipped, ${errorCount} errors`);
+    logger.info(`🎉 Filename re-indexing completed: ${updatedCount} updated, ${skippedCount} skipped, ${errorCount} errors`);
     
     return res.json({
       success: true,
@@ -1904,7 +1814,7 @@ router.post('/reindex-filenames', authenticateToken, async (req: AuthenticatedRe
       }
     });
   } catch (error: any) {
-    console.error('Filename re-indexing error:', error);
+    logger.error('Filename re-indexing error:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to re-index filenames', 
@@ -1925,7 +1835,7 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
       });
     }
 
-    console.log('🔍 Download URL request:', { s3Key, fileName, docId });
+    logger.info('🔍 Download URL request:', { s3Key, fileName, docId });
 
     const uploadItemRepo = AppDataSource.getRepository(UploadItem);
 
@@ -1934,14 +1844,14 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
       try {
         const exists = await s3ObjectExists(candidate);
         if (exists) {
-          console.log(`✅ S3 key exists: ${candidate}`);
+          logger.info(`✅ S3 key exists: ${candidate}`);
           return candidate;
         } else {
-          console.log(`❌ S3 key does not exist: ${candidate}`);
+          logger.info(`❌ S3 key does not exist: ${candidate}`);
           return undefined;
         }
       } catch (error) {
-        console.error(`⚠️ Error checking S3 key ${candidate}:`, error);
+        logger.error(`⚠️ Error checking S3 key ${candidate}:`, error);
         return undefined;
       }
     };
@@ -1953,7 +1863,7 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
     if (s3Key) {
       resolvedKey = await ensureKeyExists(s3Key);
       if (resolvedKey) {
-        console.log(`✅ Using provided s3Key: ${resolvedKey}`);
+        logger.info(`✅ Using provided s3Key: ${resolvedKey}`);
       }
     }
 
@@ -1961,7 +1871,7 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
     if (!resolvedKey && docId && docId.includes('/')) {
       resolvedKey = await ensureKeyExists(docId);
       if (resolvedKey) {
-        console.log(`✅ Using docId as path: ${resolvedKey}`);
+        logger.info(`✅ Using docId as path: ${resolvedKey}`);
       }
     }
 
@@ -1983,7 +1893,7 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
       }
     }
 
-    console.log(`🔍 Candidate UUIDs to check:`, Array.from(candidateIds));
+    logger.info(`🔍 Candidate UUIDs to check:`, Array.from(candidateIds));
 
     // Step 4: Look up UploadItem records by UUID and check their objectKeys
     if (!resolvedKey && candidateIds.size > 0) {
@@ -1993,20 +1903,20 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
         try {
           const uploadItem = await uploadItemRepo.findOne({ where: { id } });
           if (uploadItem) {
-            console.log(`📄 Found UploadItem for UUID ${id}, objectKey: ${uploadItem.objectKey}`);
+            logger.info(`📄 Found UploadItem for UUID ${id}, objectKey: ${uploadItem.objectKey}`);
             
             // Check if the UploadItem's objectKey exists
             resolvedKey = await ensureKeyExists(uploadItem.objectKey);
             if (resolvedKey) {
               resolvedFileName = resolvedFileName || uploadItem.fileName || uploadItem.originalFileName || extractFileNameFromS3Key(uploadItem.objectKey);
-              console.log(`✅ Using UploadItem objectKey: ${resolvedKey}, filename: ${resolvedFileName}`);
+              logger.info(`✅ Using UploadItem objectKey: ${resolvedKey}, filename: ${resolvedFileName}`);
               break;
             } else {
-              console.log(`⚠️ UploadItem objectKey does not exist: ${uploadItem.objectKey}`);
+              logger.info(`⚠️ UploadItem objectKey does not exist: ${uploadItem.objectKey}`);
             }
           }
         } catch (error) {
-          console.error(`⚠️ Error looking up UploadItem ${id}:`, error);
+          logger.error(`⚠️ Error looking up UploadItem ${id}:`, error);
         }
       }
     }
@@ -2016,7 +1926,7 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
       try {
         const uploadItem = await uploadItemRepo.findOne({ where: { objectKey: s3Key } });
         if (uploadItem) {
-          console.log(`📄 Found UploadItem by objectKey: ${s3Key}`);
+          logger.info(`📄 Found UploadItem by objectKey: ${s3Key}`);
           // Try the UploadItem's ID as a potential objectKey
           const altKey = `documents/${uploadItem.id}-${uploadItem.originalFileName}`;
           resolvedKey = await ensureKeyExists(altKey);
@@ -2025,11 +1935,11 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
           }
           if (resolvedKey) {
             resolvedFileName = resolvedFileName || uploadItem.fileName || uploadItem.originalFileName || extractFileNameFromS3Key(resolvedKey);
-            console.log(`✅ Using UploadItem's current objectKey: ${resolvedKey}`);
+            logger.info(`✅ Using UploadItem's current objectKey: ${resolvedKey}`);
           }
         }
       } catch (error) {
-        console.error(`⚠️ Error searching UploadItem by objectKey:`, error);
+        logger.error(`⚠️ Error searching UploadItem by objectKey:`, error);
       }
     }
 
@@ -2037,7 +1947,7 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
     if (!resolvedKey && docId && !UUID_REGEX.test(docId) && docId.includes('/')) {
       resolvedKey = await ensureKeyExists(docId);
       if (resolvedKey) {
-        console.log(`✅ Using docId as final path check: ${resolvedKey}`);
+        logger.info(`✅ Using docId as final path check: ${resolvedKey}`);
       }
     }
 
@@ -2046,12 +1956,12 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
       const extractedFileName = extractFileNameFromS3Key(s3Key);
       if (extractedFileName && !resolvedFileName) {
         resolvedFileName = extractedFileName;
-        console.log(`📝 Extracted filename from s3Key: ${extractedFileName}`);
+        logger.info(`📝 Extracted filename from s3Key: ${extractedFileName}`);
       }
     }
 
     if (!resolvedKey) {
-      console.error(`❌ Could not find file for download:`, { s3Key, docId, candidateIds: Array.from(candidateIds) });
+      logger.error(`❌ Could not find file for download:`, { s3Key, docId, candidateIds: Array.from(candidateIds) });
       return res.status(404).json({
         success: false,
         message: 'The requested document is no longer available in storage. It may have been moved or deleted.'
@@ -2061,7 +1971,7 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
     // Final verification before generating URL
     const finalExists = await s3ObjectExists(resolvedKey);
     if (!finalExists) {
-      console.error(`❌ Final key check failed: ${resolvedKey} does not exist in S3`);
+      logger.error(`❌ Final key check failed: ${resolvedKey} does not exist in S3`);
       return res.status(404).json({
         success: false,
         message: 'The requested document is no longer available in storage. It may have been moved or deleted.'
@@ -2069,7 +1979,7 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
     }
 
     const downloadUrl = await getS3DownloadUrl(resolvedKey, expiresIn, resolvedFileName);
-    console.log(`✅ Generated download URL for: ${resolvedKey}, filename: ${resolvedFileName || 'not provided'}`);
+    logger.info(`✅ Generated download URL for: ${resolvedKey}, filename: ${resolvedFileName || 'not provided'}`);
 
     return res.json({
       success: true,
@@ -2077,7 +1987,7 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
       data: { downloadUrl, s3Key: resolvedKey, fileName: resolvedFileName }
     });
   } catch (error: any) {
-    console.error('Error generating download URL:', error);
+    logger.error('Error generating download URL:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to generate download URL',

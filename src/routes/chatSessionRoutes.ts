@@ -3,6 +3,7 @@ import { AppDataSource } from '../Database/config/database';
 import { ChatSession } from '../Database/models/ChatSession';
 import { ChatMessage } from '../Database/models/ChatMessage';
 import { authenticateToken } from '../middleware/auth';
+import logger from '../utils/logger';
 
 interface AuthenticatedRequest extends Request {
   user?: {
@@ -40,7 +41,7 @@ router.get('/sessions', async (req: AuthenticatedRequest, res: Response) => {
       data: sessions
     });
   } catch (error: any) {
-    console.error('Error fetching chat sessions:', error);
+    logger.error('Error fetching chat sessions:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to fetch chat sessions',
@@ -82,7 +83,7 @@ router.post('/sessions', async (req: AuthenticatedRequest, res: Response) => {
       data: savedSession
     });
   } catch (error: any) {
-    console.error('Error creating chat session:', error);
+    logger.error('Error creating chat session:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to create chat session',
@@ -143,7 +144,7 @@ router.get('/sessions/:sessionId/messages', async (req: AuthenticatedRequest, re
       }
     });
   } catch (error: any) {
-    console.error('Error fetching chat messages:', error);
+    logger.error('Error fetching chat messages:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to fetch chat messages',
@@ -187,7 +188,7 @@ router.put('/sessions/:sessionId', async (req: AuthenticatedRequest, res: Respon
       data: updatedSession
     });
   } catch (error: any) {
-    console.error('Error updating chat session:', error);
+    logger.error('Error updating chat session:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to update chat session',
@@ -228,7 +229,7 @@ router.delete('/sessions/:sessionId', async (req: AuthenticatedRequest, res: Res
       message: 'Chat session deleted successfully'
     });
   } catch (error: any) {
-    console.error('Error deleting chat session:', error);
+    logger.error('Error deleting chat session:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to delete chat session',
@@ -268,7 +269,7 @@ router.post('/sessions/:sessionId/archive', async (req: AuthenticatedRequest, re
       message: 'Chat session archived successfully'
     });
   } catch (error: any) {
-    console.error('Error archiving chat session:', error);
+    logger.error('Error archiving chat session:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to archive chat session',
@@ -332,7 +333,7 @@ router.post('/sessions/:sessionId/attach-document', async (req: AuthenticatedReq
 
     const updatedSession = await sessionRepo.save(session);
 
-    console.log(`✅ Document attached to session ${sessionId}:`, {
+    logger.info(`✅ Document attached to session ${sessionId}:`, {
       docId,
       docName,
       s3Key,
@@ -345,7 +346,7 @@ router.post('/sessions/:sessionId/attach-document', async (req: AuthenticatedReq
       data: updatedSession
     });
   } catch (error: any) {
-    console.error('Error attaching document to chat session:', error);
+    logger.error('Error attaching document to chat session:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to attach document to chat session',
@@ -419,7 +420,7 @@ router.post('/sessions/:sessionId/attach-documents', async (req: AuthenticatedRe
 
     const updatedSession = await sessionRepo.save(session);
 
-    console.log(`✅ ${addedCount} documents attached to session ${sessionId}:`, {
+    logger.info(`✅ ${addedCount} documents attached to session ${sessionId}:`, {
       addedCount,
       totalDocuments: session.attachedDocuments.length,
       errors: errors.length
@@ -435,7 +436,7 @@ router.post('/sessions/:sessionId/attach-documents', async (req: AuthenticatedRe
       }
     });
   } catch (error: any) {
-    console.error('Error attaching documents to chat session:', error);
+    logger.error('Error attaching documents to chat session:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to attach documents to chat session',
@@ -487,7 +488,7 @@ router.delete('/sessions/:sessionId/detach-document/:docId', async (req: Authent
 
     const updatedSession = await sessionRepo.save(session);
 
-    console.log(`✅ Document ${docId} detached from session ${sessionId}. Remaining: ${session.attachedDocuments.length}`);
+    logger.info(`✅ Document ${docId} detached from session ${sessionId}. Remaining: ${session.attachedDocuments.length}`);
 
     return res.json({
       success: true,
@@ -495,7 +496,7 @@ router.delete('/sessions/:sessionId/detach-document/:docId', async (req: Authent
       data: updatedSession
     });
   } catch (error: any) {
-    console.error('Error detaching document from chat session:', error);
+    logger.error('Error detaching document from chat session:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to detach document from chat session',
@@ -532,7 +533,7 @@ router.delete('/sessions/:sessionId/detach-all-documents', async (req: Authentic
 
     const updatedSession = await sessionRepo.save(session);
 
-    console.log(`✅ All ${documentCount} documents detached from session ${sessionId}`);
+    logger.info(`✅ All ${documentCount} documents detached from session ${sessionId}`);
 
     return res.json({
       success: true,
@@ -540,7 +541,7 @@ router.delete('/sessions/:sessionId/detach-all-documents', async (req: Authentic
       data: updatedSession
     });
   } catch (error: any) {
-    console.error('Error detaching all documents from chat session:', error);
+    logger.error('Error detaching all documents from chat session:', error);
     return res.status(500).json({ 
       success: false, 
       message: 'Failed to detach all documents from chat session',

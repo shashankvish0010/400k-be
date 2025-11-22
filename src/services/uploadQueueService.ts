@@ -3,6 +3,7 @@ import { UploadItem } from '../Database/models/UploadItem';
 import { UploadBatch } from '../Database/models/UploadBatch';
 import { s3Client } from './s3Service';
 import { HeadObjectCommand } from '@aws-sdk/client-s3';
+import logger from '../utils/logger';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
@@ -20,7 +21,7 @@ export class UploadQueueService {
     this.running = true;
     this.intervalHandle = setInterval(() => this.tick().catch(() => {}), this.pollMs);
     // eslint-disable-next-line no-console
-    console.log('📋 UploadQueueService started');
+    logger.info('📋 UploadQueueService started');
   }
 
   stop() {
@@ -37,15 +38,15 @@ export class UploadQueueService {
     const queued = await itemRepo.find({ where: { status: 'queued' as any }, take: 25 });
     if (queued.length === 0) return;
     
-    console.log(`🔍 UploadQueueService: Checking ${queued.length} queued items...`);
+    logger.info(`🔍 UploadQueueService: Checking ${queued.length} queued items...`);
 
     for (const item of queued) {
       try {
-        console.log(`🔍 Checking S3 for item: ${item.objectKey}`);
+        logger.info(`🔍 Checking S3 for item: ${item.objectKey}`);
         const head = new HeadObjectCommand({ Bucket: BUCKET, Key: item.objectKey });
         await s3Client.send(head);
         // If succeeds, mark as uploaded
-        console.log(`✅ Item found in S3, marking as uploaded: ${item.objectKey}`);
+        logger.info(`✅ Item found in S3, marking as uploaded: ${item.objectKey}`);
         item.status = 'uploaded';
         item.errorMessage = null;
         await itemRepo.save(item);

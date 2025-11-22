@@ -9,6 +9,7 @@ import 'reflect-metadata';
 import dotenv from 'dotenv';
 import { AppDataSource } from '../Database/config/database';
 import { claimBatchForProcessing, enqueueBatchToSQS, updateManifestStatus } from '../services/s3DiscoveryService';
+import logger from '../utils/logger';
 
 dotenv.config();
 
@@ -20,11 +21,11 @@ interface EnqueueStats {
 }
 
 async function enqueuePending(): Promise<void> {
-  console.log('🚀 Starting pending document enqueue...');
-  console.log('📋 This script will enqueue all pending documents from manifest to SQS\n');
+  logger.info('🚀 Starting pending document enqueue...');
+  logger.info('📋 This script will enqueue all pending documents from manifest to SQS\n');
 
   await AppDataSource.initialize();
-  console.log('✅ Database connected\n');
+  logger.info('✅ Database connected\n');
 
   const stats: EnqueueStats = {
     totalPending: 0,
@@ -43,10 +44,10 @@ async function enqueuePending(): Promise<void> {
     const manifestRepo = AppDataSource.getRepository(S3DocumentManifest);
     const pendingCount = await manifestRepo.count({ where: { status: 'pending' } });
     stats.totalPending = pendingCount;
-    console.log(`📊 Total pending documents: ${pendingCount}\n`);
+    logger.info(`📊 Total pending documents: ${pendingCount}\n`);
 
     if (pendingCount === 0) {
-      console.log('✅ No pending documents to enqueue');
+      logger.info('✅ No pending documents to enqueue');
       return;
     }
 
@@ -57,7 +58,7 @@ async function enqueuePending(): Promise<void> {
       if (documents.length === 0) {
         consecutiveEmptyBatches++;
         if (consecutiveEmptyBatches < MAX_EMPTY_BATCHES) {
-          console.log(`📭 No documents to claim (${consecutiveEmptyBatches}/${MAX_EMPTY_BATCHES})`);
+          logger.info(`📭 No documents to claim (${consecutiveEmptyBatches}/${MAX_EMPTY_BATCHES})`);
           await new Promise(resolve => setTimeout(resolve, 2000));
         }
         continue;
@@ -66,7 +67,7 @@ async function enqueuePending(): Promise<void> {
       consecutiveEmptyBatches = 0; // Reset counter
       stats.updatedToProcessing += documents.length;
 
-      console.log(`📦 Claimed ${documents.length} documents, enqueueing to SQS...`);
+      logger.info(`📦 Claimed ${documents.length} documents, enqueueing to SQS...`);
 
       // Enqueue to SQS
       const result = await enqueueBatchToSQS(documents);
@@ -83,41 +84,41 @@ async function enqueuePending(): Promise<void> {
         stats.updatedToProcessing -= result.failed;
       }
 
-      console.log(`✅ Enqueued ${result.successful}/${documents.length} documents`);
-      console.log(`📊 Progress: ${stats.successfullyEnqueued} enqueued, ${stats.failed} failed\n`);
+      logger.info(`✅ Enqueued ${result.successful}/${documents.length} documents`);
+      logger.info(`📊 Progress: ${stats.successfullyEnqueued} enqueued, ${stats.failed} failed\n`);
 
       // Small delay to avoid overwhelming SQS
       await new Promise(resolve => setTimeout(resolve, 200));
     }
 
-    console.log('\n✅ Enqueue complete!\n');
-    console.log('📊 Final Statistics:');
-    console.log(`   Total pending: ${stats.totalPending}`);
-    console.log(`   Successfully enqueued: ${stats.successfullyEnqueued}`);
-    console.log(`   Failed: ${stats.failed}`);
-    console.log(`   Updated to processing: ${stats.updatedToProcessing}`);
+    logger.info('\n✅ Enqueue complete!\n');
+    logger.info('📊 Final Statistics:');
+    logger.info(`   Total pending: ${stats.totalPending}`);
+    logger.info(`   Successfully enqueued: ${stats.successfullyEnqueued}`);
+    logger.info(`   Failed: ${stats.failed}`);
+    logger.info(`   Updated to processing: ${stats.updatedToProcessing}`);
 
     if (stats.failed > 0) {
-      console.log(`\n⚠️  ${stats.failed} documents failed to enqueue. They remain in 'pending' status for retry.`);
+      logger.info(`\n⚠️  ${stats.failed} documents failed to enqueue. They remain in 'pending' status for retry.`);
     }
 
   } catch (error: any) {
-    console.error('❌ Fatal error during enqueue:', error);
+    logger.error('❌ Fatal error during enqueue:', error);
     throw error;
   } finally {
     await AppDataSource.destroy();
-    console.log('\n✅ Database connection closed');
+    logger.info('\n✅ Database connection closed');
   }
 }
 
 // Run the script
 enqueuePending()
   .then(() => {
-    console.log('\n🎉 Script completed successfully');
+    logger.info('\n🎉 Script completed successfully');
     process.exit(0);
   })
   .catch((error) => {
-    console.error('\n💥 Script failed:', error);
+    logger.error('\n💥 Script failed:', error);
     process.exit(1);
   });
 

@@ -2,13 +2,14 @@ import { S3Client, PutObjectCommand, HeadObjectCommand, ListObjectsV2Command } f
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Upload } from '@aws-sdk/lib-storage';
 import { Readable } from 'stream';
+import logger from '../utils/logger';
 
 const REGION = process.env.AWS_REGION as string;
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
 if (!REGION || !BUCKET) {
   // eslint-disable-next-line no-console
-  console.warn('S3 configuration missing. Ensure AWS_REGION and AWS_S3_BUCKET are set.');
+  logger.warn('S3 configuration missing. Ensure AWS_REGION and AWS_S3_BUCKET are set.');
 }
 
 export const s3Client = new S3Client({
@@ -109,7 +110,7 @@ export async function s3ObjectExists(objectKey: string): Promise<boolean> {
     if (status === 404 || code === 'NotFound' || code === 'NoSuchKey') {
       return false;
     }
-    console.error('❌ Error checking S3 object existence:', {
+    logger.error('❌ Error checking S3 object existence:', {
       objectKey,
       error
     });
@@ -132,7 +133,7 @@ export async function getS3ObjectSize(objectKey: string): Promise<number | null>
     if (status === 404 || code === 'NotFound' || code === 'NoSuchKey') {
       return null;
     }
-    console.error('❌ Error getting S3 object size:', {
+    logger.error('❌ Error getting S3 object size:', {
       objectKey,
       error
     });
@@ -166,7 +167,7 @@ export const uploadStreamToS3 = async (
  */
 export const countS3Objects = async (prefix?: string, maxIterations: number = 50): Promise<number> => {
   if (!BUCKET) {
-    console.warn('⚠️ S3 bucket not configured. Cannot count objects.');
+    logger.warn('⚠️ S3 bucket not configured. Cannot count objects.');
     return 0;
   }
   
@@ -180,13 +181,13 @@ export const countS3Objects = async (prefix?: string, maxIterations: number = 50
     do {
       // Check timeout
       if (Date.now() - startTime > maxTime) {
-        console.warn(`⚠️ S3 counting timeout after ${maxTime}ms. Returning count so far: ${totalCount}`);
+        logger.warn(`⚠️ S3 counting timeout after ${maxTime}ms. Returning count so far: ${totalCount}`);
         break;
       }
       
       // Check iteration limit
       if (iterations >= maxIterations) {
-        console.warn(`⚠️ S3 counting reached iteration limit (${maxIterations}). Returning count so far: ${totalCount}`);
+        logger.warn(`⚠️ S3 counting reached iteration limit (${maxIterations}). Returning count so far: ${totalCount}`);
         break;
       }
       
@@ -206,16 +207,16 @@ export const countS3Objects = async (prefix?: string, maxIterations: number = 50
       
       // Log progress for large buckets
       if (iterations % 10 === 0) {
-        console.log(`📊 S3 counting progress: ${totalCount} objects so far (${iterations} iterations)`);
+        logger.info(`📊 S3 counting progress: ${totalCount} objects so far (${iterations} iterations)`);
       }
     } while (continuationToken);
     
     const elapsed = Date.now() - startTime;
-    console.log(`📊 S3 Bucket: ${totalCount} total objects${prefix ? ` (prefix: ${prefix})` : ''} (${iterations} iterations, ${elapsed}ms)`);
+    logger.info(`📊 S3 Bucket: ${totalCount} total objects${prefix ? ` (prefix: ${prefix})` : ''} (${iterations} iterations, ${elapsed}ms)`);
     
     return totalCount;
   } catch (error) {
-    console.error('❌ Failed to count S3 objects:', error);
+    logger.error('❌ Failed to count S3 objects:', error);
     return 0;
   }
 };
