@@ -8,6 +8,7 @@ import { QuerySpec, ConversationContext } from '../types/queryTransformation';
 import { TaskPlan, TaskType, SubTask, TaskPlanningResult } from '../types/taskPlanning';
 import { getTaskPlanningPrompt, getTaskClassificationPrompt } from '../prompts/taskPlanningPrompts';
 import { callWithRetry } from '../utils/llmClient';
+import { ChatResponse } from './aiService';
 import logger from '../utils/logger';
 
 // Lazy import to avoid circular dependencies
@@ -82,7 +83,7 @@ async function classifyTaskType(
     const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
     const initialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '1000', 10);
     
-    const response = await callWithRetry(
+    const response = await callWithRetry<ChatResponse>(
       () => service.chat([
         { role: 'user', content: prompt }
       ], {
@@ -181,7 +182,7 @@ async function generateSubTasks(
     const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
     const initialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '1000', 10);
     
-    const response = await callWithRetry(
+    const response = await callWithRetry<ChatResponse>(
       () => service.chat([
         { role: 'user', content: prompt }
       ], {

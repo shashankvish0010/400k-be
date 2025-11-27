@@ -11,6 +11,7 @@ import { RoutingDecision } from '../types/ragTypes';
 import { QuerySpec, ConversationContext } from '../types/queryTransformation';
 import { formatMemoryContext } from '../utils/memoryRelevanceUtils';
 import { callWithRetry } from '../utils/llmClient';
+import { ChatResponse } from './aiService';
 import logger from '../utils/logger';
 
 // Lazy import to avoid circular dependencies
@@ -239,7 +240,7 @@ export async function unifiedQueryAnalysis(
     const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
     const initialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '1000', 10);
     
-    const response = await callWithRetry(
+    const response = await callWithRetry<ChatResponse>(
       () => service.chat([
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt }
@@ -332,8 +333,14 @@ export async function unifiedQueryAnalysis(
           querySpec.doc_refs = docRefs;
         }
 
-        // Add routing decision to query spec
-        querySpec.routing_decision = routing;
+        // Add routing decision to query spec (map RoutingDecision to QuerySpec format)
+        querySpec.routing_decision = {
+          needsRAG: routing.needsExternalRAG,
+          needsWeb: routing.needsWebSearch,
+          useMemory: routing.useMemory,
+          confidence: routing.confidence,
+          reasoning: routing.reasoning
+        };
         querySpec.memory_references = routing.memoryReferences;
         querySpec.filter_instructions = routing.filterInstructions;
 
@@ -354,7 +361,13 @@ export async function unifiedQueryAnalysis(
       analysisResult.routing.needsExternalRAG = true;
       analysisResult.routing.reasoning = `Memory is empty. ${analysisResult.routing.reasoning}`;
       analysisResult.routing.memoryReferences = [];
-      analysisResult.querySpec.routing_decision = analysisResult.routing;
+      analysisResult.querySpec.routing_decision = {
+        needsRAG: analysisResult.routing.needsExternalRAG,
+        needsWeb: analysisResult.routing.needsWebSearch,
+        useMemory: analysisResult.routing.useMemory,
+        confidence: analysisResult.routing.confidence,
+        reasoning: analysisResult.routing.reasoning
+      };
       analysisResult.querySpec.memory_references = [];
     }
 

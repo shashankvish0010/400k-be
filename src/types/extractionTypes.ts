@@ -38,6 +38,7 @@ export interface ExtractionResult {
     extractionMethod?: string;
     rawExtractions?: any[];
     validationErrors?: string[];
+    entityType?: string;
   };
 }
 

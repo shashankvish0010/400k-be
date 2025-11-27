@@ -9,6 +9,8 @@ import { RerankingOptions } from '../types/retrievalStrategies';
 import { SearchResult } from './searchService';
 import { extractExactMatches } from '../utils/exactMatchDetection';
 import { callWithRetry } from '../utils/llmClient';
+import { trackError } from './monitoringService';
+import { ChatResponse } from './aiService';
 import logger from '../utils/logger';
 
 // Lazy import to avoid circular dependencies
@@ -185,7 +187,7 @@ Respond with only a number between 0.0 and 1.0 (e.g., 0.85).`;
     const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
     const initialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '1000', 10);
     
-    const response = await callWithRetry(
+    const response = await callWithRetry<ChatResponse>(
       () => service.chat([
         { role: 'user', content: prompt }
       ], {

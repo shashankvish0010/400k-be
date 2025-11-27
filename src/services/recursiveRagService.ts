@@ -46,7 +46,7 @@ export async function recursiveRetrieve(
     // Execute sub-tasks in order
     const allResults: SearchResult[][] = [];
     const intermediateResults: Array<{
-      subTask: SubTask;
+      subTask: string;
       resultCount: number;
     }> = [];
 
@@ -65,7 +65,7 @@ export async function recursiveRetrieve(
       
       allResults.push(subTaskResults);
       intermediateResults.push({
-        subTask: subTask,
+        subTask: subTask.description || `Step ${subTask.step}`,
         resultCount: subTaskResults.length
       });
       
@@ -144,6 +144,7 @@ export async function executeSubTask(
 
       case 'multi-query':
         const multiQueryResult = await multiQueryRetrieve(contextualQuery, {
+          query: contextualQuery,
           numVariations: 3,
           maxResults: options.maxResults || 50,
           tenantId: options.tenantId,
