@@ -25,6 +25,8 @@ export interface QuerySpec {
   date_range?: {
     from_year?: number;
     to_year?: number;
+    from_date?: string; // ISO date string (YYYY-MM-DD) for specific dates
+    to_date?: string;   // ISO date string (YYYY-MM-DD) for specific dates
   };
   filters?: {
     must_have_full_text?: boolean;

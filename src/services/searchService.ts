@@ -458,6 +458,185 @@ export interface SearchOptions {
   querySpec?: import('../types/queryTransformation').QuerySpec;
 }
 
+/**
+ * Build filters from QuerySpec for OpenSearch queries
+ * Applies date range, document type, and party filters
+ */
+function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation').QuerySpec): any[] {
+  const filters: any[] = [];
+
+  if (!querySpec) {
+    return filters;
+  }
+
+  // Date range filter
+  // Use OpenSearch script query to filter by dates keyword array
+  // since dates is a keyword array and can't use range queries directly
+  if (querySpec.date_range) {
+    const dateRange = querySpec.date_range;
+    let minDate: string | null = null;
+    let maxDate: string | null = null;
+
+    // Handle specific dates (from_date, to_date)
+    if (dateRange.from_date || dateRange.to_date) {
+      if (dateRange.from_date) {
+        minDate = dateRange.from_date;
+      }
+      if (dateRange.to_date) {
+        maxDate = dateRange.to_date;
+      }
+    } else if (dateRange.from_year || dateRange.to_year) {
+      // Handle year ranges
+      if (dateRange.from_year) {
+        minDate = `${dateRange.from_year}-01-01`;
+      }
+      if (dateRange.to_year) {
+        maxDate = `${dateRange.to_year}-12-31`;
+      }
+    }
+
+    if (minDate || maxDate) {
+      const scriptParams: any = {};
+      if (minDate) scriptParams.minDate = minDate;
+      if (maxDate) scriptParams.maxDate = maxDate;
+
+      const scriptSource = `
+        if (!doc.containsKey('dates') || doc['dates'].size() == 0) {
+          return false;
+        }
+        for (int i = 0; i < doc['dates'].size(); i++) {
+          def dateValue = doc['dates'][i];
+          if (dateValue == null) {
+            continue;
+          }
+          String date = dateValue.toString();
+          if (date.length() == 0) {
+            continue;
+          }
+          // Dates are ISO format YYYY-MM-DD, string comparison works
+          ${minDate ? `if (date.compareTo(params.minDate) < 0) { continue; }` : ''}
+          ${maxDate ? `if (date.compareTo(params.maxDate) > 0) { continue; }` : ''}
+          return true; // Found at least one date in range
+        }
+        return false; // No dates in range
+      `;
+
+      filters.push({
+        script: {
+          script: {
+            source: scriptSource,
+            lang: 'painless',
+            params: scriptParams
+          }
+        }
+      });
+    }
+  }
+
+  // Party filter - use flexible matching strategies
+  if (querySpec.parties && querySpec.parties.length > 0) {
+    const partyClauses = querySpec.parties.flatMap(party => [
+      {
+        match_phrase_prefix: {
+          parties: {
+            query: party,
+            max_expansions: 10
+          }
+        }
+      },
+      {
+        wildcard: {
+          parties: `*${party}*`
+        }
+      },
+      {
+        match: {
+          parties: {
+            query: party,
+            fuzziness: 'AUTO',
+            operator: 'or'
+          }
+        }
+      }
+    ]);
+
+    filters.push({
+      bool: {
+        should: partyClauses,
+        minimum_should_match: 1
+      }
+    });
+  }
+
+  // Document type filter
+  // Note: doc_type might not be in chunks index, so we filter post-search if needed
+  // But we can try to filter by text content or metadata if available
+  if (querySpec.filters?.doc_types && querySpec.filters.doc_types.length > 0) {
+    // For now, we'll filter post-search since doc_type might not be in chunks
+    // This will be handled in the search functions after getting results
+  }
+
+  return filters;
+}
+
+/**
+ * Filter results by document dates from dates field (post-search)
+ * Since dates is a keyword array, we filter after getting results
+ */
+function filterByDocumentDates(
+  results: SearchResult[],
+  dateRange?: { from_date?: string; to_date?: string; from_year?: number; to_year?: number }
+): SearchResult[] {
+  if (!dateRange || results.length === 0) {
+    return results;
+  }
+
+  // Determine the date threshold
+  let minDate: string | null = null;
+  let maxDate: string | null = null;
+
+  if (dateRange.from_date) {
+    minDate = dateRange.from_date;
+  } else if (dateRange.from_year) {
+    minDate = `${dateRange.from_year}-01-01`;
+  }
+
+  if (dateRange.to_date) {
+    maxDate = dateRange.to_date;
+  } else if (dateRange.to_year) {
+    maxDate = `${dateRange.to_year}-12-31`;
+  }
+
+  if (!minDate && !maxDate) {
+    return results;
+  }
+
+  return results.filter((result: any) => {
+    // Check dates field (array of date strings)
+    if (result.dates && Array.isArray(result.dates)) {
+      return result.dates.some((dateStr: string) => {
+        try {
+          const date = new Date(dateStr);
+          if (isNaN(date.getTime())) return false;
+          
+          const dateISO = date.toISOString().split('T')[0]; // YYYY-MM-DD
+          
+          if (minDate && dateISO < minDate) return false;
+          if (maxDate && dateISO > maxDate) return false;
+          
+          return true;
+        } catch {
+          return false;
+        }
+      });
+    }
+    
+    // If no dates field, include the result (don't filter out)
+    // This allows results that match created_at but don't have document dates
+    return true;
+  });
+}
+
 export interface SearchResult {
   chunk_id: string;
   doc_id: string;
@@ -553,7 +732,7 @@ export async function searchChunksByVector(
       hitsReturned: response.hits?.hits?.length || 0
     });
 
-  return response.hits.hits.map((hit: any) => ({
+  let results = response.hits.hits.map((hit: any) => ({
     chunk_id: hit._source.chunk_id,
     doc_id: hit._source.doc_id,
     tenant_id: hit._source.tenant_id,
@@ -574,6 +753,41 @@ export async function searchChunksByVector(
     score: hit._score,
     ...(options.includeMetadata && { metadata: hit._source })
   }));
+
+  // Apply document type filter post-search (since doc_type might not be in chunks index)
+  if (options.querySpec?.filters?.doc_types && options.querySpec.filters.doc_types.length > 0) {
+    const allowedDocTypes = options.querySpec.filters.doc_types.map(t => t.toLowerCase());
+    results = results.filter((result: any) => {
+      // Check if filename or text contains document type keywords
+      const fileName = (result.original_file_name || '').toLowerCase();
+      const text = (result.text || '').toLowerCase();
+      
+      return allowedDocTypes.some(docType => {
+        const keywords: Record<string, string[]> = {
+          'invoice': ['invoice', 'inv-', 'inv_'],
+          'shipping_document': ['shipping', 'shipment', 'delivery', 'packing list', 'bill of lading'],
+          'purchase_order': ['purchase order', 'po-', 'po_', 'p.o.'],
+          'receipt': ['receipt', 'rec-', 'rec_'],
+          'bill': ['bill', 'billing'],
+          'statement': ['statement', 'stmt'],
+          'report': ['report', 'rpt'],
+          'memo': ['memo', 'memorandum'],
+          'letter': ['letter'],
+          'email': ['email', 'e-mail'],
+          'contract': ['contract', 'agreement'],
+          'agreement': ['agreement', 'contract'],
+          'order': ['order', 'court order'],
+          'judgment': ['judgment', 'judgement'],
+          'case_law': ['case', 'law', 'legal'],
+        };
+        
+        const typeKeywords = keywords[docType] || [docType];
+        return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
+      });
+    });
+  }
+
+  return results;
   } catch (error: any) {
     const errorMsg = error.message || String(error);
     const errorDetails = {
@@ -634,6 +848,10 @@ export async function searchChunksByText(
       filters.push({ term: { "doc_id.keyword": docIdsToSearch[0] } });
     }
   }
+
+  // Add QuerySpec filters (date range, parties, etc.)
+  const querySpecFilters = buildQuerySpecFilters(options.querySpec);
+  filters.push(...querySpecFilters);
 
   // Use "should" instead of "must" so we can return all chunks even if query doesn't match
   // This ensures we get all attached documents' chunks regardless of search match
@@ -737,6 +955,42 @@ export async function searchChunksByText(
     });
   }
 
+  // Apply document type filter post-search (since doc_type might not be in chunks index)
+  if (options.querySpec?.filters?.doc_types && options.querySpec.filters.doc_types.length > 0) {
+    const allowedDocTypes = options.querySpec.filters.doc_types.map(t => t.toLowerCase());
+    results = results.filter((result: any) => {
+      // Check if filename or text contains document type keywords
+      const fileName = (result.original_file_name || '').toLowerCase();
+      const text = (result.text || '').toLowerCase();
+      
+      return allowedDocTypes.some(docType => {
+        const keywords: Record<string, string[]> = {
+          'invoice': ['invoice', 'inv-', 'inv_'],
+          'shipping_document': ['shipping', 'shipment', 'delivery', 'packing list', 'bill of lading'],
+          'purchase_order': ['purchase order', 'po-', 'po_', 'p.o.'],
+          'receipt': ['receipt', 'rec-', 'rec_'],
+          'bill': ['bill', 'billing'],
+          'statement': ['statement', 'stmt'],
+          'report': ['report', 'rpt'],
+          'memo': ['memo', 'memorandum'],
+          'letter': ['letter'],
+          'email': ['email', 'e-mail'],
+          'contract': ['contract', 'agreement'],
+          'agreement': ['agreement', 'contract'],
+          'order': ['order', 'court order'],
+          'judgment': ['judgment', 'judgement'],
+          'case_law': ['case', 'law', 'legal'],
+        };
+        
+        const typeKeywords = keywords[docType] || [docType];
+        return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
+      });
+    });
+  }
+
+  // Apply document date filtering post-search (using dates field)
+  results = filterByDocumentDates(results, options.querySpec?.date_range);
+
   return results;
 }
 
@@ -766,12 +1020,14 @@ export async function searchChunksHybrid(
       }
     }
 
+    // Add QuerySpec filters (date range, parties, etc.)
+    const querySpecFilters = buildQuerySpecFilters(options.querySpec);
+    filters.push(...querySpecFilters);
+
     const vectorClause = buildVectorClause(queryVector, options.size || 10);
-    const body = {
-      size: options.size || 10,
-      query: {
-        bool: {
-          should: [
+    
+    // Build should clauses
+    const shouldClauses: any[] = [
             vectorClause,
             {
               multi_match: {
@@ -781,7 +1037,28 @@ export async function searchChunksHybrid(
                 fuzziness: 'AUTO'
               }
             }
-          ],
+    ];
+    
+    // Add exact match boosting if exact matches are detected
+    try {
+      const { extractExactMatches, buildExactMatchBoosts } = await import('../utils/exactMatchDetection');
+      const exactMatches = extractExactMatches(queryText);
+      
+      if (exactMatches.length > 0) {
+        logger.info('🎯 Adding exact match boosts to hybrid search:', { exactMatches });
+        const exactMatchBoosts = buildExactMatchBoosts(exactMatches);
+        shouldClauses.push(...exactMatchBoosts);
+      }
+    } catch (error) {
+      logger.warn('Failed to add exact match boosts:', error);
+      // Continue without exact match boosts
+    }
+    
+    const body = {
+      size: options.size || 10,
+      query: {
+        bool: {
+          should: shouldClauses,
           filter: filters
         }
       },
@@ -853,6 +1130,39 @@ export async function searchChunksHybrid(
       const fileName = result.original_file_name.toLowerCase();
       const fileExtension = fileName.split('.').pop()?.toLowerCase();
       return fileExtension && allowedExtensions.includes(fileExtension);
+    });
+  }
+
+  // Apply document type filter post-search (since doc_type might not be in chunks index)
+  if (options.querySpec?.filters?.doc_types && options.querySpec.filters.doc_types.length > 0) {
+    const allowedDocTypes = options.querySpec.filters.doc_types.map(t => t.toLowerCase());
+    results = results.filter((result: any) => {
+      // Check if filename or text contains document type keywords
+      const fileName = (result.original_file_name || '').toLowerCase();
+      const text = (result.text || '').toLowerCase();
+      
+      return allowedDocTypes.some(docType => {
+        const keywords: Record<string, string[]> = {
+          'invoice': ['invoice', 'inv-', 'inv_'],
+          'shipping_document': ['shipping', 'shipment', 'delivery', 'packing list', 'bill of lading'],
+          'purchase_order': ['purchase order', 'po-', 'po_', 'p.o.'],
+          'receipt': ['receipt', 'rec-', 'rec_'],
+          'bill': ['bill', 'billing'],
+          'statement': ['statement', 'stmt'],
+          'report': ['report', 'rpt'],
+          'memo': ['memo', 'memorandum'],
+          'letter': ['letter'],
+          'email': ['email', 'e-mail'],
+          'contract': ['contract', 'agreement'],
+          'agreement': ['agreement', 'contract'],
+          'order': ['order', 'court order'],
+          'judgment': ['judgment', 'judgement'],
+          'case_law': ['case', 'law', 'legal'],
+        };
+        
+        const typeKeywords = keywords[docType] || [docType];
+        return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
+      });
     });
   }
 

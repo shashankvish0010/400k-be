@@ -136,7 +136,7 @@ class OpenAIAdapter implements AIProviderAdapter {
   constructor() {
     this.apiKey = process.env.OPENAI_API_KEY || '';
     this.baseUrl = process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
-    this.defaultModel = process.env.OPENAI_MODEL || 'gpt-4o-mini';
+    this.defaultModel = process.env.OPENAI_MODEL || 'gpt-5-latest';
   }
 
   async chat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
@@ -469,6 +469,7 @@ export interface RagContext {
 
 import { RAG_SYSTEM_PROMPT } from '../prompts/ragPrompts';
 import { SIMPLE_CHAT_SYSTEM_PROMPT } from '../prompts/chatPrompts';
+import { callWithRetry } from '../utils/llmClient';
 import logger from '../utils/logger';
 
 function buildRagMessages(
@@ -914,7 +915,7 @@ class AIService implements AIProviderAdapter {
 
     const resolvedLlmLimit = typeof searchOptions.llmLimit === 'number' && Number.isFinite(searchOptions.llmLimit) && searchOptions.llmLimit > 0
       ? Math.floor(searchOptions.llmLimit)
-      : 5;
+      : 20;
     const resolvedDisplayLimitCandidate = typeof searchOptions.displayLimit === 'number' && Number.isFinite(searchOptions.displayLimit) && searchOptions.displayLimit > 0
       ? Math.floor(searchOptions.displayLimit)
       : (typeof searchOptions.maxResults === 'number' && Number.isFinite(searchOptions.maxResults) && searchOptions.maxResults > 0
@@ -927,7 +928,19 @@ class AIService implements AIProviderAdapter {
     try {
       logger.info('🧠 Generating embedding for refined query...');
       // Generate embedding for the refined query (from QuerySpec if available)
-      const embedding = await this.embed(effectiveQuery);
+      const embeddingMaxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
+      const embeddingInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
+      
+      const embedding = await callWithRetry(
+        () => this.embed(effectiveQuery),
+        'embedding generation',
+        {
+          maxRetries: embeddingMaxRetries,
+          initialDelay: embeddingInitialDelay,
+          maxDelay: 5000,
+          backoffFactor: 2
+        }
+      );
       const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
       logger.info('✅ Embedding generated:', {
         vectorLength: queryVector.length,
@@ -939,6 +952,7 @@ class AIService implements AIProviderAdapter {
       logger.info('🔍 Proceeding with OpenSearch search (indices should already exist)');
 
       logger.info('🔍 Searching OpenSearch with type:', searchOptions.searchType || 'hybrid');
+      console.log(`🔍 OpenSearch Query: "${effectiveQuery}"`);
       logger.info('🔍 Search parameters:', {
         originalInput: userInput.substring(0, 100) + '...',
         effectiveQuery: effectiveQuery.substring(0, 100) + '...',
@@ -960,41 +974,71 @@ class AIService implements AIProviderAdapter {
         } : null,
       });
       
-      // Search based on type
+      // Search based on type (with retry logic)
+      const searchMaxRetries = parseInt(process.env.OPENSEARCH_MAX_RETRIES || '2', 10);
+      const searchInitialDelay = parseInt(process.env.OPENSEARCH_RETRY_INITIAL_DELAY || '2000', 10);
+      
       try {
         switch (searchOptions.searchType || 'hybrid') {
           case 'vector':
             logger.info('🔍 Executing vector search...');
-            searchResults = await searchChunksByVector(queryVector, {
-              size: searchLimit,
-              tenantId: searchOptions.tenantId,
-              docId: effectiveDocId, // Use effective docId from QuerySpec
-              minScore: searchOptions.minScore,
-              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
-            });
+            searchResults = await callWithRetry(
+              () => searchChunksByVector(queryVector, {
+                size: searchLimit,
+                tenantId: searchOptions.tenantId,
+                docId: effectiveDocId,
+                minScore: searchOptions.minScore,
+                querySpec: effectiveQuerySpec,
+              }),
+              'vector search',
+              {
+                maxRetries: searchMaxRetries,
+                initialDelay: searchInitialDelay,
+                maxDelay: 10000,
+                backoffFactor: 2
+              }
+            );
             logger.info('✅ Vector search completed, results:', searchResults.length);
             break;
           case 'text':
             logger.info('🔍 Executing text search...');
-            searchResults = await searchChunksByText(effectiveQuery, { // Use refined query
-              size: searchLimit,
-              tenantId: searchOptions.tenantId,
-              docId: effectiveDocId, // Use effective docId from QuerySpec
-              minScore: searchOptions.minScore,
-              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
-            });
+            searchResults = await callWithRetry(
+              () => searchChunksByText(effectiveQuery, {
+                size: searchLimit,
+                tenantId: searchOptions.tenantId,
+                docId: effectiveDocId,
+                minScore: searchOptions.minScore,
+                querySpec: effectiveQuerySpec,
+              }),
+              'text search',
+              {
+                maxRetries: searchMaxRetries,
+                initialDelay: searchInitialDelay,
+                maxDelay: 10000,
+                backoffFactor: 2
+              }
+            );
             logger.info('✅ Text search completed, results:', searchResults.length);
             break;
           case 'hybrid':
           default:
             logger.info('🔍 Executing hybrid search...');
-            searchResults = await searchChunksHybrid(queryVector, effectiveQuery, { // Use refined query
-              size: searchLimit,
-              tenantId: searchOptions.tenantId,
-              docId: effectiveDocId, // Use effective docId from QuerySpec
-              minScore: searchOptions.minScore,
-              querySpec: effectiveQuerySpec, // Pass QuerySpec to search functions
-            });
+            searchResults = await callWithRetry(
+              () => searchChunksHybrid(queryVector, effectiveQuery, {
+                size: searchLimit,
+                tenantId: searchOptions.tenantId,
+                docId: effectiveDocId,
+                minScore: searchOptions.minScore,
+                querySpec: effectiveQuerySpec,
+              }),
+              'hybrid search',
+              {
+                maxRetries: searchMaxRetries,
+                initialDelay: searchInitialDelay,
+                maxDelay: 10000,
+                backoffFactor: 2
+              }
+            );
             logger.info('✅ Hybrid search completed, results:', searchResults.length);
             break;
         }
@@ -1018,11 +1062,40 @@ class AIService implements AIProviderAdapter {
       });
 
       const llmResults = searchResults.slice(0, llmLimit);
-      const displayResults = searchResults.slice(0, displayLimit);
-
+      
+      // For sources: use all qualifying results (not limited by displayLimit)
+      // This ensures all documents that pass minScore are shown in frontend
+      const useDynamicLimit = (searchOptions as any).useDynamicLimit !== false; // Default to true
+      let displayResults: any[];
+      
+      if (useDynamicLimit) {
+        // Include all search results that pass minScore threshold
+        const qualifiedResults = searchOptions.minScore 
+          ? searchResults.filter(r => (r.score || 0) >= searchOptions.minScore!)
+          : searchResults;
+        
+        // Apply max limit as safety cap
+        const maxLimit = (searchOptions as any).maxDynamicLimit || displayLimit || 50;
+        displayResults = qualifiedResults.slice(0, maxLimit);
+        
+        logger.info('🎯 Dynamic limit for sources:', {
+          totalRetrieved: searchResults.length,
+          qualifiedByMinScore: qualifiedResults.length,
+          finalSourcesCount: displayResults.length,
+          minScore: searchOptions.minScore,
+          maxLimit
+        });
+      } else {
+        // Fallback to fixed displayLimit
+        displayResults = searchResults.slice(0, displayLimit);
+      }
+      
       // Persist results for downstream usage (LLM + UI)
       searchResultsForSources = [...displayResults];
       llmContextChunkIds = llmResults.map(result => result.chunk_id);
+      
+      // Log retrieval stats: OpenSearch results vs LLM input
+      console.log(`📊 RAG Stats: OpenSearch=${searchResults.length} chunks → LLM=${llmResults.length} chunks`);
 
       logger.info('🔢 Result limits applied:', {
         requestedSearchLimit: searchLimit,
@@ -1392,6 +1465,7 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
     });
 
     // Add source information to response with presigned URLs
+    const { generateSourceS3Url, sanitizeSourceText } = await import('../utils/sourceUtils');
     const sources = await Promise.all(sourcesToUse.map(async (result) => {
       // Log chunks that are missing S3 data
       if (!result.s3_url || !result.s3_key) {
@@ -1405,50 +1479,23 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
         });
       }
 
-      // Generate presigned S3 URL from doc_id if not present
-      let s3Url = result.s3_url;
-      let s3Key = result.s3_key;
-      
-      if (!s3Url && result.doc_id) {
-        // Only generate fallback S3 URL if doc_id looks like a proper S3 key (contains path separators)
-        // Don't generate URLs for plain UUIDs
-        if (result.doc_id.includes('/') || result.doc_id.includes('documents')) {
-          try {
-            const { getS3DownloadUrl } = await import('./s3Service');
-            s3Url = await getS3DownloadUrl(result.doc_id, 3600); // 1 hour expiry
-            s3Key = result.doc_id;
-            logger.info(`🔧 Generated presigned S3 URL for chunk ${result.chunk_id}:`, s3Url);
-          } catch (error) {
-            logger.warn(`⚠️ Failed to generate presigned URL for chunk ${result.chunk_id}:`, error);
-          }
-        } else {
-          logger.info(`⚠️ Skipping fallback S3 URL generation for chunk ${result.chunk_id} - doc_id appears to be a UUID: ${result.doc_id}`);
-        }
-      }
-      
-      // Extract original file name from s3_key if original_file_name is undefined
-      let originalFileName = result.original_file_name;
-      if (!originalFileName && s3Key) {
-        // Extract filename from s3_key (e.g., "documents/uuid-filename.docx" -> "filename.docx")
-        const pathParts = s3Key.split('/');
-        const filename = pathParts[pathParts.length - 1];
-        // Remove UUID prefix if present (e.g., "uuid-filename.docx" -> "filename.docx")
-        originalFileName = filename.replace(/^[a-f0-9-]+-/, '');
-      }
+      // Generate S3 URL, key, and filename using utility
+      const { s3Url, s3Key, originalFileName } = await generateSourceS3Url(
+        result.doc_id || '',
+        result.s3_key,
+        result.original_file_name,
+        result.chunk_id,
+        result.s3_url // Pass existing s3_url to preserve it
+      );
 
-      // Sanitize text to remove null bytes and other problematic characters for PostgreSQL JSONB
-      // PostgreSQL JSONB cannot contain null bytes (\u0000)
-      const sanitizedText = result.text
-        ? result.text.replace(/\u0000/g, '') // Remove null bytes
-          .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '') // Remove other control characters
-          .trim()
-        : '';
+      // Sanitize text using utility
+      const sanitizedText = sanitizeSourceText(result.text);
 
       return {
         chunk_id: result.chunk_id,
         doc_id: result.doc_id,
         original_file_name: originalFileName,
-        s3_url: s3Url,
+        s3_url: s3Url || result.s3_url, // Use generated URL or fallback to existing
         s3_key: s3Key,
         text: sanitizedText,
         score: result.score,
@@ -1578,36 +1625,23 @@ ${options.filterInstructions}\n` : ''}
         const ragDocs = options.ragContext.documents;
 
         // Build sources from RAG chunks
+        const { generateSourceS3Url, sanitizeSourceText } = await import('../utils/sourceUtils');
         sources = await Promise.all(ragChunks.map(async (chunk: any) => {
-          let s3Url = chunk.s3_url;
-          let s3Key = chunk.s3_key || chunk.doc_id;
-          
-          if (!s3Url && s3Key) {
-            try {
-              s3Url = await getS3DownloadUrl(s3Key, 3600);
-            } catch (error) {
-              logger.warn(`⚠️ Failed to generate S3 URL for chunk ${chunk.chunk_id}:`, error);
-            }
-          }
+          const { s3Url, s3Key, originalFileName } = await generateSourceS3Url(
+            chunk.doc_id || '',
+            chunk.s3_key || chunk.doc_id,
+            chunk.original_file_name,
+            chunk.chunk_id,
+            chunk.s3_url // Pass existing s3_url to preserve it
+          );
 
-          let originalFileName = chunk.original_file_name;
-          if (!originalFileName && s3Key) {
-            const pathParts = s3Key.split('/');
-            const filename = pathParts[pathParts.length - 1];
-            originalFileName = filename.replace(/^[a-f0-9-]+-/, '');
-          }
-
-          const sanitizedText = chunk.text
-            ? chunk.text.replace(/\u0000/g, '')
-              .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
-              .trim()
-            : '';
+          const sanitizedText = sanitizeSourceText(chunk.text);
 
           return {
             chunk_id: chunk.chunk_id,
             doc_id: chunk.doc_id,
             original_file_name: originalFileName,
-            s3_url: s3Url,
+            s3_url: s3Url || chunk.s3_url,
             s3_key: s3Key,
             text: sanitizedText,
             score: chunk.score || 1.0,
@@ -1632,17 +1666,14 @@ ${options.filterInstructions}\n` : ''}
           const bestScore = Math.max(...docChunks.map((c: any) => c.score || 0));
           const pageNumbers = [...new Set(docChunks.map((c: any) => c.page_number).filter((p: any) => p !== undefined))] as number[];
           
-          let s3Url = docChunks[0]?.s3_url;
-          let s3Key = docChunks[0]?.s3_key || docId;
-          
-          if (!s3Url && s3Key) {
-            try {
-              const { getS3DownloadUrl } = await import('./s3Service');
-              s3Url = await getS3DownloadUrl(s3Key, 3600);
-            } catch (error) {
-              logger.warn(`⚠️ Failed to generate S3 URL for doc ${docId}:`, error);
-            }
-          }
+          const { generateSourceS3Url } = await import('../utils/sourceUtils');
+          const { s3Url: generatedS3Url, s3Key: finalS3Key } = await generateSourceS3Url(
+            docId,
+            docChunks[0]?.s3_key || docId,
+            memDoc?.docName || docChunks[0]?.original_file_name
+          );
+          const s3Url = generatedS3Url || docChunks[0]?.s3_url;
+          const s3Key = finalS3Key;
 
           return {
             doc_id: docId,
@@ -1695,16 +1726,14 @@ ${options.filterInstructions}\n` : ''}
               const pageNumbers = [...new Set(docChunks.map(c => c.page_number).filter(p => p !== undefined))] as number[];
               
               // Get S3 URL
-              let s3Url = docChunks[0]?.s3_url;
-              let s3Key = docChunks[0]?.s3_key || memDoc.docId;
-              
-              if (!s3Url && s3Key) {
-                try {
-                  s3Url = await getS3DownloadUrl(s3Key, 3600);
-                } catch (error) {
-                  logger.warn(`⚠️ Failed to generate S3 URL for memory doc ${memDoc.docId}:`, error);
-                }
-              }
+              const { generateSourceS3Url } = await import('../utils/sourceUtils');
+              const { s3Url: generatedS3Url, s3Key: finalS3Key } = await generateSourceS3Url(
+                memDoc.docId,
+                docChunks[0]?.s3_key || memDoc.docId,
+                memDoc.docName
+              );
+              const s3Url = generatedS3Url || docChunks[0]?.s3_url;
+              const s3Key = finalS3Key;
 
               documentMatches.push({
                 doc_id: memDoc.docId,
@@ -1730,37 +1759,23 @@ ${options.filterInstructions}\n` : ''}
         }
 
         // Build sources from chunks
+        const { generateSourceS3Url, sanitizeSourceText } = await import('../utils/sourceUtils');
         sources = await Promise.all(allChunks.slice(0, 20).map(async (chunk) => {
-          let s3Url = chunk.s3_url;
-          let s3Key = chunk.s3_key || chunk.doc_id;
-          
-          if (!s3Url && s3Key) {
-            try {
-              const { getS3DownloadUrl } = await import('./s3Service');
-              s3Url = await getS3DownloadUrl(s3Key, 3600);
-            } catch (error) {
-              logger.warn(`⚠️ Failed to generate S3 URL for chunk ${chunk.chunk_id}:`, error);
-            }
-          }
+          const { s3Url, s3Key, originalFileName } = await generateSourceS3Url(
+            chunk.doc_id || '',
+            chunk.s3_key || chunk.doc_id,
+            chunk.original_file_name,
+            chunk.chunk_id,
+            chunk.s3_url // Pass existing s3_url to preserve it
+          );
 
-          let originalFileName = chunk.original_file_name;
-          if (!originalFileName && s3Key) {
-            const pathParts = s3Key.split('/');
-            const filename = pathParts[pathParts.length - 1];
-            originalFileName = filename.replace(/^[a-f0-9-]+-/, '');
-          }
-
-          const sanitizedText = chunk.text
-            ? chunk.text.replace(/\u0000/g, '')
-              .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
-              .trim()
-            : '';
+          const sanitizedText = sanitizeSourceText(chunk.text);
 
           return {
             chunk_id: chunk.chunk_id,
             doc_id: chunk.doc_id,
             original_file_name: originalFileName,
-            s3_url: s3Url,
+            s3_url: s3Url || chunk.s3_url,
             s3_key: s3Key,
             text: sanitizedText,
             score: chunk.score || 1.0,
@@ -1959,6 +1974,466 @@ When you have document context available:
     } catch (error: any) {
       logger.error('❌ Image analysis failed:', error);
       throw new Error(`Image analysis failed: ${error.message}`);
+    }
+  }
+
+  /**
+   * Enhanced RAG with task planning, contextual retrieval, and context window management
+   */
+  async chatWithEnhancedRAG(
+    userInput: string,
+    searchOptions: {
+      tenantId?: string;
+      docId?: string;
+      maxResults?: number;
+      minScore?: number;
+      searchType?: 'vector' | 'text' | 'hybrid';
+      displayLimit?: number;
+      llmLimit?: number;
+      querySpec?: import('../types/queryTransformation').QuerySpec;
+      conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
+      attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
+      taskPlan?: import('../types/taskPlanning').TaskPlan;
+      // Dynamic filtering options
+      rerankerMinScore?: number;  // Min reranker score threshold (default: 0.7)
+      useDynamicLimit?: boolean;  // Enable dynamic filtering (default: true)
+      maxDynamicLimit?: number;   // Max chunks even if all pass (default: 50)
+    } = {},
+    chatOptions?: ChatRequestOptions
+  ): Promise<ChatResponse> {
+    const startTime = Date.now();
+    let retrievalStart = Date.now();
+    let rerankingStart = 0;
+    let generationStart = 0;
+
+    try {
+      // Import new services
+      const { planTask } = await import('./taskPlanningService');
+      const { contextualRetrieve } = await import('./contextualRetrievalService');
+      const { multiQueryRetrieve } = await import('./multiQueryRagService');
+      const { recursiveRetrieve } = await import('./recursiveRagService');
+      const { rerankResults } = await import('./rerankingService');
+      const { selectChunksForLLM, handleLargeDocumentSet } = await import('../utils/contextWindowManager');
+      const { getCachedEmbedding, setCachedEmbedding } = await import('./ragCacheService');
+      const { calculateCostEstimate } = await import('./monitoringService');
+
+      // Get or create task plan
+      let taskPlan = searchOptions.taskPlan;
+      if (!taskPlan && searchOptions.querySpec) {
+        taskPlan = await planTask(
+          userInput,
+          searchOptions.querySpec,
+          searchOptions.conversationHistory ? {
+            recentMessages: searchOptions.conversationHistory
+          } : undefined
+        );
+      }
+
+      // Determine retrieval strategy from task plan
+      const strategy = taskPlan?.subTasks?.[0]?.searchStrategy || 'contextual';
+      const effectiveQuery = searchOptions.querySpec?.query_text || userInput;
+      
+      // Log the final query used for OpenSearch
+      console.log(`🔍 OpenSearch Query: "${effectiveQuery}"`);
+
+      // Check for exact match patterns - override strategy if detected
+      const { hasExactMatchPattern, isExactMatchQuery } = await import('../utils/exactMatchDetection');
+      const isExactMatch = isExactMatchQuery(effectiveQuery, searchOptions.querySpec) || hasExactMatchPattern(effectiveQuery);
+      
+      // Check cache for embedding
+      let queryVector: number[];
+      const cachedEmbedding = await getCachedEmbedding(effectiveQuery);
+      if (cachedEmbedding) {
+        queryVector = cachedEmbedding.vector;
+      } else {
+        // Use retry logic for embedding generation
+        const embeddingRetryMaxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
+        const embeddingRetryInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
+        
+        const embedding = await callWithRetry(
+          () => this.embed(effectiveQuery),
+          'embedding generation (enhanced RAG)',
+          {
+            maxRetries: embeddingRetryMaxRetries,
+            initialDelay: embeddingRetryInitialDelay,
+            maxDelay: 5000,
+            backoffFactor: 2
+          }
+        );
+        queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
+        await setCachedEmbedding(effectiveQuery, Array.isArray(embedding) ? embedding[0] : embedding);
+      }
+
+      // Perform retrieval based on strategy
+      let retrievalResult;
+      retrievalStart = Date.now();
+
+      // Override strategy for exact match queries - use simple hybrid search
+      if (isExactMatch) {
+        logger.info('🎯 Exact match query detected, using simple hybrid search with exact match boosting');
+        const { searchChunksHybrid } = await import('./searchService');
+        
+        retrievalResult = {
+          chunks: await searchChunksHybrid(queryVector, effectiveQuery, {
+            size: Math.max(searchOptions.maxResults || 50, 100),  // Get more results
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: searchOptions.minScore || 0.6,
+            querySpec: searchOptions.querySpec
+          }),
+          documents: [],
+          totalCount: 0,
+          searchTime: 0,
+          strategy: 'hybrid-exact',
+          metadata: {
+            exactMatchDetected: true
+          }
+        };
+      } else {
+        // Use planned strategy for non-exact queries
+        switch (strategy) {
+        case 'contextual':
+          // Detect relationship queries and retrieve more chunks
+          const { isRelationshipQuery: isRelationshipQueryForRetrieval } = await import('../utils/queryTypeDetection');
+          const isRelationship = isRelationshipQueryForRetrieval(effectiveQuery, searchOptions.querySpec);
+          
+          retrievalResult = await contextualRetrieve({
+            query: effectiveQuery,
+            querySpec: searchOptions.querySpec,
+            taskPlan: taskPlan,
+            strategy: 'contextual',
+            maxResults: isRelationship 
+              ? Math.max(searchOptions.maxResults || 100, 100)  // Get more for relationship queries
+              : (searchOptions.maxResults || 50),
+            rerank: true,
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: isRelationship 
+              ? (searchOptions.minScore || 0.3)  // Lower minScore for relationship queries
+              : searchOptions.minScore
+          });
+          break;
+
+        case 'multi-query':
+          retrievalResult = await multiQueryRetrieve(effectiveQuery, {
+            query: effectiveQuery,
+            taskPlan: taskPlan,
+            numVariations: 3,
+            maxResults: Math.max(searchOptions.maxResults || 50, 100),  // Get more results
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: searchOptions.minScore
+          });
+          break;
+
+        case 'recursive':
+          if (taskPlan) {
+            retrievalResult = await recursiveRetrieve(taskPlan, {
+              taskPlan: taskPlan,
+              tenantId: searchOptions.tenantId,
+              docId: searchOptions.docId,
+              maxResults: Math.max(searchOptions.maxResults || 50, 100),  // Get more results
+              minScore: searchOptions.minScore
+            });
+          } else {
+            // Fallback to contextual
+            retrievalResult = await contextualRetrieve({
+              query: effectiveQuery,
+              querySpec: searchOptions.querySpec,
+              strategy: 'contextual',
+              maxResults: Math.max(searchOptions.maxResults || 50, 100),  // Get more results
+              tenantId: searchOptions.tenantId,
+              docId: searchOptions.docId,
+              minScore: searchOptions.minScore
+            });
+          }
+          break;
+
+        default:
+          // Fallback to contextual
+          retrievalResult = await contextualRetrieve({
+            query: effectiveQuery,
+            querySpec: searchOptions.querySpec,
+            taskPlan: taskPlan,
+            strategy: 'contextual',
+            maxResults: Math.max(searchOptions.maxResults || 50, 100),  // Get more results
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: searchOptions.minScore
+          });
+        }
+      }
+
+      const retrievalLatency = Date.now() - retrievalStart;
+
+      // Rerank results if enabled (skip for exact match queries to preserve exact matches)
+      let finalChunks = retrievalResult.chunks;
+      if (retrievalResult.chunks.length > 0 && !isExactMatch) {
+        rerankingStart = Date.now();
+        
+        // Detect relationship/entity queries - use lower threshold
+        const { isRelationshipQuery } = await import('../utils/queryTypeDetection');
+        const isRelationship = isRelationshipQuery(effectiveQuery, searchOptions.querySpec);
+        
+        // Use adaptive threshold: lower for relationship queries, standard for others
+        // Controller passes 0.6, but we can go even lower for relationship queries
+        const baseRerankerMinScore = searchOptions.rerankerMinScore ?? 0.6;
+        const rerankerMinScore = isRelationship 
+          ? Math.min(baseRerankerMinScore, 0.4)  // Even lower threshold for relationship queries (0.4)
+          : baseRerankerMinScore;
+        
+        const useDynamicLimit = searchOptions.useDynamicLimit !== false; // Default to true
+        const maxDynamicLimit = searchOptions.maxDynamicLimit || searchOptions.llmLimit || 50;
+        
+        if (useDynamicLimit) {
+          // Rerank all chunks and filter by score threshold
+          finalChunks = await rerankResults(
+            effectiveQuery,
+            retrievalResult.chunks,
+            {
+              returnAll: true,
+              minScore: rerankerMinScore,
+              maxLimit: maxDynamicLimit
+            }
+          );
+          
+          // FALLBACK: If too few chunks passed threshold, include more
+          // For relationship queries, be more lenient
+          const minChunksThreshold = isRelationship ? 10 : 5;
+          if (finalChunks.length < minChunksThreshold && retrievalResult.chunks.length > 0) {
+            logger.warn('⚠️ Too few chunks passed reranker threshold, using fallback', {
+              qualifiedChunks: finalChunks.length,
+              minRequired: minChunksThreshold,
+              totalRetrieved: retrievalResult.chunks.length,
+              isRelationshipQuery: isRelationship
+            });
+            
+            // Include top chunks even if below threshold, but prioritize those that passed
+            const chunksNotIncluded = retrievalResult.chunks
+              .filter(c => !finalChunks.some(fc => fc.chunk_id === c.chunk_id));
+            
+            // Add top chunks that didn't pass threshold
+            const chunksToAdd = chunksNotIncluded.slice(0, Math.max(minChunksThreshold, maxDynamicLimit - finalChunks.length));
+            finalChunks = [...finalChunks, ...chunksToAdd];
+            
+            logger.info('🔄 Fallback applied:', {
+              originalQualified: finalChunks.length - chunksToAdd.length,
+              fallbackAdded: chunksToAdd.length,
+              finalCount: finalChunks.length,
+              avgScore: finalChunks.length > 0 
+                ? finalChunks.reduce((sum, c) => sum + (c.score || 0), 0) / finalChunks.length 
+                : 0
+            });
+          }
+          
+          logger.info('🎯 Dynamic filtering enabled:', {
+            isRelationshipQuery: isRelationship,
+            rerankerMinScore,
+            maxDynamicLimit,
+            qualifiedChunks: finalChunks.length,
+            totalRetrieved: retrievalResult.chunks.length
+          });
+        } else {
+          // Fallback to fixed limit
+          finalChunks = await rerankResults(
+            effectiveQuery,
+            retrievalResult.chunks,
+            searchOptions.llmLimit || 20
+          );
+        }
+        
+        const rerankingLatency = Date.now() - rerankingStart;
+        logger.info('✅ Reranking complete:', { 
+          latency: rerankingLatency, 
+          results: finalChunks.length,
+          method: useDynamicLimit ? 'dynamic' : 'fixed',
+          isRelationshipQuery: isRelationship
+        });
+      } else if (isExactMatch) {
+        logger.info('⏭️ Skipping reranking for exact match query to preserve exact matches');
+        // Still limit results - use default of 20 if not specified
+        finalChunks = retrievalResult.chunks.slice(0, searchOptions.llmLimit || 20);
+      }
+
+      // Apply context window management
+      const model = chatOptions?.model || process.env.OPENAI_MODEL || 'gpt-5-latest';
+      const { selectedChunks, truncated } = selectChunksForLLM(
+        finalChunks,
+        model,
+        userInput,
+        searchOptions.conversationHistory
+      );
+
+      // Log retrieval stats: OpenSearch results vs LLM input
+      console.log(`📊 RAG Stats: OpenSearch=${retrievalResult.chunks.length} chunks → LLM=${selectedChunks.length} chunks`);
+
+      if (truncated) {
+        logger.warn('⚠️ Context window truncated, using large document handling');
+        const largeDocResult = await handleLargeDocumentSet(finalChunks, model, userInput);
+        // Use summarized context
+        selectedChunks.length = 0;
+        selectedChunks.push({
+          chunk_id: 'summarized',
+          doc_id: 'multiple',
+          text: largeDocResult.context,
+          score: 0.8
+        } as any);
+      }
+
+      // Build RAG context
+      const retrievedContexts = selectedChunks.map((chunk, index) => ({
+        id: chunk.chunk_id || `chunk-${index}`,
+        text: chunk.text || '',
+        score: chunk.score,
+        metadata: {
+          doc_id: chunk.doc_id,
+          original_file_name: chunk.original_file_name,
+          page_number: chunk.page_number,
+          section_title: chunk.section_title
+        }
+      }));
+
+      const ragContext: RagContext = {
+        systemPrompt: RAG_SYSTEM_PROMPT,
+        retrievedContexts
+      };
+
+      // Generate response
+      generationStart = Date.now();
+      const response = await this.chatWithRag(
+        userInput,
+        ragContext,
+        chatOptions,
+        searchOptions.conversationHistory
+      );
+      const generationLatency = Date.now() - generationStart;
+      const totalLatency = Date.now() - startTime;
+
+      // Calculate metrics
+      const tokensUsed = response.usage?.totalTokens || 0;
+      const costEstimate = calculateCostEstimate(tokensUsed, model);
+      const retrievalQuality = finalChunks.length > 0
+        ? finalChunks.reduce((sum, c) => sum + (c.score || 0), 0) / finalChunks.length
+        : 0;
+
+      // Track metrics
+      const { trackRAGMetrics } = await import('./monitoringService');
+      await trackRAGMetrics({
+        queryLatency: totalLatency,
+        retrievalLatency,
+        rerankingLatency: rerankingStart > 0 ? Date.now() - rerankingStart : undefined,
+        generationLatency,
+        totalLatency,
+        tokensUsed,
+        costEstimate,
+        retrievalQuality,
+        strategy,
+        taskType: taskPlan?.taskType,
+        complexity: taskPlan?.estimatedComplexity
+      });
+
+      // Build document matches from finalChunks (not just retrievalResult.documents)
+      // This ensures all qualifying documents are included
+      const docMap = new Map<string, {
+        doc_id: string;
+        original_file_name: string;
+        s3_url?: string;
+        s3_key?: string;
+        bestScore: number;
+        totalMatches: number;
+        pageNumbers: Set<number>;
+        topSnippets: Array<{ chunk_id: string; text: string; score: number; page_number?: number }>;
+      }>();
+      
+      for (const chunk of finalChunks) {
+        const docId = chunk.doc_id || 'unknown';
+        const docName = chunk.original_file_name || docId;
+        const score = chunk.score || 0;
+        
+        if (!docMap.has(docId)) {
+          docMap.set(docId, {
+            doc_id: docId,
+            original_file_name: docName,
+            s3_url: chunk.s3_url,
+            s3_key: chunk.s3_key,
+            bestScore: score,
+            totalMatches: 0,
+            pageNumbers: new Set<number>(),
+            topSnippets: []
+          });
+        }
+        
+        const docEntry = docMap.get(docId)!;
+        docEntry.totalMatches += 1;
+        docEntry.bestScore = Math.max(docEntry.bestScore, score);
+        
+        // Always preserve s3_url and s3_key from chunks that have them
+        if (chunk.s3_url) {
+          docEntry.s3_url = chunk.s3_url;
+        }
+        
+        if (chunk.s3_key) {
+          docEntry.s3_key = chunk.s3_key;
+        }
+        
+        if (chunk.page_number !== undefined && chunk.page_number !== null) {
+          docEntry.pageNumbers.add(chunk.page_number);
+        }
+        
+        // Keep top 3 snippets per document
+        if (docEntry.topSnippets.length < 3 && chunk.text) {
+          docEntry.topSnippets.push({
+            chunk_id: chunk.chunk_id || '',
+            text: chunk.text.substring(0, 300),
+            score: score,
+            page_number: chunk.page_number
+          });
+        }
+      }
+      
+      const documentMatches: DocumentMatch[] = Array.from(docMap.values()).map(doc => ({
+        doc_id: doc.doc_id,
+        original_file_name: doc.original_file_name,
+        s3_url: doc.s3_url,
+        s3_key: doc.s3_key,
+        bestScore: doc.bestScore,
+        totalMatches: doc.totalMatches,
+        pageNumbers: Array.from(doc.pageNumbers).sort((a, b) => a - b),
+        topSnippets: doc.topSnippets
+      }));
+
+      // Build sources from ALL finalChunks (not just selectedChunks for LLM)
+      // This ensures all qualifying documents are shown in frontend
+      const sources = finalChunks.map(chunk => ({
+        chunk_id: chunk.chunk_id || '',
+        doc_id: chunk.doc_id || '',
+        original_file_name: chunk.original_file_name,
+        s3_url: chunk.s3_url,
+        s3_key: chunk.s3_key,
+        text: chunk.text || '',
+        score: chunk.score || 0,
+        page_number: chunk.page_number,
+        section_title: chunk.section_title,
+        clause_number: chunk.clause_number
+      }));
+      
+      logger.info('📊 Sources built for frontend:', {
+        totalSources: sources.length,
+        uniqueDocuments: documentMatches.length,
+        selectedForLLM: selectedChunks.length,
+        note: 'All qualifying chunks included in sources for frontend display'
+      });
+
+      return {
+        ...response,
+        sources,
+        documentMatches,
+        llmContextChunkIds: selectedChunks.map(c => c.chunk_id || '')
+      };
+    } catch (error) {
+      logger.error('❌ Enhanced RAG failed:', error);
+      // Fallback to standard RAG
+      return this.chatWithSearch(userInput, searchOptions, chatOptions, searchOptions.querySpec);
     }
   }
 

@@ -43,7 +43,14 @@ Analyze the user query and determine:
 ${memoryContext ? `## Current Conversation Memory:
 ${memoryContext}
 
-Use this memory to determine if the query can be answered from existing context.` : '## No conversation memory available - treat as new query.'}
+Use this memory to determine if the query can be answered from existing context.` : `## ⚠️ CRITICAL: No conversation memory available
+
+This is a NEW query with NO previous context. You MUST:
+- Set useMemory: false
+- Set needsExternalRAG: true for any document search queries
+- Only set useMemory: true if the query explicitly references previous conversation (which doesn't exist)
+
+DO NOT use memory if no memory context is provided above.`}
 
 ## Output Format:
 Return a JSON object with this structure:

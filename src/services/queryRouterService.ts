@@ -9,6 +9,9 @@ import { RoutingDecision } from '../types/ragTypes';
 import { MemoryContext } from '../types/ragTypes';
 import { getQueryRouterPrompt } from '../prompts/queryRouterPrompts';
 import { getRelevantMemory } from './memoryService';
+import { shouldUseMemory } from './smartMemoryRouter';
+import { hasValidMemory, formatMemoryContext } from '../utils/memoryRelevanceUtils';
+import { callWithRetry } from '../utils/llmClient';
 import logger from '../utils/logger';
 
 // Lazy import to avoid circular dependencies
@@ -41,24 +44,54 @@ export async function routeQuery(
   if (sessionId) {
     try {
       memoryContext = await getRelevantMemory(sessionId, query);
-      if (memoryContext) {
-        const docSummaries = memoryContext.documents.map(doc => 
-          `- ${doc.docName} (${doc.docId}): ${doc.summary.substring(0, 200)}`
-        ).join('\n');
-        
-        const recentQueries = memoryContext.queryHistory
-          ?.slice(-5)
-          .map(q => `Q: ${q.query}\nA: ${q.response.substring(0, 150)}...`)
-          .join('\n\n') || '';
-
-        memoryContextString = `Documents in memory (${memoryContext.documents.length}):
-${docSummaries}
-
-${recentQueries ? `Recent conversation:\n${recentQueries}` : ''}`;
+      if (hasValidMemory(memoryContext)) {
+        memoryContextString = formatMemoryContext(memoryContext);
       }
     } catch (error) {
       logger.warn('Failed to retrieve memory context:', error);
     }
+  }
+
+  // Smart memory routing: check if query should use memory before LLM call
+  // Use utility to check if memory is valid
+  if (hasValidMemory(memoryContext)) {
+    const memoryDecision = await shouldUseMemory(query, memoryContext, conversationHistory || []);
+    
+    // If heuristic check was confident, use it directly
+    if (memoryDecision.confidence >= 0.9) {
+      logger.info('✅ Smart memory routing decision (high confidence):', {
+        useMemory: memoryDecision.useMemory,
+        confidence: memoryDecision.confidence,
+        reasoning: memoryDecision.reasoning
+      });
+      
+      return {
+        needsExternalRAG: !memoryDecision.useMemory,
+        needsWebSearch: false,
+        useMemory: memoryDecision.useMemory,
+        confidence: memoryDecision.confidence,
+        reasoning: memoryDecision.reasoning,
+        memoryReferences: memoryDecision.useMemory && memoryContext 
+          ? memoryContext.documents.map(d => d.docId)
+          : []
+      };
+    }
+    
+    // If memory relevance is low (< 0.3), skip LLM call and go straight to RAG
+    if (memoryDecision.memoryRelevance !== undefined && memoryDecision.memoryRelevance < 0.3) {
+      logger.info('✅ Smart memory routing: low relevance, skipping to RAG');
+      return {
+        needsExternalRAG: true,
+        needsWebSearch: false,
+        useMemory: false,
+        confidence: 1 - memoryDecision.memoryRelevance,
+        reasoning: memoryDecision.reasoning,
+        memoryReferences: []
+      };
+    }
+  } else {
+    // ✅ FIX: If memory is empty, log it clearly
+    logger.info('ℹ️ No memory available or memory is empty - will route to RAG');
   }
 
   // Build conversation history context
@@ -75,25 +108,45 @@ ${recentQueries ? `Recent conversation:\n${recentQueries}` : ''}`;
     ? `${memoryContextString}\n\n${conversationContext}`
     : conversationContext || 'No previous context available.';
 
+  const hasMemory = hasValidMemory(memoryContext);
+
+  // ✅ FIX: If no memory, make it explicit in the prompt
+  const explicitMemoryStatus = hasValidMemory(memoryContext)
+    ? fullContext 
+    : '⚠️ CRITICAL: No conversation memory available - this is a NEW query. You MUST set useMemory: false and needsExternalRAG: true for document search queries.';
+
   // Get routing decision from LLM
   try {
     const service = await getAIService();
-    const systemPrompt = getQueryRouterPrompt(fullContext);
-    const userPrompt = `User Query: "${query}"\n\nAnalyze this query and determine the routing decision.`;
+    const systemPrompt = getQueryRouterPrompt(explicitMemoryStatus);
+    const userPrompt = `User Query: "${query}"\n\nAnalyze this query and determine the routing decision.${!hasValidMemory(memoryContext) ? '\n\n⚠️ REMINDER: No memory available - this query MUST use RAG if it asks for documents.' : ''}`;
 
     logger.debug('Calling LLM for routing decision...');
-    const response = await service.chat([
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userPrompt }
-    ], {
-      model: 'gpt-5-chat-latest',
-      temperature: 0.1, // Low temperature for consistent decisions
-    });
+    const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
+    const initialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '1000', 10);
+    
+    const response = await callWithRetry(
+      () => service.chat([
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt }
+      ], {
+        model: 'gpt-5-chat-latest',
+        temperature: 0.1, // Low temperature for consistent decisions
+      }),
+      'query routing',
+      {
+        maxRetries,
+        initialDelay,
+        maxDelay: 10000,
+        backoffFactor: 2
+      }
+    );
 
     // Parse JSON response
     let routingDecision: RoutingDecision;
     try {
-      const jsonMatch = response.text.match(/\{[\s\S]*\}/);
+      const responseText = (response as any).text || '';
+      const jsonMatch = responseText.match(/\{[\s\S]*\}/);
       if (jsonMatch) {
         const parsed = JSON.parse(jsonMatch[0]);
         routingDecision = {
@@ -110,7 +163,7 @@ ${recentQueries ? `Recent conversation:\n${recentQueries}` : ''}`;
       }
     } catch (parseError) {
       logger.error('Failed to parse routing decision:', parseError);
-      logger.error('Response text:', response.text);
+      logger.error('Response text:', (response as any).text);
       // Fallback: default routing decision
       routingDecision = {
         needsExternalRAG: true,
@@ -122,13 +175,23 @@ ${recentQueries ? `Recent conversation:\n${recentQueries}` : ''}`;
       };
     }
 
+    // ✅ FIX: Safety override - if memory is empty, force useMemory to false
+    if (!hasValidMemory(memoryContext) && routingDecision.useMemory) {
+      logger.warn('⚠️ LLM incorrectly returned useMemory: true when memory is empty. Overriding to false.');
+      routingDecision.useMemory = false;
+      routingDecision.needsExternalRAG = true; // Force RAG for document queries
+      routingDecision.reasoning = `Memory is empty. ${routingDecision.reasoning}`;
+      routingDecision.memoryReferences = [];
+    }
+
     logger.info('✅ Routing decision:', {
       needsRAG: routingDecision.needsExternalRAG,
       needsWeb: routingDecision.needsWebSearch,
       useMemory: routingDecision.useMemory,
       confidence: routingDecision.confidence,
       reasoning: routingDecision.reasoning,
-      memoryRefs: routingDecision.memoryReferences?.length || 0
+      memoryRefs: routingDecision.memoryReferences?.length || 0,
+      hasMemory: hasMemory // ✅ Log memory status
     });
 
     return routingDecision;

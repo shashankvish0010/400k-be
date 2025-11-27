@@ -16,6 +16,8 @@ import {
   addToQueryHistory,
   getDocumentsFromMemory 
 } from '../services/memoryService';
+import { sanitizeSourceText } from '../utils/sourceUtils';
+import { trackError } from '../services/monitoringService';
 import logger from '../utils/logger';
 
 /**
@@ -112,29 +114,57 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
     // Retrieve conversation context for query transformation
     const { conversationContext, conversationHistory } = await getConversationContext(sessionId, session);
 
-    // Step 1: Query Router - Determine processing path
-    const routingDecision = await routeQuery(message, sessionId, conversationHistory);
-    logger.info('🔀 Routing decision:', {
-      needsRAG: routingDecision.needsExternalRAG,
-      needsWeb: routingDecision.needsWebSearch,
-      useMemory: routingDecision.useMemory,
-      confidence: routingDecision.confidence,
-      reasoning: routingDecision.reasoning
-    });
-
-    // Transform query using Query Transformation Layer
-    const querySpec = await transformQuery(message, conversationContext);
+    // Check if unified query analysis is enabled (feature flag)
+    let useUnifiedAnalysis = process.env.USE_UNIFIED_QUERY_ANALYSIS === 'true';
     
-    // Add routing decision to QuerySpec
-    querySpec.routing_decision = {
-      needsRAG: routingDecision.needsExternalRAG,
-      needsWeb: routingDecision.needsWebSearch,
-      useMemory: routingDecision.useMemory,
-      confidence: routingDecision.confidence,
-      reasoning: routingDecision.reasoning
-    };
-    querySpec.memory_references = routingDecision.memoryReferences || [];
-    querySpec.filter_instructions = routingDecision.filterInstructions;
+    let routingDecision: any;
+    let querySpec: any;
+
+    if (useUnifiedAnalysis) {
+      // Use unified analysis (single LLM call for routing + transformation)
+      try {
+        const { unifiedQueryAnalysis } = await import('../services/unifiedQueryAnalysisService');
+        const unifiedResult = await unifiedQueryAnalysis(
+          message,
+          sessionId,
+          conversationContext,
+          conversationHistory
+        );
+        routingDecision = unifiedResult.routing;
+        querySpec = unifiedResult.querySpec;
+        logger.info('✅ Used unified query analysis (single LLM call)');
+      } catch (error) {
+        logger.warn('⚠️ Unified query analysis failed, falling back to separate calls:', error);
+        // Fallback to separate calls
+        useUnifiedAnalysis = false;
+      }
+    }
+
+    if (!useUnifiedAnalysis) {
+      // Step 1: Query Router - Determine processing path
+      routingDecision = await routeQuery(message, sessionId, conversationHistory);
+      logger.info('🔀 Routing decision:', {
+        needsRAG: routingDecision.needsExternalRAG,
+        needsWeb: routingDecision.needsWebSearch,
+        useMemory: routingDecision.useMemory,
+        confidence: routingDecision.confidence,
+        reasoning: routingDecision.reasoning
+      });
+
+      // Transform query using Query Transformation Layer
+      querySpec = await transformQuery(message, conversationContext);
+      
+      // Add routing decision to QuerySpec
+      querySpec.routing_decision = {
+        needsRAG: routingDecision.needsExternalRAG,
+        needsWeb: routingDecision.needsWebSearch,
+        useMemory: routingDecision.useMemory,
+        confidence: routingDecision.confidence,
+        reasoning: routingDecision.reasoning
+      };
+      querySpec.memory_references = routingDecision.memoryReferences || [];
+      querySpec.filter_instructions = routingDecision.filterInstructions;
+    }
 
     logger.debug('QuerySpec generated:', {
       intent: querySpec.intent,
@@ -283,8 +313,8 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
         };
       }
     } else if (routingDecision.needsExternalRAG) {
-      // Multi-Loop RAG Search
-      logger.info('Performing multi-loop RAG search');
+      // Enhanced RAG with Task Planning
+      logger.info('Performing enhanced RAG with task planning');
       usedRAG = true;
       
       // Determine if we should search in specific documents
@@ -296,13 +326,75 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
 
       const { llmLimit, displayLimit } = calculateSearchLimits(searchOptions);
 
-      // For "document" mode, use text-only search (no KNN/vector search) to avoid KNN errors
-      // For "all" mode, use hybrid search (vector + text)
+      // Step 1: Task Planning
+      const { planTask } = await import('../services/taskPlanningService');
+      const taskPlan = await planTask(message, querySpec, conversationContext);
+      logger.info('📋 Task plan created:', {
+        taskType: taskPlan.taskType,
+        subTasks: taskPlan.subTasks.length,
+        complexity: taskPlan.estimatedComplexity,
+        requiresAggregation: taskPlan.requiresAggregation
+      });
+
+      // Step 2: Use Enhanced RAG (with task planning, contextual retrieval, reranking)
+      try {
+        response = await aiService.chatWithEnhancedRAG(message, {
+          ...searchOptions,
+          tenantId: req.user?.tenantId,
+          docId: docIdFilter,
+          maxResults: displayLimit,
+          displayLimit,
+          llmLimit,
+          minScore: searchOptions.minScore ?? 0.6,
+          querySpec: updatedQuerySpec,
+          conversationHistory,
+          taskPlan,
+          // Dynamic filtering options (defaults enable dynamic filtering)
+          // Lower default threshold to catch more relevant chunks
+          rerankerMinScore: searchOptions.rerankerMinScore ?? 0.6,  // Lowered from 0.7
+          useDynamicLimit: searchOptions.useDynamicLimit !== false, // Default to true
+          maxDynamicLimit: searchOptions.maxDynamicLimit || Math.max(displayLimit, 30)  // Ensure at least 30
+        }, {
+          model: searchOptions.model || 'gpt-4o-mini',
+          ...searchOptions
+        });
+
+        // Step 3: Handle extraction and aggregation if needed
+        if (taskPlan.requiresAggregation && response.sources && response.sources.length > 0) {
+          const { extractStructuredData } = await import('../services/extractionService');
+          const { aggregateData } = await import('../services/aggregationService');
+          
+          // Extract amounts if task is aggregation
+          if (taskPlan.taskType === 'AGGREGATION') {
+            const extractionResult = await extractStructuredData({
+              query: message,
+              chunks: response.sources.map(s => ({
+                chunk_id: s.chunk_id,
+                doc_id: s.doc_id,
+                text: s.text,
+                score: s.score
+              })) as any[],
+              extractionType: 'amounts'
+            });
+
+            if (extractionResult.extractedData && Array.isArray(extractionResult.extractedData) && extractionResult.extractedData.length > 0) {
+              const aggregationResult = await aggregateData([extractionResult], 'sum');
+              
+              // Append aggregation result to response
+              response.text = `${response.text}\n\n**Total Amount: $${aggregationResult.result.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}**`;
+            }
+          }
+        }
+
+        retrievedDocIds = response.documentMatches?.map(d => d.doc_id || '').filter(Boolean) || [];
+      } catch (enhancedError) {
+        logger.warn('Enhanced RAG failed, falling back to multi-loop:', enhancedError);
+        
+        // Fallback to multi-loop search
       const effectiveSearchType = searchMode === 'document' 
-        ? 'text'  // Text-only search for document mode (no KNN)
-        : (searchOptions.searchType || 'hybrid');  // Hybrid search for all mode
+          ? 'text'
+          : (searchOptions.searchType || 'hybrid');
       
-      // Perform multi-loop search
       const multiLoopResults = await performMultiLoopSearch(refinedQuery, {
         tenantId: req.user?.tenantId,
         docId: docIdFilter,
@@ -315,7 +407,7 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
         similarMatchThreshold: 0.60
       });
 
-      logger.info('Multi-loop search results:', {
+        logger.info('Multi-loop search results (fallback):', {
         exact: multiLoopResults.exactMatches.length,
         related: multiLoopResults.relatedMatches.length,
         similar: multiLoopResults.similarDocuments.length,
@@ -368,7 +460,7 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
         uniqueDocuments: retrievedDocIds.length
       });
 
-      // Generate response with multi-loop results
+        // Generate response with multi-loop results (fallback)
       const ragSearchOptions = {
         ...searchOptions,
         maxResults: displayLimit,
@@ -469,56 +561,91 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
       response.multiLoopResults = multiLoopResults; // Add multi-loop categorization
       effectiveSearchOptions = ragSearchOptions;
       
-      logger.info('📊 Final response stats:', {
+        logger.info('📊 Final response stats (fallback):', {
         uniqueDocuments: response.documentMatches.length,
         uniqueSources: sources.length,
         exactMatches: multiLoopResults.exactMatches.length,
         relatedMatches: multiLoopResults.relatedMatches.length,
         similarDocuments: multiLoopResults.similarDocuments.length
       });
+      }
 
-      // Update memory with retrieved documents
-      if (sessionId && allResults.length > 0) {
-        for (const result of allResults.slice(0, 10)) { // Store top 10
-          const docId = result.doc_id;
-          if (!retrievedDocIds.includes(docId)) continue; // Avoid duplicates
+      // Update memory with retrieved documents (for both enhanced and fallback paths)
+      // This runs after both the successful Enhanced RAG path and the fallback path
+      if (sessionId && response.sources && response.sources.length > 0) {
+        logger.info('💾 Saving documents to memory:', {
+          sessionId,
+          sourcesCount: response.sources.length,
+          retrievedDocIdsCount: retrievedDocIds.length
+        });
+        
+        // Use a Set to track which documents we've already saved to avoid duplicates
+        const savedDocIds = new Set<string>();
+        
+        for (const source of response.sources.slice(0, 10)) {
+          const docId = source.doc_id;
+          if (!docId || savedDocIds.has(docId)) continue; // Skip if no docId or already saved
           
           try {
-            // Generate summary for document (simplified - could use LLM)
-            const summary = result.text.substring(0, 500) + (result.text.length > 500 ? '...' : '');
-            const keyFacts = extractKeyFacts(result.text);
+            const summary = source.text.substring(0, 500) + (source.text.length > 500 ? '...' : '');
+            const keyFacts = extractKeyFacts(source.text);
             
             await addDocumentToMemory(
               sessionId,
               docId,
-              result.original_file_name || 'Unknown',
+              source.original_file_name || 'Unknown',
               summary,
               keyFacts,
               refinedQuery,
               {
-                score: result.score,
-                page_number: result.page_number,
-                section_title: result.section_title
+                score: source.score,
+                page_number: source.page_number,
+                section_title: source.section_title
               }
             );
+            
+            savedDocIds.add(docId);
+            logger.debug('✅ Added document to memory:', { 
+              docId, 
+              docName: source.original_file_name,
+              totalSaved: savedDocIds.size
+            });
           } catch (error) {
-            logger.warn('Failed to add document to memory:', error);
+            const errorMessage = error instanceof Error ? error.message : String(error);
+            logger.warn('Failed to add document to memory:', {
+              docId,
+              error: errorMessage
+            });
+            
+            // Track error metrics
+            trackError({
+              operation: 'memory_operation',
+              errorType: 'non-retryable', // Memory errors are typically non-retryable
+              errorMessage,
+              timestamp: new Date(),
+              context: { docId, operation: 'addDocumentToMemory' }
+            });
           }
         }
+        
+        logger.info('💾 Memory save complete:', {
+          totalDocumentsSaved: savedDocIds.size,
+          sessionId
+        });
       }
       
       // Log query transformation with retrieval outcome
-      const topDocIds = sources.slice(0, 5).map(s => s.doc_id) || [];
-      const topDocNames = sources.slice(0, 5).map(s => s.original_file_name || 'Unknown') || [];
+      const topDocIds = (response.sources || []).slice(0, 5).map(s => s.doc_id).filter(Boolean) || [];
+      const topDocNames = (response.sources || []).slice(0, 5).map(s => s.original_file_name || 'Unknown') || [];
       
       logQueryTransformation({
         timestamp: new Date(),
         raw_query: message,
         conversation_context: conversationContext || {},
-        query_spec: updatedQuerySpec,
+        query_spec: querySpec,
         retrieval_outcome: {
-          results_count: sources.length,
-          top_score: sources[0]?.score,
+          results_count: (response.sources || []).length,
+          top_score: response.sources?.[0]?.score,
           top_doc_ids: topDocIds,
           top_doc_names: topDocNames,
         },
@@ -827,7 +954,7 @@ function determineDocumentFilter(
 function calculateSearchLimits(searchOptions: any): { llmLimit: number; displayLimit: number } {
   const resolvedLlmLimit = typeof searchOptions.llmLimit === 'number' && Number.isFinite(searchOptions.llmLimit) && searchOptions.llmLimit > 0
     ? Math.floor(searchOptions.llmLimit)
-    : 5;
+    : 20;
   const resolvedDisplayLimitCandidate = typeof searchOptions.displayLimit === 'number' && Number.isFinite(searchOptions.displayLimit) && searchOptions.displayLimit > 0
     ? Math.floor(searchOptions.displayLimit)
     : Math.max((typeof searchOptions.maxResults === 'number' && Number.isFinite(searchOptions.maxResults) && searchOptions.maxResults > 0
@@ -840,7 +967,7 @@ function calculateSearchLimits(searchOptions: any): { llmLimit: number; displayL
 }
 
 /**
- * Handle no context scenario by searching S3 for similar files
+ * Handle no context scenario - return simple message that nothing was found
  */
 async function handleNoContextScenario(
   message: string,
@@ -848,133 +975,34 @@ async function handleNoContextScenario(
   tenantId: string | undefined,
   response: any
 ): Promise<any> {
-      logger.warn('No RAG context found, searching S3 for similar files...');
+  logger.warn('No RAG context found - returning no results message');
   
-  // Extract filename-like keywords from query
-  const extractFilenameKeywords = (query: string): string[] => {
-    // Remove common question words and stop words
-    const stopWords = new Set(['what', 'where', 'when', 'who', 'why', 'how', 'is', 'are', 'was', 'were', 'the', 'a', 'an', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'about', 'this', 'that', 'these', 'those']);
-    
-    // Extract words that could be part of a filename
-    const words = query
-      .toLowerCase()
-      .replace(/[^\w\s-]/g, ' ') // Remove punctuation except hyphens
-      .split(/\s+/)
-      .filter(word => word.length > 2 && !stopWords.has(word));
-    
-    // Prioritize capitalized words and longer words (likely to be names/titles)
-    const capitalizedWords = query
-      .split(/\s+/)
-      .filter(word => /^[A-Z]/.test(word) && word.length > 2)
-      .map(word => word.toLowerCase().replace(/[^\w-]/g, ''));
-    
-    // Combine and deduplicate
-    const keywords = [...new Set([...capitalizedWords, ...words])];
-    
-    // Return top 3 most relevant keywords (longest first)
-    return keywords
-      .sort((a, b) => b.length - a.length)
-      .slice(0, 3);
-  };
-  
-  // Use query from function call if available, otherwise extract from message
-  const queryToSearch = functionCalled?.arguments?.query || message;
-  const filenameKeywords = extractFilenameKeywords(queryToSearch);
-        logger.debug(`Extracted filename keywords: ${filenameKeywords.join(', ')}`);
-  
-  if (functionCalled) {
-          logger.debug(`Function called: ${functionCalled.name}, reason: ${functionCalled.arguments?.reason}`);
-  }
-  
-  let similarFiles: any[] = [];
-  let pendingCount = 0;
-  let processingCount = 0;
-  
-  try {
-    // Search S3 for similar files - try each keyword until we find results
-    if (filenameKeywords.length > 0) {
-      const { searchFiles } = await import('../services/fileBrowserService');
-      
-      // Try each keyword until we find results
-      for (const keyword of filenameKeywords) {
-        const searchResults = await searchFiles(keyword, {}, 10, tenantId);
-        if (searchResults.results.length > 0) {
-          similarFiles = searchResults.results.map(file => ({
-            name: file.name,
-            objectKey: file.objectKey,
-            folderPath: file.folderPath,
-            size: file.size,
-            lastModified: file.lastModified,
-            contentType: file.contentType
-          }));
-                logger.info(`Found ${similarFiles.length} similar files in S3 using keyword: "${keyword}"`);
-          break; // Stop after finding results
+  // Generate a simple message using LLM if response is empty
+  if (!response.text || response.text.trim() === '') {
+    try {
+      const simpleResponse = await aiService.simpleChat(
+        `The user asked: "${message}". I searched the document database but found no relevant documents matching this query. Provide a helpful, polite response explaining that no documents were found matching their query.`,
+        {
+          tenantId,
+          model: 'gpt-5-chat-latest',
+          temperature: 0.7
         }
-      }
-      
-      if (similarFiles.length === 0) {
-              logger.debug(`No similar files found in S3 for any keywords: ${filenameKeywords.join(', ')}`);
-      }
-    }
-    
-    // Get pending/processing document counts
-    const { DocumentProcessingJob, ProcessingStatus } = await import('../Database/models/DocumentProcessingJob');
-    const jobRepo = AppDataSource.getRepository(DocumentProcessingJob);
-    
-    pendingCount = await jobRepo.count({ 
-      where: { 
-        status: ProcessingStatus.PENDING,
-        tenantId: tenantId || undefined
-      } 
-    });
-    
-    processingCount = await jobRepo.count({ 
-      where: { 
-        status: ProcessingStatus.PROCESSING,
-        tenantId: tenantId || undefined
-      } 
-    });
-    
-          logger.debug(`Pending: ${pendingCount}, Processing: ${processingCount}`);
-        } catch (error: any) {
-          logger.error('Error searching S3 or getting processing counts:', error);
-        }
-  
-  // Modify response to include processing message and similar files
-  const totalRemaining = pendingCount + processingCount;
-  let processingMessage = 'Note: This document is in the processing state. Once the document is finished processing, I can answer questions related to it.';
-  
-  if (totalRemaining > 0) {
-    processingMessage += ` To see the number of documents remaining, please visit the upload section.`;
-  }
-  
-  // Build similar files message
-  let similarFilesMessage = '';
-  if (similarFiles.length > 0) {
-    similarFilesMessage = `\n\nI found ${similarFiles.length} similar file${similarFiles.length > 1 ? 's' : ''} in your storage:\n`;
-    similarFiles.slice(0, 5).forEach((file, index) => {
-      similarFilesMessage += `${index + 1}. ${file.name}\n`;
-    });
-    if (similarFiles.length > 5) {
-      similarFilesMessage += `... and ${similarFiles.length - 5} more file${similarFiles.length - 5 > 1 ? 's' : ''}\n`;
+      );
+      response.text = simpleResponse.text;
+      response.model = simpleResponse.model;
+    } catch (error) {
+      logger.error('Failed to generate no-results message:', error);
+      // Fallback to simple static message
+      response.text = "I couldn't find any documents matching your query in the database. Please try rephrasing your question or check if the documents you're looking for have been uploaded and processed.";
     }
   }
-  
-  // Override the response text
-  response.text = `${processingMessage}${similarFilesMessage}`;
   
   // Clear sources and documentMatches since we have no matching documents
   response.sources = [];
   response.documentMatches = [];
   response.llmContextChunkIds = [];
-  
-  // Add similar files to response metadata
-  response.similarFiles = similarFiles;
-  response.processingInfo = {
-    pendingCount,
-    processingCount,
-    totalRemaining
-  };
+  response.similarFiles = [];
+  response.processingInfo = undefined;
 
   return response;
 }
@@ -1013,11 +1041,7 @@ function sanitizeSources(sources: any[] | undefined): any[] | undefined {
   if (!sources) return sources;
   return sources.map(source => ({
     ...source,
-    text: source.text
-      ? source.text.replace(/\u0000/g, '') // Remove null bytes
-        .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '') // Remove other control characters
-        .trim()
-      : ''
+    text: sanitizeSourceText(source.text)
   }));
 }
 
@@ -1030,11 +1054,7 @@ function sanitizeDocumentMatches(matches: any[] | undefined): any[] | undefined 
     ...match,
     topSnippets: match.topSnippets?.map((snippet: any) => ({
       ...snippet,
-      text: snippet.text
-        ? snippet.text.replace(/\u0000/g, '')
-          .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
-          .trim()
-        : ''
+      text: sanitizeSourceText(snippet.text)
     }))
   }));
 }

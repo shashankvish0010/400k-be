@@ -92,11 +92,36 @@ export async function addDocumentToMemory(
 
 /**
  * Get relevant memory for a query
+ * Uses relevance scoring if enabled via USE_MEMORY_RELEVANCE_SCORING feature flag
  */
 export async function getRelevantMemory(
   sessionId: string,
   query: string
 ): Promise<MemoryContext | null> {
+  // Check if relevance scoring is enabled
+  const useRelevanceScoring = process.env.USE_MEMORY_RELEVANCE_SCORING === 'true';
+  
+  if (useRelevanceScoring) {
+    try {
+      const { getRelevantMemoryWithScoring } = await import('./memoryRelevanceService');
+      const maxDocuments = parseInt(process.env.MAX_MEMORY_DOCUMENTS || '20', 10);
+      const relevanceThreshold = parseFloat(process.env.MEMORY_RELEVANCE_THRESHOLD || '0.3');
+      const maxTokens = 4000; // Reserve tokens for memory context
+      
+      return await getRelevantMemoryWithScoring(
+        sessionId,
+        query,
+        maxDocuments,
+        relevanceThreshold,
+        maxTokens
+      );
+    } catch (error) {
+      logger.warn('Memory relevance scoring failed, falling back to basic retrieval:', error);
+      // Fall through to basic retrieval
+    }
+  }
+
+  // Basic retrieval (no scoring)
   const memory = await getOrCreateMemory(sessionId);
 
   if (!memory.documents || memory.documents.length === 0) {

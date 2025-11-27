@@ -162,10 +162,12 @@ Analyze this query and extract the structured information.`;
     if (docRefs.length > 0) {
       querySpec.doc_refs = docRefs;
     }
-    if (llmResult.date_range && (llmResult.date_range.from_year || llmResult.date_range.to_year)) {
+    if (llmResult.date_range && (llmResult.date_range.from_year || llmResult.date_range.to_year || llmResult.date_range.from_date || llmResult.date_range.to_date)) {
       querySpec.date_range = {
         from_year: llmResult.date_range.from_year,
         to_year: llmResult.date_range.to_year,
+        from_date: llmResult.date_range.from_date,
+        to_date: llmResult.date_range.to_date,
       };
     }
     if (llmResult.filters) {
