@@ -18,7 +18,7 @@ const router = Router();
 // Apply auth middleware to all routes
 router.use(authenticateToken);
 
-// Get all chat sessions for a user
+// Get all chat sessions for a user with pagination
 router.get('/sessions', async (req: AuthenticatedRequest, res: Response) => {
   try {
     const userId = req.user?.userId || req.user?.id;
@@ -26,19 +26,54 @@ router.get('/sessions', async (req: AuthenticatedRequest, res: Response) => {
       return res.status(401).json({ success: false, message: 'User not authenticated' });
     }
 
+    // Pagination parameters
+    const page = Math.max(1, parseInt(req.query.page as string) || 1);
+    const limit = Math.max(1, parseInt(req.query.limit as string) || 10); // Default 10 per page
+    const maxTotalSessions = 50; // Total limit of 50 chats per user
+    const skip = (page - 1) * limit;
+
     const sessionRepo = AppDataSource.getRepository(ChatSession);
+    
+    // Get total count (we'll cap it at 50 for display purposes)
+    const [, totalCount] = await sessionRepo.findAndCount({
+      where: { 
+        user: { id: userId },
+        status: 'active'
+      }
+    });
+
+    // Calculate effective total (capped at 50)
+    const total = Math.min(totalCount, maxTotalSessions);
+    
+    // Ensure we don't skip beyond the max total
+    const effectiveSkip = Math.min(skip, maxTotalSessions);
+    const effectiveTake = Math.min(limit, maxTotalSessions - effectiveSkip);
+
+    // Get paginated sessions using database-level pagination
     const sessions = await sessionRepo.find({
       where: { 
         user: { id: userId },
         status: 'active'
       },
       order: { lastMessageAt: 'DESC' },
-      take: 20 // Limit to 20 most recent sessions
+      take: effectiveTake,
+      skip: effectiveSkip
     });
+
+    const totalPages = Math.ceil(total / limit);
+    const hasMore = page < totalPages;
 
     return res.json({
       success: true,
-      data: sessions
+      data: sessions,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore,
+        hasPrevious: page > 1
+      }
     });
   } catch (error: any) {
     logger.error('Error fetching chat sessions:', error);
