@@ -9,6 +9,7 @@
 
 import { SearchResult } from '../services/searchService';
 import { RAG_SYSTEM_PROMPT } from '../prompts/ragPrompts';
+import { AnswerTypeCategory } from '../types/retrievalStrategies';
 import logger from './logger';
 
 // Lazy import to avoid circular dependencies
@@ -24,6 +25,7 @@ async function getAIService() {
  * Maximum context tokens for different models
  */
 const MAX_CONTEXT_TOKENS: Record<string, number> = {
+  'gpt-5.1': 128000,
   'gpt-5-latest': 128000,
   'gpt-4o': 128000,
   'gpt-4o-mini': 128000,
@@ -34,6 +36,11 @@ const MAX_CONTEXT_TOKENS: Record<string, number> = {
   'claude-3-sonnet': 200000,
   'claude-3-haiku': 200000,
   'claude-3-5-sonnet': 200000,
+  // Gemini models
+  'gemini-3-pro-preview': 2000000,  // 2M tokens (Gemini 3 Pro)
+  'gemini-2.0-flash-exp': 1000000,  // 1M tokens
+  'gemini-1.5-pro': 2000000,         // 2M tokens
+  'gemini-1.5-flash': 1000000,       // 1M tokens
 };
 
 /**
@@ -50,9 +57,18 @@ const RESERVE_TOKENS = {
  * Calculate available tokens for RAG context
  */
 export function calculateAvailableTokens(model: string): number {
-  const maxTokens = MAX_CONTEXT_TOKENS[model] || MAX_CONTEXT_TOKENS['gpt-5-latest'];
+  const maxTokens = MAX_CONTEXT_TOKENS[model] || MAX_CONTEXT_TOKENS['gpt-5.1'];
   const reserved = Object.values(RESERVE_TOKENS).reduce((a, b) => a + b, 0);
   return maxTokens - reserved;
+}
+
+/**
+ * Get Gemini-specific reserved tokens
+ * Gemini models have different overhead for system prompts and response buffers
+ */
+export function getGeminiReservedTokens(): number {
+  // Gemini reserves: system instruction, response buffer, safety margin
+  return 5000; // Conservative estimate for Gemini overhead
 }
 
 /**
@@ -103,14 +119,13 @@ function buildChunkText(chunk: SearchResult): string {
 
 /**
  * Build context block from chunks
+ * Note: No internal citation numbers - only real document metadata (page numbers, sections, etc.)
  */
 function buildContextBlock(chunks: SearchResult[]): string {
   return chunks
-    .map((chunk, index) => {
-      const chunkText = buildChunkText(chunk);
-      const score = chunk.score !== undefined ? ` score=${chunk.score.toFixed(2)}` : '';
-      const docId = chunk.doc_id ? ` doc_id=${chunk.doc_id}` : '';
-      return `[#${index + 1}${score}${docId}]\n${chunkText}`;
+    .map((chunk) => {
+      // buildChunkText already includes document metadata (name, page, section, clause)
+      return buildChunkText(chunk);
     })
     .join('\n\n');
 }
@@ -242,7 +257,259 @@ async function summarizeChunks(
 }
 
 /**
+ * Get answer types for chunks (if available from diversity analysis)
+ */
+function getChunkAnswerTypes(
+  chunk: SearchResult,
+  answerTypeMap?: Map<string, AnswerTypeCategory[]>
+): AnswerTypeCategory[] {
+  if (!answerTypeMap || !chunk.doc_id) return [];
+  return answerTypeMap.get(chunk.doc_id) || [];
+}
+
+/**
+ * Select chunks with hybrid approach ensuring answer type diversity
+ * Industry-standard approach: Top chunks full + summarize remaining
+ */
+export async function selectChunksWithHybridApproach(
+  chunks: SearchResult[],
+  model: string,
+  userQuery: string,
+  answerTypeMap?: Map<string, AnswerTypeCategory[]>, // doc_id -> answer types
+  conversationHistory?: Array<{ type: string; content: string }>,
+  threshold: number = 20 // Use hybrid when chunks > threshold
+): Promise<{
+  context: string;
+  method: 'full' | 'hybrid' | 'summarized';
+  selectedChunks: SearchResult[];
+  summarizedChunks: SearchResult[];
+  answerTypeCoverage: Map<AnswerTypeCategory, boolean>;
+}> {
+  const availableTokens = calculateAvailableTokens(model);
+  
+  // Count tokens for non-chunk content
+  const systemTokens = countTokens(RAG_SYSTEM_PROMPT);
+  const queryTokens = countTokens(userQuery);
+  const historyTokens = conversationHistory 
+    ? conversationHistory.reduce((sum, msg) => sum + countTokens(msg.content), 0)
+    : 0;
+  
+  const usedTokens = systemTokens + queryTokens + historyTokens;
+  const chunkTokensAvailable = availableTokens - usedTokens - 500; // Safety margin
+
+  // Check how many chunks fit in context window
+  const { selectedChunks: allChunksFit, truncated } = selectChunksForLLM(
+    chunks,
+    model,
+    userQuery,
+    conversationHistory
+  );
+
+  // Use hybrid approach when chunks > threshold or multiple answer types detected
+  const uniqueAnswerTypes = answerTypeMap 
+    ? new Set(Array.from(answerTypeMap.values()).flat())
+    : new Set<AnswerTypeCategory>();
+  const hasMultipleAnswerTypes = uniqueAnswerTypes.size > 1;
+  
+  // CRITICAL: ALWAYS use hybrid if we have more chunks than threshold
+  // This ensures we never lose information from chunks beyond the top N
+  // Even if chunks fit in tokens, we want to summarize lower-scoring ones for comprehensive answers
+  const shouldUseHybrid = chunks.length > threshold || hasMultipleAnswerTypes;
+
+  // Only use full context if ALL chunks fit AND we're below threshold AND no multiple answer types
+  if (!shouldUseHybrid && !truncated && allChunksFit.length === chunks.length) {
+    logger.info('✅ All chunks fit in context window and below threshold, using full context');
+    const answerTypeCoverage = new Map<AnswerTypeCategory, boolean>();
+    if (answerTypeMap) {
+      for (const [docId, types] of answerTypeMap.entries()) {
+        types.forEach(type => answerTypeCoverage.set(type, true));
+      }
+    }
+    return {
+      context: buildContextBlock(allChunksFit),
+      method: 'full',
+      selectedChunks: allChunksFit,
+      summarizedChunks: [],
+      answerTypeCoverage
+    };
+  }
+
+  if (!shouldUseHybrid && !truncated) {
+    // Simple case: just use selected chunks (only when chunks <= threshold AND all fit)
+    logger.info('✅ Using simple selection - all chunks fit and below threshold');
+    const answerTypeCoverage = new Map<AnswerTypeCategory, boolean>();
+    if (answerTypeMap) {
+      for (const chunk of allChunksFit) {
+        const types = getChunkAnswerTypes(chunk, answerTypeMap);
+        types.forEach(type => answerTypeCoverage.set(type, true));
+      }
+    }
+    return {
+      context: buildContextBlock(allChunksFit),
+      method: 'full',
+      selectedChunks: allChunksFit,
+      summarizedChunks: [],
+      answerTypeCoverage
+    };
+  }
+
+  logger.info('📦 Using hybrid approach: top chunks full + summarized rest', {
+    totalChunks: chunks.length,
+    threshold,
+    hasMultipleAnswerTypes,
+    uniqueAnswerTypes: Array.from(uniqueAnswerTypes),
+    truncated
+  });
+
+  // Phase 1: Ensure at least one chunk from each answer type
+  const selectedChunks: SearchResult[] = [];
+  const selectedDocIds = new Set<string>();
+  const answerTypeCoverage = new Map<AnswerTypeCategory, boolean>();
+  let totalChunkTokens = 0;
+
+  if (hasMultipleAnswerTypes && answerTypeMap) {
+    // Group chunks by answer type
+    const chunksByAnswerType = new Map<AnswerTypeCategory, SearchResult[]>();
+    for (const chunk of chunks) {
+      const types = getChunkAnswerTypes(chunk, answerTypeMap);
+      for (const type of types) {
+        if (!chunksByAnswerType.has(type)) {
+          chunksByAnswerType.set(type, []);
+        }
+        chunksByAnswerType.get(type)!.push(chunk);
+      }
+    }
+
+    // Select top chunk from each answer type
+    for (const [answerType, typeChunks] of chunksByAnswerType.entries()) {
+      if (answerTypeCoverage.has(answerType)) continue; // Already covered
+      
+      // Sort by score and select top chunk
+      const sortedChunks = typeChunks.sort((a, b) => (b.score || 0) - (a.score || 0));
+      const topChunk = sortedChunks[0];
+      
+      if (topChunk && !selectedDocIds.has(topChunk.doc_id || '')) {
+        const chunkText = buildChunkText(topChunk);
+        const chunkTokens = countTokens(chunkText);
+        
+        if (totalChunkTokens + chunkTokens <= chunkTokensAvailable) {
+          selectedChunks.push(topChunk);
+          selectedDocIds.add(topChunk.doc_id || '');
+          answerTypeCoverage.set(answerType, true);
+          totalChunkTokens += chunkTokens;
+          
+          logger.debug('✅ Selected chunk for answer type:', {
+            answerType,
+            docId: topChunk.doc_id,
+            docName: topChunk.original_file_name,
+            chunkScore: topChunk.score
+          });
+        }
+      }
+    }
+  }
+
+  // Phase 2: Fill remaining slots with highest scoring chunks
+  const remainingChunks = chunks
+    .filter(c => !selectedChunks.some(sc => sc.chunk_id === c.chunk_id))
+    .sort((a, b) => (b.score || 0) - (a.score || 0));
+
+  for (const chunk of remainingChunks) {
+    const chunkText = buildChunkText(chunk);
+    const chunkTokens = countTokens(chunkText);
+    
+    if (totalChunkTokens + chunkTokens <= chunkTokensAvailable) {
+      selectedChunks.push(chunk);
+      totalChunkTokens += chunkTokens;
+      
+      // Track answer types
+      const types = getChunkAnswerTypes(chunk, answerTypeMap);
+      types.forEach(type => answerTypeCoverage.set(type, true));
+    } else {
+      break; // Can't fit more
+    }
+  }
+
+  // Phase 3: Summarize remaining chunks grouped by answer type
+  const chunksToSummarize = chunks.filter(c => 
+    !selectedChunks.some(sc => sc.chunk_id === c.chunk_id)
+  );
+
+  let summaryContext = '';
+  if (chunksToSummarize.length > 0) {
+    logger.info('📝 Summarizing remaining chunks:', {
+      chunksToSummarize: chunksToSummarize.length,
+      selectedChunks: selectedChunks.length
+    });
+
+    if (hasMultipleAnswerTypes && answerTypeMap) {
+      // Group by answer type for better summaries
+      const summarizeByAnswerType = new Map<AnswerTypeCategory, SearchResult[]>();
+      for (const chunk of chunksToSummarize) {
+        const types = getChunkAnswerTypes(chunk, answerTypeMap);
+        if (types.length === 0) {
+          // Chunks without answer types go to a general category
+          const generalType: AnswerTypeCategory = 'general_information';
+          if (!summarizeByAnswerType.has(generalType)) {
+            summarizeByAnswerType.set(generalType, []);
+          }
+          summarizeByAnswerType.get(generalType)!.push(chunk);
+        } else {
+          // Add to first answer type (chunks can have multiple types)
+          const primaryType = types[0];
+          if (!summarizeByAnswerType.has(primaryType)) {
+            summarizeByAnswerType.set(primaryType, []);
+          }
+          summarizeByAnswerType.get(primaryType)!.push(chunk);
+        }
+      }
+
+      // Summarize each answer type group
+      const summarySections: string[] = [];
+      for (const [answerType, typeChunks] of summarizeByAnswerType.entries()) {
+        if (typeChunks.length === 0) continue;
+        
+        const typeSummary = await summarizeChunks(typeChunks, userQuery);
+        const typeLabel = answerType.replace(/_/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+        summarySections.push(`## ${typeLabel} Summary (${typeChunks.length} additional documents)\n${typeSummary}`);
+        
+        // Mark answer type as covered
+        answerTypeCoverage.set(answerType, true);
+      }
+
+      summaryContext = '\n\n' + summarySections.join('\n\n---\n\n');
+    } else {
+      // Simple summarization when no answer types
+      const summary = await summarizeChunks(chunksToSummarize, userQuery);
+      summaryContext = `\n\n## Additional Documents Summary (${chunksToSummarize.length} more documents):\n${summary}`;
+    }
+  }
+
+  const fullContext = buildContextBlock(selectedChunks);
+  const finalContext = fullContext + summaryContext;
+
+  logger.info('✅ Hybrid approach complete:', {
+    selectedChunks: selectedChunks.length,
+    summarizedChunks: chunksToSummarize.length,
+    answerTypeCoverage: Array.from(answerTypeCoverage.entries()).map(([type, covered]) => ({
+      type,
+      covered
+    })),
+    totalTokens: totalChunkTokens + countTokens(summaryContext)
+  });
+
+  return {
+    context: finalContext,
+    method: chunksToSummarize.length > 0 ? 'hybrid' : 'full',
+    selectedChunks,
+    summarizedChunks: chunksToSummarize,
+    answerTypeCoverage
+  };
+}
+
+/**
  * Handle very large document sets with summarization
+ * @deprecated Use selectChunksWithHybridApproach instead
  */
 export async function handleLargeDocumentSet(
   chunks: SearchResult[],
@@ -252,47 +519,18 @@ export async function handleLargeDocumentSet(
   context: string;
   method: 'full' | 'summarized' | 'hybrid';
 }> {
-  const availableTokens = calculateAvailableTokens(model);
-  const { selectedChunks, totalTokens, truncated } = selectChunksForLLM(
+  const result = await selectChunksWithHybridApproach(
     chunks,
     model,
-    userQuery
+    userQuery,
+    undefined, // No answer type map
+    undefined, // No conversation history
+    50 // Threshold
   );
 
-  // If all chunks fit, use full context
-  if (!truncated && selectedChunks.length === chunks.length) {
-    return {
-      context: buildContextBlock(selectedChunks),
-      method: 'full'
-    };
-  }
-
-  // If too many chunks, use hybrid approach
-  if (chunks.length > 50) {
-    logger.info('📦 Using hybrid approach: top chunks + summarized rest');
-    
-    // Strategy: Top 20 chunks full + summarize rest
-    const topChunks = chunks.slice(0, 20);
-    const remainingChunks = chunks.slice(20);
-    
-    // Summarize remaining chunks
-    const summary = await summarizeChunks(remainingChunks, userQuery);
-    
-    const fullContext = buildContextBlock(topChunks);
-    const summaryContext = `\n\n## Additional Documents Summary (${remainingChunks.length} more documents):\n${summary}`;
-    
-    return {
-      context: fullContext + summaryContext,
-      method: 'hybrid'
-    };
-  }
-
-  // If chunks are just too long, summarize all
-  logger.info('📦 Using summarized approach: all chunks summarized');
-  const summary = await summarizeChunks(chunks, userQuery);
   return {
-    context: `## Document Summaries (${chunks.length} documents):\n${summary}`,
-    method: 'summarized'
+    context: result.context,
+    method: result.method
   };
 }
 

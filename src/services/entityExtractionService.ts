@@ -11,7 +11,7 @@
  */
 
 import aiService from './aiService';
-
+import { getDefaultModel } from '../utils/modelUtils';
 import { ENTITY_EXTRACTION_SYSTEM_PROMPT, getEntityExtractionUserPrompt } from '../prompts/entityExtractionPrompts';
 import logger from '../utils/logger';
 
@@ -52,7 +52,7 @@ export async function extractEntitiesFromText(text: string): Promise<ExtractedEn
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt }
     ], {
-      model: 'gpt-4o-mini', // Fast model for entity extraction
+      model: getDefaultModel(), // Use default model based on AI_TYPE
       temperature: 0.1,     // Low temperature for consistent extraction
     });
 

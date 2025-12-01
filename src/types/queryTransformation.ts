@@ -48,6 +48,12 @@ export interface QuerySpec {
   };
   memory_references?: string[]; // Document IDs from previous searches
   filter_instructions?: string; // For follow-up queries (e.g., "filter court orders")
+  // Task planning fields
+  taskType?: import('./taskPlanning').TaskType; // Task type classification
+  retrievalStrategy?: import('./taskPlanning').RetrievalStrategy; // Selected retrieval strategy
+  followupOn?: string; // Reference to previous query ID/spec
+  mustHaveEntities?: string[]; // For relationship queries (entity co-occurrence)
+  activeTask?: import('./taskPlanning').TaskPlan; // Current active task for stateful refinements
 }
 
 export interface ConversationContext {

@@ -49,8 +49,8 @@ SQS_REGION=us-east-1
 
 ### AI Service Configuration
 ```env
-# AI Provider (openai or anthropic)
-AI_PROVIDER=openai
+# AI Provider Type (gpt or gemini) - determines which client to use for chat/response generation
+AI_TYPE=gpt
 
 # OpenAI Configuration
 OPENAI_API_KEY=your_openai_api_key
@@ -62,6 +62,15 @@ OPENAI_EMBEDDING_MODEL=text-embedding-3-small
 ANTHROPIC_API_KEY=your_anthropic_api_key
 ANTHROPIC_BASE_URL=https://api.anthropic.com/v1
 ANTHROPIC_MODEL=claude-3-haiku-20240307
+
+# Gemini Configuration
+GEMINI_API_KEY=your_gemini_api_key
+GEMINI_MODEL=gemini-3-pro-preview
+GEMINI_REQUEST_TIMEOUT=150000  # Request timeout in milliseconds (default: 150000 = 2.5 minutes)
+
+# ACE Strategy Configuration
+# ACE Strategy is automatically used as fallback when task-based RAG finds no context or low quality results
+# No configuration needed - always enabled as fallback strategy
 ```
 
 ### OpenSearch Configuration
@@ -140,7 +149,7 @@ NEXT_PUBLIC_API_URL=http://localhost:5000
 | `MAX_CONSECUTIVE_EMPTY_POLLS` | Consecutive empty polls before backoff | No | 10 |
 | `MAX_BACKOFF_WAIT_MS` | Max wait time during backoff (ms) | No | 30000 |
 | `RESET_POLL_COUNT` | Poll count before reset to prevent memory issues | No | 10000 |
-| `AI_PROVIDER` | AI service provider (openai/anthropic) | No | openai |
+| `AI_TYPE` | AI client type for chat/response generation (gpt/gemini) | No | gpt |
 | `OPENAI_API_KEY` | OpenAI API key | Yes* | - |
 | `OPENAI_BASE_URL` | OpenAI API base URL | No | https://api.openai.com/v1 |
 | `OPENAI_MODEL` | OpenAI model | No | gpt-4o-mini |
@@ -148,6 +157,9 @@ NEXT_PUBLIC_API_URL=http://localhost:5000
 | `ANTHROPIC_API_KEY` | Anthropic API key | Yes* | - |
 | `ANTHROPIC_BASE_URL` | Anthropic API base URL | No | https://api.anthropic.com/v1 |
 | `ANTHROPIC_MODEL` | Anthropic model | No | claude-3-haiku-20240307 |
+| `GEMINI_API_KEY` | Google Gemini API key | Yes* | - |
+| `GEMINI_MODEL` | Gemini model name | No | gemini-3-pro-preview |
+| `GEMINI_REQUEST_TIMEOUT` | Gemini API request timeout in milliseconds | No | 150000 |
 | `OPENSEARCH_URL` | OpenSearch cluster URL | Yes | - |
 | `OPENSEARCH_USERNAME` | OpenSearch username | No | - |
 | `OPENSEARCH_PASSWORD` | OpenSearch password | No | - |

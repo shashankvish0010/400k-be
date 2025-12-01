@@ -12,6 +12,7 @@ import { getRelevantMemory } from './memoryService';
 import { shouldUseMemory } from './smartMemoryRouter';
 import { hasValidMemory, formatMemoryContext } from '../utils/memoryRelevanceUtils';
 import { callWithRetry } from '../utils/llmClient';
+import { getDefaultModel } from '../utils/modelUtils';
 import logger from '../utils/logger';
 
 // Lazy import to avoid circular dependencies
@@ -130,7 +131,7 @@ export async function routeQuery(
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt }
       ], {
-        model: 'gpt-5-chat-latest',
+        model: getDefaultModel(),
         temperature: 0.1, // Low temperature for consistent decisions
       }),
       'query routing',

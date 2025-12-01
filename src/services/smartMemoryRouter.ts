@@ -19,6 +19,55 @@ async function getAIService() {
 }
 
 /**
+ * Check if memory indicates "no context found" from previous queries
+ * This helps prevent using memory when previous queries found no relevant documents
+ */
+function memoryIndicatesNoContext(memoryContext: MemoryContext): boolean {
+  // Check if memory has no documents
+  if (!memoryContext.documents || memoryContext.documents.length === 0) {
+    return true;
+  }
+
+  // Check recent query history for "no context found" indicators
+  if (memoryContext.queryHistory && memoryContext.queryHistory.length > 0) {
+    const recentQueries = memoryContext.queryHistory.slice(-3); // Check last 3 queries
+    const noContextIndicators = [
+      'no relevant documents',
+      'no context found',
+      'no documents found',
+      'could not find',
+      'not found',
+      'no information',
+      'no results',
+      'no matching documents',
+      'couldn\'t find',
+      'unable to find',
+      'did not find'
+    ];
+
+    for (const query of recentQueries) {
+      const responseLower = query.response.toLowerCase();
+      const hasNoContext = noContextIndicators.some(indicator => 
+        responseLower.includes(indicator)
+      );
+      
+      // Also check if query used RAG but found no documents
+      if (hasNoContext || (query.usedRAG && (!query.documentIds || query.documentIds.length === 0))) {
+        logger.info('⚠️ Memory indicates "no context found" from previous query:', {
+          query: query.query,
+          response: query.response.substring(0, 100),
+          usedRAG: query.usedRAG,
+          documentIds: query.documentIds?.length || 0
+        });
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
  * Determine if query should use memory or perform new RAG
  */
 export async function shouldUseMemory(
@@ -38,6 +87,31 @@ export async function shouldUseMemory(
       useMemory: false,
       confidence: 1.0,
       reasoning: 'No memory context available - must perform new RAG search'
+    };
+  }
+
+  // ✅ NEW: Check if memory indicates "no context found" from previous queries
+  // If previous queries found no context, ignore memory and perform fresh RAG
+  if (memoryIndicatesNoContext(memoryContext!)) {
+    logger.info('⚠️ Memory indicates "no context found" - ignoring memory and performing fresh RAG');
+    return {
+      useMemory: false,
+      confidence: 1.0,
+      reasoning: 'Previous query found no context - performing fresh RAG search for this query'
+    };
+  }
+
+  // Check for event type shift BEFORE heuristic check
+  // This detects when query asks about different event type than memory
+  if (memoryContext && detectEventTypeShift(query, memoryContext)) {
+    logger.info('⚠️ Event type shift detected - performing fresh RAG:', {
+      query: query.substring(0, 100),
+      memoryDocs: memoryContext.documents.length
+    });
+    return {
+      useMemory: false,
+      confidence: 1.0,
+      reasoning: 'Query asks about different event type than memory - performing fresh RAG'
     };
   }
 
@@ -152,7 +226,74 @@ export function heuristicMemoryCheck(
 }
 
 /**
+ * Detect if query asks about different event type than memory
+ */
+function detectEventTypeShift(query: string, memoryContext: MemoryContext): boolean {
+  const queryLower = query.toLowerCase();
+  const memoryText = memoryContext.documents.map(d => 
+    `${d.summary} ${d.keyFacts.join(' ')}`
+  ).join(' ').toLowerCase();
+  
+  // Event type keywords
+  const eventTypes = {
+    examination: ['examination', 'deposition', 'discovery', 'testimony', 'examine', 'depose'],
+    courtAppearance: ['subpoena', 'hearing', 'trial', 'court appearance', 'appear before', 'court date', 'summoned to court'],
+    documentProduction: ['produce documents', 'deliver documents', 'document deadline', 'document production']
+  };
+  
+  // Check if query mentions different event type than memory
+  for (const [type, keywords] of Object.entries(eventTypes)) {
+    const queryHasType = keywords.some(kw => queryLower.includes(kw));
+    const memoryHasType = keywords.some(kw => memoryText.includes(kw));
+    
+    if (queryHasType && !memoryHasType) {
+      logger.info('🔍 Event type shift detected:', {
+        queryEventType: type,
+        queryKeywords: keywords.filter(kw => queryLower.includes(kw)),
+        memoryHasType: false
+      });
+      return true; // Query asks about event type not in memory
+    }
+  }
+  
+  // Check for date shifts (different years or months might indicate different events)
+  const datePattern = /\b(january|february|march|april|may|june|july|august|september|october|november|december|\d{1,2}\/\d{1,2}\/\d{4}|\d{4})\b/gi;
+  const queryDates = query.match(datePattern) || [];
+  const memoryDates = memoryText.match(datePattern) || [];
+  
+  if (queryDates.length > 0 && memoryDates.length > 0) {
+    // Extract years from dates
+    const queryYears = queryDates.map(d => {
+      const yearMatch = d.match(/\d{4}/);
+      return yearMatch ? yearMatch[0] : null;
+    }).filter(Boolean);
+    
+    const memoryYears = memoryDates.map(d => {
+      const yearMatch = d.match(/\d{4}/);
+      return yearMatch ? yearMatch[0] : null;
+    }).filter(Boolean);
+    
+    // If query mentions a different year than memory, might be different event
+    if (queryYears.length > 0 && memoryYears.length > 0) {
+      const hasDifferentYear = queryYears.some(y => !memoryYears.includes(y));
+      if (hasDifferentYear && (queryLower.includes('examination') || queryLower.includes('deposition') || 
+          queryLower.includes('court') || queryLower.includes('appearance'))) {
+        logger.info('🔍 Date shift detected with event keywords:', {
+          queryYears,
+          memoryYears,
+          query: query.substring(0, 100)
+        });
+        return true;
+      }
+    }
+  }
+  
+  return false;
+}
+
+/**
  * Check semantic relevance of query to memory
+ * Enhanced to detect event type shifts
  */
 async function checkMemoryRelevance(
   query: string,
@@ -170,9 +311,15 @@ async function checkMemoryRelevance(
 Memory Context:
 ${memorySummary}
 
-${memory.queryHistory && memory.queryHistory.length > 0 ? `Recent conversation:\n${memory.queryHistory.slice(-3).map(q => `Q: ${q.query}\nA: ${q.response.substring(0, 100)}...`).join('\n\n')}` : ''}
+${memory.queryHistory && memory.queryHistory.length > 0 ? `Recent conversation:\n${memory.queryHistory.slice(-3).map(q => `Q: ${q.query}\nA: ${q.response.substring(0, 200)}...`).join('\n\n')}` : ''}
 
 User Query: "${query}"
+
+CRITICAL: Check if the query asks about a DIFFERENT TYPE OF EVENT than what's in memory:
+- If memory contains "court appearance" but query asks about "examination" → useMemory: false
+- If memory contains "examination" but query asks about "court appearance" → useMemory: false
+- If memory contains "November 2023" but query asks about "June 2024" → useMemory: false
+- If query asks about a different person, date, or event type → useMemory: false
 
 Is this query:
 1. Asking about documents already in memory? (useMemory: true)
@@ -182,13 +329,14 @@ Respond with JSON:
 {
   "useMemory": boolean,
   "confidence": number (0-1),
-  "reasoning": "explanation"
+  "reasoning": "explanation including event type analysis",
+  "eventTypeShift": boolean (true if query asks about different event type than memory)
 }`;
 
     const response = await service.chat([
       { role: 'user', content: prompt }
     ], {
-      maxTokens: 200,
+      maxTokens: 300,
       temperature: 0.1
     });
 
@@ -196,6 +344,19 @@ Respond with JSON:
     const jsonMatch = response.text.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       const parsed = JSON.parse(jsonMatch[0]);
+      
+      // If event type shift detected, force useMemory: false
+      if (parsed.eventTypeShift === true) {
+        logger.info('⚠️ LLM detected event type shift:', {
+          query: query.substring(0, 100),
+          reasoning: parsed.reasoning
+        });
+        return {
+          score: 0.2, // Very low relevance
+          reasoning: parsed.reasoning || 'Event type shift detected - query asks about different event than memory'
+        };
+      }
+      
       return {
         score: parsed.useMemory ? parsed.confidence : (1 - parsed.confidence),
         reasoning: parsed.reasoning || 'Semantic check completed'

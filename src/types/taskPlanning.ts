@@ -17,7 +17,13 @@ export type TaskType =
   | 'EXTRACTION'        // "extract invoice details", "get contract terms"
   | 'SUMMARIZATION'     // "summarize case X", "brief overview"
   | 'LOOKUP'            // "find invoice A123", "get document by ID"
-  | 'GENERAL_QA';       // General question answering
+  | 'GENERAL_QA'        // General question answering
+  | 'FACT'              // Simple factual queries
+  | 'RELATIONSHIP'      // Queries about relationships between entities
+  | 'APPEARANCE_REQUIREMENT' // Queries about when/how someone must appear
+  | 'FILTER_REFINEMENT'  // Stateful follow-up filter queries
+  | 'SORT_REFINEMENT'    // Stateful follow-up sort queries
+  | 'COMPLEX_FACT';      // Complex factual queries requiring decomposition
 
 /**
  * Retrieval strategy for sub-tasks
@@ -27,7 +33,18 @@ export type SearchStrategy =
   | 'multi-query'       // Multi-query RAG
   | 'recursive'         // Recursive RAG
   | 'adaptive'          // Adaptive RAG
-  | 'hybrid';           // Hybrid search (vector + BM25)
+  | 'hybrid'            // Hybrid search (vector + BM25)
+  | 'ace';              // ACE strategy (Analysis + Context Extraction)
+
+/**
+ * High-level retrieval strategy enum
+ * Maps task types to appropriate retrieval strategies
+ */
+export enum RetrievalStrategy {
+  SIMPLE_HYBRID = 'simple-hybrid',
+  PRIMARY_MULTI_QUERY = 'primary-multi-query',
+  ACE_COMPLEX = 'ace-complex'
+}
 
 /**
  * Sub-task within a task plan
@@ -54,6 +71,7 @@ export interface TaskPlan {
   estimatedComplexity: 'simple' | 'medium' | 'complex';
   confidence: number; // 0-1 confidence in the plan
   reasoning?: string; // Explanation of the plan
+  retrievalStrategy?: RetrievalStrategy; // High-level retrieval strategy
 }
 
 /**

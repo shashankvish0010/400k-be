@@ -111,6 +111,7 @@ export function logQueryPerformance(query: string, metrics: RAGMetrics): void {
 export function calculateCostEstimate(tokens: number, model: string): number {
   // Pricing per 1K tokens (as of 2024, update as needed)
   const pricing: Record<string, { input: number; output: number }> = {
+    'gpt-5.1': { input: 0.0025, output: 0.01 },
     'gpt-5-latest': { input: 0.0025, output: 0.01 },
     'gpt-4o': { input: 0.0025, output: 0.01 },
     'gpt-4o-mini': { input: 0.00015, output: 0.0006 },
@@ -122,8 +123,8 @@ export function calculateCostEstimate(tokens: number, model: string): number {
     'claude-3-5-sonnet': { input: 0.003, output: 0.015 }
   };
 
-  // Default to gpt-5-latest pricing if model not found
-  const modelPricing = pricing[model] || pricing['gpt-5-latest'];
+  // Default to gpt-5.1 pricing if model not found
+  const modelPricing = pricing[model] || pricing['gpt-5.1'];
   
   // Estimate: 80% input, 20% output (typical ratio)
   const inputTokens = tokens * 0.8;

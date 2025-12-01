@@ -11,6 +11,7 @@ import { RoutingDecision } from '../types/ragTypes';
 import { QuerySpec, ConversationContext } from '../types/queryTransformation';
 import { formatMemoryContext } from '../utils/memoryRelevanceUtils';
 import { callWithRetry } from '../utils/llmClient';
+import { getDefaultModel } from '../utils/modelUtils';
 import { ChatResponse } from './aiService';
 import logger from '../utils/logger';
 
@@ -245,7 +246,7 @@ export async function unifiedQueryAnalysis(
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt }
       ], {
-        model: 'gpt-5-chat-latest',
+        model: getDefaultModel(),
         temperature: 0.1, // Low temperature for consistent decisions
         maxTokens: 2000 // More tokens for combined response
       }),

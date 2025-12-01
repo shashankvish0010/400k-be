@@ -9,6 +9,7 @@ import { TaskPlan, SubTask } from '../types/taskPlanning';
 import { SearchResult, searchChunksHybrid } from './searchService';
 import { contextualRetrieve } from './contextualRetrievalService';
 import { multiQueryRetrieve } from './multiQueryRagService';
+import { extractDirectQuestion, generateSubQuestions, aceRetrieve } from './aceStrategyService';
 import logger from '../utils/logger';
 
 // Lazy import to avoid circular dependencies
@@ -131,6 +132,25 @@ export async function executeSubTask(
 
     // Execute search based on strategy
     switch (subTask.searchStrategy) {
+      case 'ace':
+        // ACE Strategy: Extract direct question, generate sub-questions, and perform parallel retrieval
+        logger.info(`🎯 Executing ACE strategy for sub-task ${subTask.step}`);
+        const { directQuestion } = await extractDirectQuestion(contextualQuery);
+        const { subQuestions } = await generateSubQuestions(contextualQuery, directQuestion);
+        const aceResult = await aceRetrieve(
+          contextualQuery,
+          directQuestion,
+          subQuestions,
+          {
+            tenantId: options.tenantId,
+            docId: options.docId,
+            maxResults: options.maxResults || 50,
+            minScore: options.minScore || 0.5,
+            searchType: 'hybrid'
+          }
+        );
+        return aceResult.chunks;
+
       case 'contextual':
         const contextualResult = await contextualRetrieve({
           query: contextualQuery,

@@ -109,3 +109,68 @@ export interface RetrievalOptions {
   querySpec?: QuerySpec;
 }
 
+/**
+ * Answer type categories for multi-document analysis
+ */
+export type AnswerTypeCategory = 
+  | 'examination_date'
+  | 'court_appearance_date'
+  | 'reporting_date'
+  | 'deadline_date'
+  | 'event_date'
+  | 'contact_information'
+  | 'financial_amount'
+  | 'document_reference'
+  | 'general_information'
+  | 'other';
+
+/**
+ * Document diversity analysis result
+ */
+export interface DocumentDiversityAnalysis {
+  doc_id: string;
+  doc_name: string;
+  answerTypes: AnswerTypeCategory[];
+  diversityScore: number;
+  relevanceScore: number;
+  combinedScore: number;
+  chunkCount: number;
+  representativeChunks: SearchResult[];
+}
+
+/**
+ * Parallel retrieval result containing results from multiple strategies
+ */
+export interface ParallelRetrievalResult {
+  primaryResult: RetrievalResult;
+  aceResult: RetrievalResult | null;
+  executionTime: number;
+  strategies: string[];
+  success: {
+    primary: boolean;
+    ace: boolean;
+  };
+  metadata: {
+    primaryChunkCount: number;
+    aceChunkCount: number;
+    primaryDocuments: number;
+    aceDocuments: number;
+  };
+}
+
+/**
+ * Merged retrieval result after combining multiple strategies
+ */
+export interface MergedRetrievalResult extends RetrievalResult {
+  mergeMetadata: {
+    originalChunkCounts: {
+      primary: number;
+      ace: number;
+    };
+    mergedChunkCount: number;
+    uniqueDocuments: number;
+    duplicatesRemoved: number;
+    strategiesUsed: string[];
+  };
+}
+

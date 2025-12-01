@@ -38,6 +38,7 @@ ${querySpec.jurisdictions && querySpec.jurisdictions.length > 0 ? `- Jurisdictio
 - **recursive**: Best for complex multi-step queries that need sub-tasks
 - **adaptive**: Automatically routes simple queries to direct LLM, complex to RAG
 - **hybrid**: Standard hybrid search (vector + BM25)
+- **ace**: ACE (Analysis, Context Extraction) strategy - extracts direct questions, generates sub-questions, and performs parallel RAG retrieval for comprehensive context gathering
 
 ## Your Task:
 1. Classify the task type
@@ -60,7 +61,7 @@ Return a JSON object with this structure:
       "step": number,
       "description": "what this step does",
       "searchQuery": "optimized search query for this step",
-      "searchStrategy": "contextual" | "multi-query" | "recursive" | "adaptive" | "hybrid",
+      "searchStrategy": "contextual" | "multi-query" | "recursive" | "adaptive" | "hybrid" | "ace",
       "extractionNeeded": boolean,
       "aggregationNeeded": boolean,
       "dependsOn": [step numbers this depends on]

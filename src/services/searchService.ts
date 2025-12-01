@@ -568,11 +568,41 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
     });
   }
 
+  // Entity co-occurrence filter for relationship queries
+  if (querySpec.mustHaveEntities && querySpec.mustHaveEntities.length >= 2) {
+    // Create must clauses for entity co-occurrence
+    const entityMustClauses = querySpec.mustHaveEntities.map(entity => ({
+      match_phrase: { 
+        text: entity 
+      }
+    }));
+    
+    filters.push({
+      bool: {
+        must: entityMustClauses,
+        should: [
+          { match: { text: 'contact' } },
+          { match: { text: 'communication' } },
+          { match: { text: 'involvement' } },
+          { match: { text: 'agreement' } },
+          { match: { text: 'dealings' } },
+          { match: { text: 'relationship' } }
+        ]
+      }
+    });
+  }
+
   // Document type filter
   // Note: doc_type might not be in chunks index, so we filter post-search if needed
   // But we can try to filter by text content or metadata if available
   if (querySpec.filters?.doc_types && querySpec.filters.doc_types.length > 0) {
     // For now, we'll filter post-search since doc_type might not be in chunks
+    // This will be handled in the search functions after getting results
+  }
+
+  // Handle excluded document types (from filter refinements)
+  if ((querySpec.filters as any)?.excluded_types && (querySpec.filters as any).excluded_types.length > 0) {
+    // We'll filter these out post-search since doc_type might not be in chunks index
     // This will be handled in the search functions after getting results
   }
 

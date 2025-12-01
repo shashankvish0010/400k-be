@@ -18,7 +18,9 @@ import {
 } from '../services/memoryService';
 import { sanitizeSourceText } from '../utils/sourceUtils';
 import { trackError } from '../services/monitoringService';
+import { getDefaultModel } from '../utils/modelUtils';
 import logger from '../utils/logger';
+import { querySpecStateManager } from '../services/querySpecStateManager';
 
 /**
  * Determine if document context from OpenSearch is needed for memory-based responses
@@ -141,18 +143,55 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
     }
 
     if (!useUnifiedAnalysis) {
-      // Step 1: Query Router - Determine processing path
-      routingDecision = await routeQuery(message, sessionId, conversationHistory);
-      logger.info('🔀 Routing decision:', {
-        needsRAG: routingDecision.needsExternalRAG,
-        needsWeb: routingDecision.needsWebSearch,
-        useMemory: routingDecision.useMemory,
-        confidence: routingDecision.confidence,
-        reasoning: routingDecision.reasoning
-      });
+      // Check for filter refinements BEFORE query transformation
+      const conversationHistoryForDetection = conversationHistory.map(m => ({
+        type: m.type,
+        content: m.content
+      }));
+      const lowerQuery = message.toLowerCase();
+      const filterKeywords = ['only show', 'just show', 'filter out', 'exclude', 'remove'];
+      const sortKeywords = ['sort by', 'order by', 'arrange by'];
+      const isFilterRefinement = filterKeywords.some(kw => lowerQuery.includes(kw));
+      const isSortRefinement = sortKeywords.some(kw => lowerQuery.includes(kw));
+      
+      if ((isFilterRefinement || isSortRefinement) && sessionId) {
+        // Retrieve previous state and mutate QuerySpec
+        const previousState = querySpecStateManager.getActiveState(sessionId);
+        if (previousState) {
+          logger.info('🔄 Filter refinement detected, mutating previous QuerySpec');
+          const mutatedQuerySpec = querySpecStateManager.applyFilterRefinement(
+            sessionId,
+            message
+          );
+          if (mutatedQuerySpec) {
+            // Use mutated QuerySpec
+            querySpec = mutatedQuerySpec;
+            // Set routing decision to use RAG
+            routingDecision = {
+              needsExternalRAG: true,
+              needsWebSearch: false,
+              useMemory: false,
+              confidence: 0.9,
+              reasoning: 'Filter refinement - re-running search with updated filters'
+            };
+          }
+        }
+      }
+      
+      if (!querySpec) {
+        // Step 1: Query Router - Determine processing path
+        routingDecision = await routeQuery(message, sessionId, conversationHistory);
+        logger.info('🔀 Routing decision:', {
+          needsRAG: routingDecision.needsExternalRAG,
+          needsWeb: routingDecision.needsWebSearch,
+          useMemory: routingDecision.useMemory,
+          confidence: routingDecision.confidence,
+          reasoning: routingDecision.reasoning
+        });
 
-      // Transform query using Query Transformation Layer
-      querySpec = await transformQuery(message, conversationContext);
+        // Transform query using Query Transformation Layer
+        querySpec = await transformQuery(message, conversationContext);
+      }
       
       // Add routing decision to QuerySpec
       querySpec.routing_decision = {
@@ -180,7 +219,13 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
     // Use refined query text from QuerySpec
     const refinedQuery = querySpec.query_text || message;
     
-    let response;
+    let response: any = {
+      text: '',
+      model: 'none',
+      sources: [],
+      documentMatches: [],
+      llmContextChunkIds: []
+    };
     let effectiveSearchOptions = searchOptions;
     let usedRAG = false;
     let retrievedDocIds: string[] = [];
@@ -331,10 +376,20 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
       const taskPlan = await planTask(message, querySpec, conversationContext);
       logger.info('📋 Task plan created:', {
         taskType: taskPlan.taskType,
+        retrievalStrategy: taskPlan.retrievalStrategy,
         subTasks: taskPlan.subTasks.length,
         complexity: taskPlan.estimatedComplexity,
         requiresAggregation: taskPlan.requiresAggregation
       });
+      
+      // Store active state for future filter refinements
+      if (sessionId && taskPlan.taskType !== 'FILTER_REFINEMENT' && taskPlan.taskType !== 'SORT_REFINEMENT') {
+        querySpecStateManager.setActiveState(sessionId, querySpec, taskPlan);
+      }
+      
+      // Update QuerySpec with task type and retrieval strategy
+      querySpec.taskType = taskPlan.taskType;
+      querySpec.retrievalStrategy = taskPlan.retrievalStrategy;
 
       // Step 2: Use Enhanced RAG (with task planning, contextual retrieval, reranking)
       try {
@@ -346,7 +401,11 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
           displayLimit,
           llmLimit,
           minScore: searchOptions.minScore ?? 0.6,
-          querySpec: updatedQuerySpec,
+          querySpec: {
+            ...updatedQuerySpec,
+            taskType: taskPlan.taskType,
+            retrievalStrategy: taskPlan.retrievalStrategy
+          },
           conversationHistory,
           taskPlan,
           // Dynamic filtering options (defaults enable dynamic filtering)
@@ -355,7 +414,7 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
           useDynamicLimit: searchOptions.useDynamicLimit !== false, // Default to true
           maxDynamicLimit: searchOptions.maxDynamicLimit || Math.max(displayLimit, 30)  // Ensure at least 30
         }, {
-          model: searchOptions.model || 'gpt-4o-mini',
+          model: searchOptions.model || getDefaultModel(),
           ...searchOptions
         });
 
@@ -368,7 +427,7 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
           if (taskPlan.taskType === 'AGGREGATION') {
             const extractionResult = await extractStructuredData({
               query: message,
-              chunks: response.sources.map(s => ({
+              chunks: response.sources.map((s: any) => ({
                 chunk_id: s.chunk_id,
                 doc_id: s.doc_id,
                 text: s.text,
@@ -386,188 +445,204 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
           }
         }
 
-        retrievedDocIds = response.documentMatches?.map(d => d.doc_id || '').filter(Boolean) || [];
+        retrievedDocIds = response.documentMatches?.map((d: any) => d.doc_id || '').filter(Boolean) || [];
       } catch (enhancedError) {
-        logger.warn('Enhanced RAG failed, falling back to multi-loop:', enhancedError);
+        logger.warn('Enhanced RAG failed:', enhancedError);
         
-        // Fallback to multi-loop search
-      const effectiveSearchType = searchMode === 'document' 
-          ? 'text'
-          : (searchOptions.searchType || 'hybrid');
-      
-      const multiLoopResults = await performMultiLoopSearch(refinedQuery, {
-        tenantId: req.user?.tenantId,
-        docId: docIdFilter,
-        maxResults: displayLimit,
-        minScore: searchOptions.minScore ?? 0.6,
-        searchType: effectiveSearchType,
-        querySpec: updatedQuerySpec,
-        exactMatchThreshold: 0.85,
-        relatedMatchThreshold: 0.70,
-        similarMatchThreshold: 0.60
-      });
-
-        logger.info('Multi-loop search results (fallback):', {
-        exact: multiLoopResults.exactMatches.length,
-        related: multiLoopResults.relatedMatches.length,
-        similar: multiLoopResults.similarDocuments.length,
-        total: multiLoopResults.totalCount
-      });
-
-      // Combine all results for processing (prioritize exact matches, then related, then similar)
-      const allResults = [
-        ...multiLoopResults.exactMatches,
-        ...multiLoopResults.relatedMatches,
-        ...multiLoopResults.similarDocuments
-      ];
-
-      // Deduplicate by doc_id - keep best chunk per document
-      const docMap = new Map<string, typeof allResults[0]>();
-      for (const result of allResults) {
-        const docId = result.doc_id;
-        if (!docId) continue;
+        // Fall back to multi-loop if enhanced RAG fails
+        // Initialize response if it doesn't exist
+        if (!response) {
+          response = {
+            text: '',
+            model: 'none',
+            sources: [],
+            documentMatches: [],
+            llmContextChunkIds: []
+          };
+        }
         
-        const existing = docMap.get(docId);
-        if (!existing || (result.score ?? 0) > (existing.score ?? 0)) {
-          // Keep the chunk with highest score for each document
-          docMap.set(docId, result);
-        }
-      }
+        if (!response.sources || response.sources.length === 0) {
+          logger.warn('Falling back to multi-loop search');
+        
+          // Fallback to multi-loop search
+          const effectiveSearchType = searchMode === 'document' 
+            ? 'text'
+            : (searchOptions.searchType || 'hybrid');
+        
+          const multiLoopResults = await performMultiLoopSearch(message, {
+            tenantId: req.user?.tenantId,
+            docId: docIdFilter,
+            maxResults: displayLimit,
+            minScore: searchOptions.minScore ?? 0.6,
+            searchType: effectiveSearchType,
+            querySpec: updatedQuerySpec,
+            exactMatchThreshold: 0.85,
+            relatedMatchThreshold: 0.70,
+            similarMatchThreshold: 0.60
+          });
 
-      // Convert to sources format - one source per document (best chunk)
-      const uniqueResults = Array.from(docMap.values())
-        .sort((a, b) => (b.score ?? 0) - (a.score ?? 0)) // Sort by score descending
-        .slice(0, displayLimit); // Limit to displayLimit
+          logger.info('Multi-loop search results (fallback):', {
+            exact: multiLoopResults.exactMatches.length,
+            related: multiLoopResults.relatedMatches.length,
+            similar: multiLoopResults.similarDocuments.length,
+            total: multiLoopResults.totalCount
+          });
 
-      const sources = uniqueResults.map(result => ({
-        chunk_id: result.chunk_id,
-        doc_id: result.doc_id,
-        original_file_name: result.original_file_name,
-        text: result.text,
-        score: result.score,
-        page_number: result.page_number,
-        section_title: result.section_title,
-        clause_number: result.clause_number,
-        s3_url: result.s3_url,
-        s3_key: result.s3_key
-      }));
+          // Combine all results for processing (prioritize exact matches, then related, then similar)
+          const allResults = [
+            ...multiLoopResults.exactMatches,
+            ...multiLoopResults.relatedMatches,
+            ...multiLoopResults.similarDocuments
+          ];
 
-      retrievedDocIds = [...new Set(uniqueResults.map(r => r.doc_id))];
-      
-      logger.info('📊 Deduplicated results:', {
-        beforeDedup: allResults.length,
-        afterDedup: uniqueResults.length,
-        uniqueDocuments: retrievedDocIds.length
-      });
+          // Deduplicate by doc_id - keep best chunk per document
+          const docMap = new Map<string, typeof allResults[0]>();
+          for (const result of allResults) {
+            const docId = result.doc_id;
+            if (!docId) continue;
+            
+            const existing = docMap.get(docId);
+            if (!existing || (result.score ?? 0) > (existing.score ?? 0)) {
+              // Keep the chunk with highest score for each document
+              docMap.set(docId, result);
+            }
+          }
 
-        // Generate response with multi-loop results (fallback)
-      const ragSearchOptions = {
-        ...searchOptions,
-        maxResults: displayLimit,
-        displayLimit,
-        llmLimit,
-        tenantId: req.user?.tenantId,
-        docId: docIdFilter,
-        minScore: searchOptions.minScore ?? 0.6,
-        searchType: effectiveSearchType,
-        querySpec: updatedQuerySpec,
-        conversationHistory,
-        attachedDocuments: session.attachedDocuments || [],
-        multiLoopResults // Pass multi-loop results
-      };
+          // Convert to sources format - one source per document (best chunk)
+          const uniqueResults = Array.from(docMap.values())
+            .sort((a, b) => (b.score ?? 0) - (a.score ?? 0)) // Sort by score descending
+            .slice(0, displayLimit); // Limit to displayLimit
 
-      response = await aiService.chatWithSearch(
-        refinedQuery, 
-        ragSearchOptions, 
-        undefined, 
-        updatedQuerySpec
-      );
-
-      // Override sources with multi-loop organized results
-      if (response.sources) {
-        response.sources = sources;
-      }
-      
-      // Rebuild documentMatches from deduplicated multi-loop results (not from old search)
-      const documentMatchesMap = new Map<string, {
-        doc_id?: string;
-        original_file_name?: string;
-        s3_url?: string;
-        s3_key?: string;
-        bestScore: number;
-        totalMatches: number;
-        pageNumbers: number[];
-        topSnippets: Array<{
-          chunk_id: string;
-          text: string;
-          score?: number;
-          page_number?: number;
-          section_title?: string;
-          clause_number?: string;
-        }>;
-      }>();
-
-      // Build documentMatches from unique results (one per document)
-      for (const result of uniqueResults) {
-        const docId = result.doc_id;
-        if (!docId) continue;
-
-        const entry = documentMatchesMap.get(docId) ?? {
-          doc_id: docId,
-          original_file_name: result.original_file_name,
-          s3_url: result.s3_url,
-          s3_key: result.s3_key,
-          bestScore: result.score ?? 0,
-          totalMatches: 0,
-          pageNumbers: [],
-          topSnippets: []
-        };
-
-        entry.totalMatches += 1;
-        if ((result.score ?? 0) > entry.bestScore) {
-          entry.bestScore = result.score ?? 0;
-        }
-        if (result.page_number && !entry.pageNumbers.includes(result.page_number)) {
-          entry.pageNumbers.push(result.page_number);
-        }
-        if (entry.topSnippets.length < 3) {
-          entry.topSnippets.push({
+          const sources = uniqueResults.map(result => ({
             chunk_id: result.chunk_id,
-            text: result.text.substring(0, 500),
+            doc_id: result.doc_id,
+            original_file_name: result.original_file_name,
+            text: result.text,
             score: result.score,
             page_number: result.page_number,
             section_title: result.section_title,
-            clause_number: result.clause_number
+            clause_number: result.clause_number,
+            s3_url: result.s3_url,
+            s3_key: result.s3_key
+          }));
+
+          retrievedDocIds = [...new Set(uniqueResults.map(r => r.doc_id))];
+          
+          logger.info('📊 Deduplicated results:', {
+            beforeDedup: allResults.length,
+            afterDedup: uniqueResults.length,
+            uniqueDocuments: retrievedDocIds.length
+          });
+
+          // Generate response with multi-loop results (fallback)
+          const ragSearchOptions = {
+            ...searchOptions,
+            maxResults: displayLimit,
+            displayLimit,
+            llmLimit,
+            tenantId: req.user?.tenantId,
+            docId: docIdFilter,
+            minScore: searchOptions.minScore ?? 0.6,
+            searchType: effectiveSearchType,
+            querySpec: updatedQuerySpec,
+            conversationHistory,
+            attachedDocuments: session.attachedDocuments || [],
+            multiLoopResults // Pass multi-loop results
+          };
+
+          response = await aiService.chatWithSearch(
+            refinedQuery, 
+            ragSearchOptions, 
+            undefined, 
+            updatedQuerySpec
+          );
+
+          // Override sources with multi-loop organized results
+          if (response.sources) {
+            response.sources = sources;
+          }
+          
+          // Rebuild documentMatches from deduplicated multi-loop results (not from old search)
+          const documentMatchesMap = new Map<string, {
+            doc_id?: string;
+            original_file_name?: string;
+            s3_url?: string;
+            s3_key?: string;
+            bestScore: number;
+            totalMatches: number;
+            pageNumbers: number[];
+            topSnippets: Array<{
+              chunk_id: string;
+              text: string;
+              score?: number;
+              page_number?: number;
+              section_title?: string;
+              clause_number?: string;
+            }>;
+          }>();
+
+          // Build documentMatches from unique results (one per document)
+          for (const result of uniqueResults) {
+            const docId = result.doc_id;
+            if (!docId) continue;
+
+            const entry = documentMatchesMap.get(docId) ?? {
+              doc_id: docId,
+              original_file_name: result.original_file_name,
+              s3_url: result.s3_url,
+              s3_key: result.s3_key,
+              bestScore: result.score ?? 0,
+              totalMatches: 0,
+              pageNumbers: [],
+              topSnippets: []
+            };
+
+            entry.totalMatches += 1;
+            if ((result.score ?? 0) > entry.bestScore) {
+              entry.bestScore = result.score ?? 0;
+            }
+            if (result.page_number && !entry.pageNumbers.includes(result.page_number)) {
+              entry.pageNumbers.push(result.page_number);
+            }
+            if (entry.topSnippets.length < 3) {
+              entry.topSnippets.push({
+                chunk_id: result.chunk_id,
+                text: result.text.substring(0, 500),
+                score: result.score,
+                page_number: result.page_number,
+                section_title: result.section_title,
+                clause_number: result.clause_number
+              });
+            }
+
+            documentMatchesMap.set(docId, entry);
+          }
+
+          // Update response with deduplicated documentMatches
+          response.documentMatches = Array.from(documentMatchesMap.values())
+            .map(entry => ({
+              doc_id: entry.doc_id,
+              original_file_name: entry.original_file_name,
+              s3_url: entry.s3_url,
+              s3_key: entry.s3_key,
+              bestScore: entry.bestScore,
+              totalMatches: entry.totalMatches,
+              pageNumbers: entry.pageNumbers.sort((a, b) => a - b),
+              topSnippets: entry.topSnippets
+            }))
+            .sort((a, b) => b.bestScore - a.bestScore);
+
+          response.multiLoopResults = multiLoopResults; // Add multi-loop categorization
+          effectiveSearchOptions = ragSearchOptions;
+          
+          logger.info('📊 Final response stats (fallback):', {
+            uniqueDocuments: response.documentMatches.length,
+            uniqueSources: sources.length,
+            exactMatches: multiLoopResults.exactMatches.length,
+            relatedMatches: multiLoopResults.relatedMatches.length,
+            similarDocuments: multiLoopResults.similarDocuments.length
           });
         }
-
-        documentMatchesMap.set(docId, entry);
-      }
-
-      // Update response with deduplicated documentMatches
-      response.documentMatches = Array.from(documentMatchesMap.values())
-        .map(entry => ({
-          doc_id: entry.doc_id,
-          original_file_name: entry.original_file_name,
-          s3_url: entry.s3_url,
-          s3_key: entry.s3_key,
-          bestScore: entry.bestScore,
-          totalMatches: entry.totalMatches,
-          pageNumbers: entry.pageNumbers.sort((a, b) => a - b),
-          topSnippets: entry.topSnippets
-        }))
-        .sort((a, b) => b.bestScore - a.bestScore);
-
-      response.multiLoopResults = multiLoopResults; // Add multi-loop categorization
-      effectiveSearchOptions = ragSearchOptions;
-      
-        logger.info('📊 Final response stats (fallback):', {
-        uniqueDocuments: response.documentMatches.length,
-        uniqueSources: sources.length,
-        exactMatches: multiLoopResults.exactMatches.length,
-        relatedMatches: multiLoopResults.relatedMatches.length,
-        similarDocuments: multiLoopResults.similarDocuments.length
-      });
       }
 
       // Update memory with retrieved documents (for both enhanced and fallback paths)
@@ -635,8 +710,8 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
       }
       
       // Log query transformation with retrieval outcome
-      const topDocIds = (response.sources || []).slice(0, 5).map(s => s.doc_id).filter(Boolean) || [];
-      const topDocNames = (response.sources || []).slice(0, 5).map(s => s.original_file_name || 'Unknown') || [];
+      const topDocIds = (response.sources || []).slice(0, 5).map((s: any) => s.doc_id).filter(Boolean) || [];
+      const topDocNames = (response.sources || []).slice(0, 5).map((s: any) => s.original_file_name || 'Unknown') || [];
       
       logQueryTransformation({
         timestamp: new Date(),
@@ -700,7 +775,7 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
       effectiveSearchOptions = ragSearchOptions;
       
       if (response.sources) {
-        retrievedDocIds = [...new Set(response.sources.map(s => s.doc_id))];
+        retrievedDocIds = [...new Set(response.sources.map((s: any) => s.doc_id).filter(Boolean))] as string[];
       }
     }
 

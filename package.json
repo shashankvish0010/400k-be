@@ -36,6 +36,7 @@
     "@aws-sdk/client-textract": "^3.879.0",
     "@aws-sdk/lib-storage": "^3.908.0",
     "@aws-sdk/s3-request-presigner": "^3.511.0",
+    "@google/generative-ai": "^0.21.0",
     "@types/cron": "^2.0.1",
     "@types/form-data": "^2.2.1",
     "@types/moment-timezone": "^0.5.13",

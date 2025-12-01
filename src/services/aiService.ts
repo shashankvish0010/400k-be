@@ -1,4 +1,7 @@
 import { Readable } from 'stream';
+import { getAiClient, getCurrentClientType } from '../clients/aiClient';
+import { buildRagMessages } from './helpers/ragHelpers';
+import { buildSources, aggregateDocumentMatches } from './helpers/responseHelpers';
 
 type ChatMessageRole = 'system' | 'user' | 'assistant' | 'tool';
 
@@ -127,220 +130,7 @@ export interface AIProviderAdapter {
   embed(input: string | string[], options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]>;
 }
 
-// OpenAI adapter (compatible with OpenAI API and Azure OpenAI via env configuration)
-class OpenAIAdapter implements AIProviderAdapter {
-  private apiKey: string;
-  private baseUrl: string;
-  private defaultModel: string;
-
-  constructor() {
-    this.apiKey = process.env.OPENAI_API_KEY || '';
-    this.baseUrl = process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
-    this.defaultModel = process.env.OPENAI_MODEL || 'gpt-5-latest';
-  }
-
-  async chat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
-    const model = options?.model || this.defaultModel;
-    const temperature = model === 'gpt-5-nano' ? undefined : options?.temperature ?? 0.2;
-    const maxTokens = options?.maxTokens ?? 2000;
-    const useCompletionTokens = model.startsWith('gpt-5');
-    const supportsAdvancedControls = model.includes('gpt-5-nano');
-
-    const requestBody: Record<string, any> = {
-      model,
-      messages,
-      ...(temperature !== undefined ? { temperature } : {}),
-      ...(useCompletionTokens
-        ? { max_completion_tokens: maxTokens }
-        : { max_tokens: maxTokens }
-      ),
-    };
-
-    if (supportsAdvancedControls && options?.reasoning) {
-      requestBody.reasoning = options.reasoning;
-    }
-    if (supportsAdvancedControls && options?.text) {
-      requestBody.text = options.text;
-    }
-
-    // Add function calling support (tools)
-    if ((options as any)?.tools && Array.isArray((options as any).tools)) {
-      requestBody.tools = (options as any).tools;
-      requestBody.tool_choice = (options as any).functionCall === 'auto' ? 'auto' : undefined;
-    }
-
-    logger.info('🔍 OpenAI API Request Debug:', {
-      model,
-      baseUrl: this.baseUrl,
-      requestBody,
-      messageCount: messages.length,
-      firstMessage: messages[0],
-      lastMessage: messages[messages.length - 1]
-    });
-    
-    const res = await fetch(`${this.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${this.apiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-    });
-    if (!res.ok) {
-      const errorText = await res.text();
-      throw new Error(`OpenAI chat failed: ${res.status} ${errorText}`);
-    }
-    const json: any = await res.json();
-    logger.info('🔍 OpenAI API Response Debug:', {
-      model: json.model,
-      choicesCount: json.choices?.length || 0,
-      firstChoice: json.choices?.[0],
-      usage: json.usage,
-      hasContent: !!json.choices?.[0]?.message?.content,
-      contentLength: json.choices?.[0]?.message?.content?.length || 0,
-      contentPreview: json.choices?.[0]?.message?.content?.substring(0, 100) || 'NO CONTENT'
-    });
-    
-    const choice = json.choices?.[0];
-    const responseText = choice?.message?.content ?? '';
-    
-    if (!responseText) {
-      logger.warn('⚠️ Empty response from OpenAI API:', {
-        model: json.model,
-        choice: choice,
-        fullResponse: json
-      });
-    }
-    
-    return {
-      text: responseText,
-      model: json.model ?? model,
-      usage: {
-        inputTokens: json.usage?.prompt_tokens,
-        outputTokens: json.usage?.completion_tokens,
-        totalTokens: json.usage?.total_tokens,
-      },
-      raw: json,
-    };
-  }
-
-  async chatStream(messages: ChatMessage[], options?: ChatRequestOptions): Promise<Readable> {
-    const model = options?.model || this.defaultModel;
-    const temperature = model === 'gpt-5-nano' ? undefined : options?.temperature ?? 0.2;
-    const maxTokens = options?.maxTokens ?? 2000;
-    const useCompletionTokens = model.startsWith('gpt-5');
-    const supportsAdvancedControls = model.includes('gpt-5-nano');
-
-    const requestBody: Record<string, any> = {
-      model,
-      messages,
-      ...(temperature !== undefined ? { temperature } : {}),
-      ...(useCompletionTokens
-        ? { max_completion_tokens: maxTokens }
-        : { max_tokens: maxTokens }
-      ),
-      stream: true,
-    };
-
-    if (supportsAdvancedControls && options?.reasoning) {
-      requestBody.reasoning = options.reasoning;
-    }
-    if (supportsAdvancedControls && options?.text) {
-      requestBody.text = options.text;
-    }
-
-    const res = await fetch(`${this.baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${this.apiKey}`,
-      },
-      body: JSON.stringify(requestBody),
-    });
-    if (!res.ok || !res.body) {
-      const errorText = await res.text();
-      throw new Error(`OpenAI stream failed: ${res.status} ${errorText}`);
-    }
-    // Node 18+ fetch returns a web ReadableStream; convert to Node Readable
-    const reader = res.body.getReader();
-    const nodeStream = new Readable({
-      read() {},
-    });
-    (async () => {
-      try {
-        let done = false;
-        while (!done) {
-          const result = await reader.read();
-          done = result.done ?? false;
-          if (result.value) nodeStream.push(Buffer.from(result.value));
-        }
-        nodeStream.push(null);
-      } catch (err) {
-        nodeStream.destroy(err as Error);
-      }
-    })();
-    return nodeStream;
-  }
-
-  async embed(input: string | string[], options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]> {
-    const model = options?.model || process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small';
-    const inputs = Array.isArray(input) ? input : [input];
-    
-    logger.info('🔗 OpenAI Adapter embed called:', {
-      model,
-      inputCount: inputs.length,
-      inputLengths: inputs.map(i => i.length),
-      totalCharacters: inputs.reduce((sum, i) => sum + i.length, 0),
-      baseUrl: this.baseUrl
-    });
-    
-    const res = await fetch(`${this.baseUrl}/embeddings`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${this.apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        input: inputs,
-      }),
-    });
-    
-    logger.info('📡 OpenAI Embeddings Response:', {
-      status: res.status,
-      statusText: res.statusText,
-      ok: res.ok
-    });
-    
-    if (!res.ok) {
-      const errorText = await res.text();
-      logger.error('❌ OpenAI Embeddings Error:', {
-        status: res.status,
-        statusText: res.statusText,
-        errorText,
-        model,
-        inputCount: inputs.length
-      });
-      throw new Error(`OpenAI embeddings failed: ${res.status} ${errorText}`);
-    }
-    
-    const json: any = await res.json();
-    const results: EmbeddingResult[] = json.data.map((d: any) => ({
-      vector: d.embedding,
-      model: json.model ?? model,
-      dimensions: d.embedding?.length ?? (options?.dimensions ?? 0),
-    }));
-    
-    logger.info('✅ OpenAI Embeddings Success:', {
-      resultCount: results.length,
-      model: json.model ?? model,
-      vectorDimensions: results[0]?.dimensions || 0,
-      allVectorsValid: results.every(r => Array.isArray(r.vector) && r.vector.length > 0)
-    });
-    
-    return Array.isArray(input) ? results : results[0];
-  }
-}
+// OpenAI adapter has been moved to clients/adapters/gptAdapter.ts
 
 // Anthropic adapter (messages coerced into single prompt)
 class AnthropicAdapter implements AIProviderAdapter {
@@ -433,21 +223,19 @@ class AnthropicAdapter implements AIProviderAdapter {
 
   async embed(input: string | string[], _options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]> {
     // Anthropic doesn't expose embeddings in general availability at time of writing.
-    // Fallback to OpenAI embeddings if configured, else throw.
+    // Fallback to GPT embeddings if configured, else throw.
     const openaiKey = process.env.OPENAI_API_KEY;
     if (openaiKey) {
-      const openai = new OpenAIAdapter();
-      return openai.embed(input);
+      // Use centralized client factory to get GPT adapter for embeddings
+      const gptClient = getAiClient();
+      return gptClient.embed(input, _options);
     }
-    throw new Error('Embeddings are not supported for Anthropic without OpenAI fallback');
+    throw new Error('Embeddings are not supported for Anthropic without GPT fallback');
   }
 }
 
-function resolveAdapter(): AIProviderAdapter {
-  const provider = (process.env.AI_PROVIDER || 'openai').toLowerCase();
-  if (provider === 'anthropic') return new AnthropicAdapter();
-  return new OpenAIAdapter();
-}
+// resolveAdapter has been replaced with getAiClient() from clients/aiClient.ts
+// Keeping AnthropicAdapter for backward compatibility if AI_PROVIDER=anthropic is used
 
 // RAG helpers
 export interface RagContext {
@@ -465,114 +253,126 @@ export interface RagContext {
     section_title?: string;
     doc_id?: string;
   }>;
+  fullContext?: string; // Full context from hybrid approach (includes summaries)
 }
 
-import { RAG_SYSTEM_PROMPT } from '../prompts/ragPrompts';
 import { SIMPLE_CHAT_SYSTEM_PROMPT } from '../prompts/chatPrompts';
+import { RAG_SYSTEM_PROMPT } from '../prompts/ragPrompts';
 import { callWithRetry } from '../utils/llmClient';
+import { getDefaultModel } from '../utils/modelUtils';
 import logger from '../utils/logger';
 
-function buildRagMessages(
-  userInput: string, 
-  ctx?: RagContext,
-  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>
-): ChatMessage[] {
-  const system = ctx?.systemPrompt || RAG_SYSTEM_PROMPT;
-  
-  const contextBlock = (ctx?.retrievedContexts || [])
-    .map((c, i) => {
-      // Build enhanced context with document metadata
-      const docInfo = [];
-      if (c.original_file_name) docInfo.push(`Document: ${c.original_file_name}`);
-      if (c.page_number) docInfo.push(`Page: ${c.page_number}`);
-      if (c.section_title) docInfo.push(`Section: ${c.section_title}`);
-      if (c.doc_id) docInfo.push(`Doc ID: ${c.doc_id}`);
-      
-      const docInfoStr = docInfo.length > 0 ? ` (${docInfo.join(', ')})` : '';
-      const s3Info = c.s3_url ? `\n📄 Full Document: ${c.s3_url}` : '';
-      
-      return `[#${i + 1} score=${c.score ?? ''} id=${c.id}${docInfoStr}]\n${c.text}${s3Info}`;
-    })
-    .join('\n\n');
-    
-  const userWithContext = contextBlock
-    ? `Context:\n${contextBlock}\n\nUser Question:\n${userInput}`
-    : userInput;
-  
-  // Build messages array with conversation history
-  const messages: ChatMessage[] = [
-    { role: 'system', content: system },
-  ];
-  
-  // Add conversation history as separate messages if available
-  // Limit to last 20 messages (10 user + 10 assistant pairs) to avoid token limits
-  if (conversationHistory && conversationHistory.length > 0) {
-    const recentHistory = conversationHistory.slice(-20);
-    for (const msg of recentHistory) {
-      messages.push({
-        role: msg.type === 'user' ? 'user' : 'assistant',
-        content: msg.content
-      });
+// buildRagMessages has been moved to services/helpers/ragHelpers.ts
+
+// Module-level adapter instance (shared state)
+let adapter: AIProviderAdapter | null = null;
+
+/**
+ * Get or initialize the adapter instance
+ */
+function getAdapter(): AIProviderAdapter {
+  if (!adapter) {
+    // Use centralized client factory
+    // Fallback to AnthropicAdapter if AI_PROVIDER=anthropic for backward compatibility
+    const provider = (process.env.AI_PROVIDER || '').toLowerCase();
+    if (provider === 'anthropic') {
+      adapter = new AnthropicAdapter();
+    } else {
+      adapter = getAiClient();
     }
   }
-  
-  // Add the current user message with RAG context
-  messages.push({ role: 'user', content: userWithContext });
-    
-  return messages;
+  return adapter;
 }
 
-class AIService implements AIProviderAdapter {
-  private adapter: AIProviderAdapter;
-
-  constructor() {
-    this.adapter = resolveAdapter();
-  }
-
-  async chat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
-    logger.info('💬 Calling adapter.chat with:', {
-      messageCount: messages.length,
-      options,
-      adapterType: this.adapter.constructor.name
+/**
+ * Chat with messages
+ */
+export async function chat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
+  const currentAdapter = getAdapter();
+  logger.info('💬 Calling adapter.chat with:', {
+    messageCount: messages.length,
+    options,
+    adapterType: currentAdapter.constructor?.name || 'unknown'
+  });
+  
+  try {
+    const response = await currentAdapter.chat(messages, options);
+    logger.info('✅ Adapter.chat successful:', {
+      responseLength: response.text.length,
+      model: response.model,
+      hasUsage: !!response.usage
     });
+    return response;
+  } catch (error: any) {
+    logger.error('❌ Adapter.chat failed:', error);
     
-    try {
-      const response = await this.adapter.chat(messages, options);
-      logger.info('✅ Adapter.chat successful:', {
-        responseLength: response.text.length,
-        model: response.model,
-        hasUsage: !!response.usage
-      });
-      return response;
-    } catch (error) {
-      logger.error('❌ Adapter.chat failed:', error);
-      throw error;
+    // Check if it's a Gemini quota/rate limit error and fallback to GPT
+    const errorMessage = error?.message || String(error);
+    const isGeminiQuotaError = errorMessage.includes('429') || 
+                               errorMessage.includes('quota') || 
+                               errorMessage.includes('rate limit') ||
+                               errorMessage.includes('Too Many Requests');
+    
+    const currentClientType = getCurrentClientType();
+    if (isGeminiQuotaError && currentClientType === 'gemini') {
+      logger.warn('⚠️ Gemini quota exceeded, falling back to GPT');
+      const gptClient = getAiClient('gpt');
+      return await gptClient.chat(messages, options);
     }
+    
+    throw error;
   }
+}
 
-  async chatStream(messages: ChatMessage[], options?: ChatRequestOptions): Promise<Readable> {
-    return this.adapter.chatStream(messages, options);
+/**
+ * Stream chat with messages
+ */
+export async function chatStream(messages: ChatMessage[], options?: ChatRequestOptions): Promise<Readable> {
+  try {
+    return await getAdapter().chatStream(messages, options);
+  } catch (error: any) {
+    const errorMessage = error?.message || String(error);
+    const isGeminiQuotaError = errorMessage.includes('429') || 
+                               errorMessage.includes('quota') || 
+                               errorMessage.includes('rate limit') ||
+                               errorMessage.includes('Too Many Requests');
+    
+    const currentClientType = getCurrentClientType();
+    if (isGeminiQuotaError && currentClientType === 'gemini') {
+      logger.warn('⚠️ Gemini quota exceeded, falling back to GPT for streaming');
+      const gptClient = getAiClient('gpt');
+      return await gptClient.chatStream(messages, options);
+    }
+    
+    throw error;
   }
+}
 
-  async embed(input: string | string[], options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]> {
+/**
+ * Generate embeddings
+ */
+export async function embed(input: string | string[], options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]> {
     const inputs = Array.isArray(input) ? input : [input];
     logger.info('🧠 AI Service embed called:', {
       inputCount: inputs.length,
       inputLengths: inputs.map(i => i.length),
       totalCharacters: inputs.reduce((sum, i) => sum + i.length, 0),
       options,
-      adapterType: this.adapter.constructor.name
+      note: 'Always using GPT for embeddings regardless of AI_TYPE'
     });
     
     try {
-      const result = await this.adapter.embed(input, options);
+      // Always use GPT for embeddings, regardless of AI_TYPE
+      const gptClient = getAiClient('gpt');
+      const result = await gptClient.embed(input, options);
       const results = Array.isArray(result) ? result : [result];
       
       logger.info('✅ AI Service embed successful:', {
         resultCount: results.length,
         vectorDimensions: results[0]?.dimensions || results[0]?.vector?.length || 0,
         model: results[0]?.model,
-        allVectorsValid: results.every(r => Array.isArray(r.vector) && r.vector.length > 0)
+        allVectorsValid: results.every(r => Array.isArray(r.vector) && r.vector.length > 0),
+        clientUsed: 'gpt'
       });
       
       return result;
@@ -586,8 +386,10 @@ class AIService implements AIProviderAdapter {
     }
   }
 
-  // High-level helpers for RAG flows
-  async chatWithRag(
+/**
+ * Chat with RAG context
+ */
+export async function chatWithRag(
     userInput: string, 
     rag: RagContext, 
     options?: ChatRequestOptions,
@@ -605,13 +407,15 @@ class AIService implements AIProviderAdapter {
     });
     
     logger.info('🚀 Calling LLM adapter...');
-    const response = await this.chat(messages, options);
+    const response = await chat(messages, options);
     logger.info('✅ LLM adapter response received');
     return response;
   }
 
-  // RAG with function calling support
-  async chatWithRagAndFunctions(
+/**
+ * RAG with function calling support
+ */
+export async function chatWithRagAndFunctions(
     userInput: string, 
     rag: RagContext, 
     options?: ChatRequestOptions & { functions?: any[]; functionCall?: string },
@@ -631,7 +435,7 @@ class AIService implements AIProviderAdapter {
     }
 
     // Call the adapter with function calling support
-    const response = await this.chat(messages, requestOptions);
+    const response = await chat(messages, requestOptions);
     
     // Check if a function was called
     const rawResponse = response.raw as any;
@@ -656,14 +460,19 @@ class AIService implements AIProviderAdapter {
     return response;
   }
 
-  async streamWithRag(userInput: string, rag: RagContext, options?: ChatRequestOptions): Promise<Readable> {
-    const messages = buildRagMessages(userInput, rag);
-    return this.chatStream(messages, options);
-  }
+/**
+ * Stream with RAG context
+ */
+export async function streamWithRag(userInput: string, rag: RagContext, options?: ChatRequestOptions): Promise<Readable> {
+  const messages = buildRagMessages(userInput, rag);
+  return chatStream(messages, options);
+}
 
 
-  // Translation methods
-  async translateText(text: string, options: {
+/**
+ * Translate text
+ */
+export async function translateText(text: string, options: {
     sourceLanguage?: string;
     targetLanguage: string;
     model?: string;
@@ -678,7 +487,7 @@ class AIService implements AIProviderAdapter {
       textLength: text.length,
       sourceLanguage: options.sourceLanguage,
       targetLanguage: options.targetLanguage,
-      adapterType: this.adapter.constructor.name
+      adapterType: getAdapter().constructor?.name || 'unknown'
     });
 
     try {
@@ -711,7 +520,7 @@ class AIService implements AIProviderAdapter {
         model: options.model
       });
 
-      const response = await this.chat(messages, {
+      const response = await chat(messages, {
         model: options.model,
         temperature: 0.1, // Low temperature for consistent translation
         maxTokens: maxTokens
@@ -735,14 +544,17 @@ class AIService implements AIProviderAdapter {
     }
   }
 
-  async detectLanguage(text: string): Promise<{
+/**
+ * Detect language
+ */
+export async function detectLanguage(text: string): Promise<{
     language: string;
     confidence: number;
     alternatives?: Array<{ language: string; confidence: number }>;
   }> {
     logger.info('🔍 Starting language detection:', {
       textLength: text.length,
-      adapterType: this.adapter.constructor.name
+      adapterType: getAdapter().constructor?.name || 'unknown'
     });
 
     try {
@@ -769,7 +581,7 @@ class AIService implements AIProviderAdapter {
         { role: 'user', content: text }
       ];
 
-      const response = await this.chat(messages, {
+      const response = await chat(messages, {
         temperature: 0.1,
         maxTokens: 200
       });
@@ -793,8 +605,10 @@ class AIService implements AIProviderAdapter {
     }
   }
 
-  // Simple chat without RAG or OpenSearch (for web search mode)
-  async simpleChat(
+/**
+ * Simple chat without RAG or OpenSearch (for web search mode)
+ */
+export async function simpleChat(
     userInput: string,
     options?: {
       tenantId?: string;
@@ -840,7 +654,7 @@ class AIService implements AIProviderAdapter {
         chatOptions.text = options.text;
       }
 
-      const response = await this.adapter.chat(messages, chatOptions);
+      const response = await getAdapter().chat(messages, chatOptions);
 
       logger.info('✅ Simple chat successful:', {
         responseLength: response.text.length,
@@ -861,8 +675,10 @@ class AIService implements AIProviderAdapter {
     }
   }
 
-  // RAG with automatic context retrieval from OpenSearch
-  async chatWithSearch(
+/**
+ * RAG with automatic context retrieval from OpenSearch
+ */
+export async function chatWithSearch(
     userInput: string, 
     searchOptions: {
       tenantId?: string;
@@ -932,7 +748,7 @@ class AIService implements AIProviderAdapter {
       const embeddingInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
       
       const embedding = await callWithRetry(
-        () => this.embed(effectiveQuery),
+        () => embed(effectiveQuery),
         'embedding generation',
         {
           maxRetries: embeddingMaxRetries,
@@ -1107,81 +923,8 @@ class AIService implements AIProviderAdapter {
         llmChunkSample: llmContextChunkIds.slice(0, 5)
       });
 
-      const documentMatchesMap = new Map<string, {
-        doc_id?: string;
-        original_file_name?: string;
-        s3_url?: string;
-        s3_key?: string;
-        bestScore: number;
-        totalMatches: number;
-        pageNumbersSet: Set<number>;
-        topSnippets: DocumentSnippet[];
-      }>();
-
-      for (const result of displayResults) {
-        const docKey = result?.doc_id || result?.s3_key || result?.original_file_name || result?.chunk_id;
-        if (!docKey) continue;
-
-        const entry = documentMatchesMap.get(docKey) ?? {
-          doc_id: result.doc_id,
-          original_file_name: result.original_file_name,
-          s3_url: result.s3_url,
-          s3_key: result.s3_key,
-          bestScore: typeof result.score === 'number' && Number.isFinite(result.score) ? result.score : 0,
-          totalMatches: 0,
-          pageNumbersSet: new Set<number>(),
-          topSnippets: [] as DocumentSnippet[]
-        };
-
-        entry.totalMatches += 1;
-
-        if (typeof result.score === 'number' && Number.isFinite(result.score) && result.score > entry.bestScore) {
-          entry.bestScore = result.score;
-        }
-
-        if (result.s3_url && !entry.s3_url) {
-          entry.s3_url = result.s3_url;
-        }
-
-        if (result.s3_key && !entry.s3_key) {
-          entry.s3_key = result.s3_key;
-        }
-
-        if (result.page_number !== undefined && result.page_number !== null) {
-          entry.pageNumbersSet.add(result.page_number);
-        }
-
-        if (entry.topSnippets.length < 3 && typeof result.text === 'string' && result.text.length > 0) {
-          entry.topSnippets.push({
-            chunk_id: result.chunk_id,
-            text: result.text,
-            score: result.score,
-            page_number: result.page_number,
-            section_title: result.section_title,
-            clause_number: result.clause_number
-          });
-        }
-
-        documentMatchesMap.set(docKey, entry);
-      }
-
-      documentMatches = Array.from(documentMatchesMap.values())
-        .map(entry => ({
-          doc_id: entry.doc_id,
-          original_file_name: entry.original_file_name,
-          s3_url: entry.s3_url,
-          s3_key: entry.s3_key,
-          bestScore: entry.bestScore,
-          totalMatches: entry.totalMatches,
-          pageNumbers: Array.from(entry.pageNumbersSet).sort((a, b) => a - b),
-          topSnippets: entry.topSnippets
-        }))
-        .sort((a, b) => (b.bestScore ?? 0) - (a.bestScore ?? 0));
-
-      logger.info('📚 Aggregated document matches:', {
-        documentCount: documentMatches.length,
-        topDocument: documentMatches[0] || null
-      });
+      // Use helper function to aggregate document matches
+      documentMatches = aggregateDocumentMatches(displayResults);
 
       // Debug: Check if search results are empty
       if (searchResults.length === 0) {
@@ -1429,8 +1172,8 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
     // Generate response with RAG, including conversation history and function calling
     const conversationHistory = searchOptions.conversationHistory;
     const response = shouldProvideFunction 
-      ? await this.chatWithRagAndFunctions(userInput, ragContext, functionCallingOptions, conversationHistory, noRelevantDocsFunction)
-      : await this.chatWithRag(userInput, ragContext, { ...chatOptions }, conversationHistory); // Use regular RAG without function calling
+      ? await chatWithRagAndFunctions(userInput, ragContext, functionCallingOptions, conversationHistory, noRelevantDocsFunction)
+      : await chatWithRag(userInput, ragContext, { ...chatOptions }, conversationHistory); // Use regular RAG without function calling
     
     logger.info('✅ LLM response generated:', {
       responseLength: response.text.length,
@@ -1464,59 +1207,8 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
       } : null
     });
 
-    // Add source information to response with presigned URLs
-    const { generateSourceS3Url, sanitizeSourceText } = await import('../utils/sourceUtils');
-    const sources = await Promise.all(sourcesToUse.map(async (result) => {
-      // Log chunks that are missing S3 data
-      if (!result.s3_url || !result.s3_key) {
-        logger.info(`⚠️ Chunk ${result.chunk_id} is missing S3 data:`, {
-          chunk_id: result.chunk_id,
-          doc_id: result.doc_id,
-          has_s3_url: !!result.s3_url,
-          has_s3_key: !!result.s3_key,
-          s3_url: result.s3_url,
-          s3_key: result.s3_key
-        });
-      }
-
-      // Generate S3 URL, key, and filename using utility
-      const { s3Url, s3Key, originalFileName } = await generateSourceS3Url(
-        result.doc_id || '',
-        result.s3_key,
-        result.original_file_name,
-        result.chunk_id,
-        result.s3_url // Pass existing s3_url to preserve it
-      );
-
-      // Sanitize text using utility
-      const sanitizedText = sanitizeSourceText(result.text);
-
-      return {
-        chunk_id: result.chunk_id,
-        doc_id: result.doc_id,
-        original_file_name: originalFileName,
-        s3_url: s3Url || result.s3_url, // Use generated URL or fallback to existing
-        s3_key: s3Key,
-        text: sanitizedText,
-        score: result.score,
-        page_number: result.page_number,
-        section_title: result.section_title,
-        clause_number: result.clause_number,
-        source_context: result.source_context
-      };
-    }));
-
-    logger.info('🔍 Sources being added to response:', {
-      sourcesCount: sources.length,
-      sourcesWithS3Url: sources.filter(s => s.s3_url).length,
-      sourcesWithS3Key: sources.filter(s => s.s3_key).length,
-      sampleSource: sources[0] ? {
-        chunk_id: sources[0].chunk_id,
-        s3_url: sources[0].s3_url,
-        s3_key: sources[0].s3_key,
-        original_file_name: sources[0].original_file_name
-      } : null
-    });
+    // Use helper function to build sources
+    const sources = await buildSources(sourcesToUse);
 
     const responseWithSources: ChatResponse = {
       ...response,
@@ -1538,11 +1230,11 @@ Instead, provide helpful, constructive responses. If context is limited, answer 
     return responseWithSources;
   }
 
-  /**
-   * Chat with memory context (no RAG search)
-   * Used when query can be answered from conversation memory
-   */
-  async chatWithMemory(
+/**
+ * Chat with memory context (no RAG search)
+ * Used when query can be answered from conversation memory
+ */
+export async function chatWithMemory(
     userInput: string,
     memoryContext: string,
     conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
@@ -1608,8 +1300,8 @@ ${options.filterInstructions}\n` : ''}
     messages.push({ role: 'user', content: userInput });
 
     // Call LLM
-    const response = await this.chat(messages, {
-      model: 'gpt-5-chat-latest',
+    const response = await chat(messages, {
+      model: getDefaultModel(),
       temperature: 0.7
     });
 
@@ -1806,7 +1498,10 @@ ${options.filterInstructions}\n` : ''}
     };
   }
 
-  async streamWithSearch(
+/**
+ * Stream with search
+ */
+export async function streamWithSearch(
     userInput: string, 
     searchOptions: {
       tenantId?: string;
@@ -1824,7 +1519,7 @@ ${options.filterInstructions}\n` : ''}
 
     try {
       // Generate embedding for the user input
-      const embedding = await this.embed(userInput);
+      const embedding = await embed(userInput);
       const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
 
       // Search based on type
@@ -1906,13 +1601,13 @@ When you have document context available:
     };
 
     // Generate streaming response with RAG
-    return this.streamWithRag(userInput, ragContext, chatOptions);
+    return streamWithRag(userInput, ragContext, chatOptions);
   }
 
-  /**
-   * Analyze an image using GPT-4o vision
-   */
-  async analyzeImage(options: ImageAnalysisOptions): Promise<string> {
+/**
+ * Analyze an image using GPT-4o vision
+ */
+export async function analyzeImage(options: ImageAnalysisOptions): Promise<string> {
     const {
       image,
       mimeType,
@@ -1977,10 +1672,10 @@ When you have document context available:
     }
   }
 
-  /**
-   * Enhanced RAG with task planning, contextual retrieval, and context window management
-   */
-  async chatWithEnhancedRAG(
+/**
+ * Enhanced RAG with task planning, contextual retrieval, and context window management
+ */
+export async function chatWithEnhancedRAG(
     userInput: string,
     searchOptions: {
       tenantId?: string;
@@ -2029,7 +1724,8 @@ When you have document context available:
         );
       }
 
-      // Determine retrieval strategy from task plan
+      // Determine retrieval strategy from QuerySpec or task plan
+      const retrievalStrategy = searchOptions.querySpec?.retrievalStrategy || taskPlan?.retrievalStrategy;
       const strategy = taskPlan?.subTasks?.[0]?.searchStrategy || 'contextual';
       const effectiveQuery = searchOptions.querySpec?.query_text || userInput;
       
@@ -2051,7 +1747,7 @@ When you have document context available:
         const embeddingRetryInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
         
         const embedding = await callWithRetry(
-          () => this.embed(effectiveQuery),
+          () => embed(effectiveQuery),
           'embedding generation (enhanced RAG)',
           {
             maxRetries: embeddingRetryMaxRetries,
@@ -2068,9 +1764,15 @@ When you have document context available:
       let retrievalResult;
       retrievalStart = Date.now();
 
+      // Route based on retrievalStrategy from QuerySpec
+      const { RetrievalStrategy } = await import('../types/taskPlanning');
+      
       // Override strategy for exact match queries - use simple hybrid search
-      if (isExactMatch) {
-        logger.info('🎯 Exact match query detected, using simple hybrid search with exact match boosting');
+      if (isExactMatch || retrievalStrategy === RetrievalStrategy.SIMPLE_HYBRID) {
+        logger.info('🎯 Using simple hybrid search', { 
+          isExactMatch, 
+          retrievalStrategy: retrievalStrategy === RetrievalStrategy.SIMPLE_HYBRID ? 'SIMPLE_HYBRID' : 'exact match' 
+        });
         const { searchChunksHybrid } = await import('./searchService');
         
         retrievalResult = {
@@ -2086,88 +1788,81 @@ When you have document context available:
           searchTime: 0,
           strategy: 'hybrid-exact',
           metadata: {
-            exactMatchDetected: true
+            exactMatchDetected: isExactMatch
           }
         };
+      } else if (retrievalStrategy === RetrievalStrategy.ACE_COMPLEX) {
+        // Use parallel retrieval: ACE + primary strategy
+        const { executeParallelRetrieval } = await import('./parallelRetrievalService');
+        const { mergeRetrievalResults } = await import('./contextMergerService');
+
+        // Determine primary strategy
+        const primaryStrategy = (strategy === 'recursive' && taskPlan) 
+          ? 'recursive' 
+          : (strategy === 'multi-query' ? 'multi-query' : 'contextual');
+
+        logger.info('🎯 Using ACE_COMPLEX strategy with parallel retrieval', { primaryStrategy });
+
+        // Execute parallel retrieval (ACE + primary)
+        const parallelResult = await executeParallelRetrieval({
+          query: effectiveQuery,
+          primaryStrategy: primaryStrategy as any,
+          querySpec: searchOptions.querySpec,
+          taskPlan: taskPlan,
+          tenantId: searchOptions.tenantId,
+          docId: searchOptions.docId,
+          maxResults: Math.max(searchOptions.maxResults || 50, 100),
+          minScore: searchOptions.minScore,
+          skipACE: false // Run ACE for ACE_COMPLEX strategy
+        });
+
+        // Merge results from both strategies
+        const resultsToMerge = [
+          parallelResult.primaryResult,
+          ...(parallelResult.aceResult ? [parallelResult.aceResult] : [])
+        ];
+
+        const mergedResult = mergeRetrievalResults(resultsToMerge);
+
+        // Update retrieval result with merged chunks (before reranking)
+        retrievalResult = {
+          ...mergedResult,
+          chunks: mergedResult.chunks,
+          totalCount: mergedResult.chunks.length
+        };
       } else {
-        // Use planned strategy for non-exact queries
-        switch (strategy) {
-        case 'contextual':
-          // Detect relationship queries and retrieve more chunks
-          const { isRelationshipQuery: isRelationshipQueryForRetrieval } = await import('../utils/queryTypeDetection');
-          const isRelationship = isRelationshipQueryForRetrieval(effectiveQuery, searchOptions.querySpec);
-          
-          retrievalResult = await contextualRetrieve({
-            query: effectiveQuery,
-            querySpec: searchOptions.querySpec,
-            taskPlan: taskPlan,
-            strategy: 'contextual',
-            maxResults: isRelationship 
-              ? Math.max(searchOptions.maxResults || 100, 100)  // Get more for relationship queries
-              : (searchOptions.maxResults || 50),
-            rerank: true,
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId,
-            minScore: isRelationship 
-              ? (searchOptions.minScore || 0.3)  // Lower minScore for relationship queries
-              : searchOptions.minScore
-          });
-          break;
+        // PRIMARY_MULTI_QUERY strategy - skip ACE, use primary strategy only
+        const { executeParallelRetrieval } = await import('./parallelRetrievalService');
+        const { mergeRetrievalResults } = await import('./contextMergerService');
 
-        case 'multi-query':
-          retrievalResult = await multiQueryRetrieve(effectiveQuery, {
-            query: effectiveQuery,
-            taskPlan: taskPlan,
-            numVariations: 3,
-            maxResults: Math.max(searchOptions.maxResults || 50, 100),  // Get more results
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId,
-            minScore: searchOptions.minScore
-          });
-          break;
+        // Determine primary strategy
+        const primaryStrategy = (strategy === 'recursive' && taskPlan) 
+          ? 'recursive' 
+          : (strategy === 'multi-query' ? 'multi-query' : 'contextual');
 
-        case 'recursive':
-          if (taskPlan) {
-            retrievalResult = await recursiveRetrieve(taskPlan, {
-              taskPlan: taskPlan,
-              tenantId: searchOptions.tenantId,
-              docId: searchOptions.docId,
-              maxResults: Math.max(searchOptions.maxResults || 50, 100),  // Get more results
-              minScore: searchOptions.minScore
-            });
-          } else {
-            // Fallback to contextual
-            retrievalResult = await contextualRetrieve({
-              query: effectiveQuery,
-              querySpec: searchOptions.querySpec,
-              strategy: 'contextual',
-              maxResults: Math.max(searchOptions.maxResults || 50, 100),  // Get more results
-              tenantId: searchOptions.tenantId,
-              docId: searchOptions.docId,
-              minScore: searchOptions.minScore
-            });
-          }
-          break;
+        logger.info('🎯 Using PRIMARY_MULTI_QUERY strategy (skipping ACE)', { primaryStrategy });
 
-        default:
-          // Fallback to contextual
-          retrievalResult = await contextualRetrieve({
-            query: effectiveQuery,
-            querySpec: searchOptions.querySpec,
-            taskPlan: taskPlan,
-            strategy: 'contextual',
-            maxResults: Math.max(searchOptions.maxResults || 50, 100),  // Get more results
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId,
-            minScore: searchOptions.minScore
-          });
-        }
+        // Execute parallel retrieval but skip ACE
+        const parallelResult = await executeParallelRetrieval({
+          query: effectiveQuery,
+          primaryStrategy: primaryStrategy as any,
+          querySpec: searchOptions.querySpec,
+          taskPlan: taskPlan,
+          tenantId: searchOptions.tenantId,
+          docId: searchOptions.docId,
+          maxResults: Math.max(searchOptions.maxResults || 50, 100),
+          minScore: searchOptions.minScore,
+          skipACE: true // Skip ACE for PRIMARY_MULTI_QUERY
+        });
+
+        // Use only primary result (no ACE)
+        retrievalResult = parallelResult.primaryResult;
       }
 
       const retrievalLatency = Date.now() - retrievalStart;
 
-      // Rerank results if enabled (skip for exact match queries to preserve exact matches)
-      let finalChunks = retrievalResult.chunks;
+      // Rerank results FIRST (before diversity selection) if enabled (skip for exact match queries to preserve exact matches)
+      let rerankedChunks = retrievalResult.chunks;
       if (retrievalResult.chunks.length > 0 && !isExactMatch) {
         rerankingStart = Date.now();
         
@@ -2183,26 +1878,29 @@ When you have document context available:
           : baseRerankerMinScore;
         
         const useDynamicLimit = searchOptions.useDynamicLimit !== false; // Default to true
-        const maxDynamicLimit = searchOptions.maxDynamicLimit || searchOptions.llmLimit || 50;
+        // Don't limit here - hybrid approach will handle selection and summarization
+        // Set a high limit to ensure all relevant chunks are considered
+        const maxDynamicLimit = searchOptions.maxDynamicLimit || 200; // Increased from 50 to 200
         
         if (useDynamicLimit) {
-          // Rerank all chunks and filter by score threshold
-          finalChunks = await rerankResults(
+          // Rerank all chunks and filter by score threshold, but don't limit count
+          // Hybrid approach will handle the final selection and summarization
+          rerankedChunks = await rerankResults(
             effectiveQuery,
             retrievalResult.chunks,
             {
               returnAll: true,
               minScore: rerankerMinScore,
-              maxLimit: maxDynamicLimit
+              maxLimit: maxDynamicLimit // High limit - hybrid will decide what to use
             }
           );
           
           // FALLBACK: If too few chunks passed threshold, include more
           // For relationship queries, be more lenient
           const minChunksThreshold = isRelationship ? 10 : 5;
-          if (finalChunks.length < minChunksThreshold && retrievalResult.chunks.length > 0) {
+          if (rerankedChunks.length < minChunksThreshold && retrievalResult.chunks.length > 0) {
             logger.warn('⚠️ Too few chunks passed reranker threshold, using fallback', {
-              qualifiedChunks: finalChunks.length,
+              qualifiedChunks: rerankedChunks.length,
               minRequired: minChunksThreshold,
               totalRetrieved: retrievalResult.chunks.length,
               isRelationshipQuery: isRelationship
@@ -2210,18 +1908,18 @@ When you have document context available:
             
             // Include top chunks even if below threshold, but prioritize those that passed
             const chunksNotIncluded = retrievalResult.chunks
-              .filter(c => !finalChunks.some(fc => fc.chunk_id === c.chunk_id));
+              .filter(c => !rerankedChunks.some(fc => fc.chunk_id === c.chunk_id));
             
             // Add top chunks that didn't pass threshold
-            const chunksToAdd = chunksNotIncluded.slice(0, Math.max(minChunksThreshold, maxDynamicLimit - finalChunks.length));
-            finalChunks = [...finalChunks, ...chunksToAdd];
+            const chunksToAdd = chunksNotIncluded.slice(0, Math.max(minChunksThreshold, maxDynamicLimit - rerankedChunks.length));
+            rerankedChunks = [...rerankedChunks, ...chunksToAdd];
             
             logger.info('🔄 Fallback applied:', {
-              originalQualified: finalChunks.length - chunksToAdd.length,
+              originalQualified: rerankedChunks.length - chunksToAdd.length,
               fallbackAdded: chunksToAdd.length,
-              finalCount: finalChunks.length,
-              avgScore: finalChunks.length > 0 
-                ? finalChunks.reduce((sum, c) => sum + (c.score || 0), 0) / finalChunks.length 
+              finalCount: rerankedChunks.length,
+              avgScore: rerankedChunks.length > 0 
+                ? rerankedChunks.reduce((sum, c) => sum + (c.score || 0), 0) / rerankedChunks.length 
                 : 0
             });
           }
@@ -2230,57 +1928,133 @@ When you have document context available:
             isRelationshipQuery: isRelationship,
             rerankerMinScore,
             maxDynamicLimit,
-            qualifiedChunks: finalChunks.length,
+            qualifiedChunks: rerankedChunks.length,
             totalRetrieved: retrievalResult.chunks.length
           });
         } else {
-          // Fallback to fixed limit
-          finalChunks = await rerankResults(
+          // Fallback: rerank but don't limit - let hybrid handle it
+          // Pass a high number to ensure all reranked chunks are considered
+          rerankedChunks = await rerankResults(
             effectiveQuery,
             retrievalResult.chunks,
-            searchOptions.llmLimit || 20
+            Math.max(searchOptions.llmLimit || 20, 200) // At least 200, let hybrid decide
           );
         }
         
         const rerankingLatency = Date.now() - rerankingStart;
         logger.info('✅ Reranking complete:', { 
           latency: rerankingLatency, 
-          results: finalChunks.length,
+          results: rerankedChunks.length,
           method: useDynamicLimit ? 'dynamic' : 'fixed',
           isRelationshipQuery: isRelationship
         });
       } else if (isExactMatch) {
         logger.info('⏭️ Skipping reranking for exact match query to preserve exact matches');
-        // Still limit results - use default of 20 if not specified
-        finalChunks = retrievalResult.chunks.slice(0, searchOptions.llmLimit || 20);
+        // Don't limit here - let hybrid approach handle it to ensure all chunks are considered
+        rerankedChunks = retrievalResult.chunks;
       }
 
-      // Apply context window management
-      const model = chatOptions?.model || process.env.OPENAI_MODEL || 'gpt-5-latest';
-      const { selectedChunks, truncated } = selectChunksForLLM(
+      // NOW apply diversity-aware chunk selection using reranked scores
+      let finalChunks = rerankedChunks;
+      if (rerankedChunks.length > 0 && !isExactMatch) {
+        const { selectDiverseChunks } = await import('./multiDocumentAnalyzer');
+        finalChunks = await selectDiverseChunks(
+          rerankedChunks,
+          {
+            query: effectiveQuery,
+            relevanceWeight: 0.7,
+            diversityWeight: 0.3,
+            minDocumentsForDiversity: 3,
+            maxDocumentsToAnalyze: 20
+          },
+          Math.max(searchOptions.maxResults || 50, 100)
+        );
+        
+        logger.info('🎯 Diversity selection complete:', {
+          inputChunks: rerankedChunks.length,
+          outputChunks: finalChunks.length
+        });
+      }
+
+      // Apply context window management with hybrid approach
+      // ALWAYS use hybrid when we have more chunks than can fit in context window
+      const model = chatOptions?.model || process.env.OPENAI_MODEL || 'gpt-5.1';
+      
+      // Build answer type map from diversity analysis if available
+      let answerTypeMap: Map<string, import('../types/retrievalStrategies').AnswerTypeCategory[]> | undefined;
+      if (finalChunks.length > 0 && !isExactMatch) {
+        try {
+          const { analyzeDocumentDiversity } = await import('./multiDocumentAnalyzer');
+          const diversityAnalyses = await analyzeDocumentDiversity(finalChunks, {
+            query: effectiveQuery,
+            relevanceWeight: 0.7,
+            diversityWeight: 0.3,
+            minDocumentsForDiversity: 2,
+            maxDocumentsToAnalyze: 20
+          });
+          
+          // Build map: doc_id -> answer types
+          answerTypeMap = new Map();
+          for (const analysis of diversityAnalyses) {
+            if (analysis.answerTypes.length > 0) {
+              answerTypeMap.set(analysis.doc_id, analysis.answerTypes);
+            }
+          }
+          
+          logger.info('📊 Answer type map built:', {
+            documentsWithTypes: answerTypeMap.size,
+            uniqueAnswerTypes: new Set(Array.from(answerTypeMap.values()).flat()).size
+          });
+        } catch (error) {
+          logger.warn('Failed to build answer type map, continuing without it:', error);
+        }
+      }
+
+      // Use hybrid approach when chunks > 20 or multiple answer types detected
+      const { selectChunksWithHybridApproach } = await import('../utils/contextWindowManager');
+      const hybridResult = await selectChunksWithHybridApproach(
         finalChunks,
         model,
         userInput,
-        searchOptions.conversationHistory
+        answerTypeMap,
+        searchOptions.conversationHistory,
+        20 // Threshold: use hybrid when chunks > 20
       );
 
-      // Log retrieval stats: OpenSearch results vs LLM input
-      console.log(`📊 RAG Stats: OpenSearch=${retrievalResult.chunks.length} chunks → LLM=${selectedChunks.length} chunks`);
-
-      if (truncated) {
-        logger.warn('⚠️ Context window truncated, using large document handling');
-        const largeDocResult = await handleLargeDocumentSet(finalChunks, model, userInput);
-        // Use summarized context
-        selectedChunks.length = 0;
+      // Use selected chunks from hybrid result
+      const selectedChunks = hybridResult.selectedChunks;
+      
+      // If we have summarized chunks, add them as a special chunk for sources tracking
+      if (hybridResult.summarizedChunks.length > 0) {
+        // Extract summary text from context (everything after the first "##" section)
+        const summaryParts = hybridResult.context.split('\n\n## ');
+        const summaryText = summaryParts.length > 1 
+          ? summaryParts.slice(1).join('\n\n## ') 
+          : hybridResult.context;
+        
         selectedChunks.push({
           chunk_id: 'summarized',
           doc_id: 'multiple',
-          text: largeDocResult.context,
-          score: 0.8
+          text: summaryText,
+          score: 0.7,
+          original_file_name: `Summary of ${hybridResult.summarizedChunks.length} additional documents`
         } as any);
       }
 
-      // Build RAG context
+      // Log retrieval stats: OpenSearch results vs LLM input
+      console.log(`📊 RAG Stats: OpenSearch=${retrievalResult.chunks.length} chunks → LLM=${selectedChunks.length} chunks (${hybridResult.method})`);
+
+      logger.info('✅ Context window management complete:', {
+        method: hybridResult.method,
+        selectedChunks: hybridResult.selectedChunks.length,
+        summarizedChunks: hybridResult.summarizedChunks.length,
+        answerTypeCoverage: Array.from(hybridResult.answerTypeCoverage.entries()).map(([type, covered]) => ({
+          type,
+          covered
+        }))
+      });
+
+      // Build RAG context - use the full context from hybrid result
       const retrievedContexts = selectedChunks.map((chunk, index) => ({
         id: chunk.chunk_id || `chunk-${index}`,
         text: chunk.text || '',
@@ -2293,14 +2067,17 @@ When you have document context available:
         }
       }));
 
+      // Build RAG context - use full context from hybrid result if available
       const ragContext: RagContext = {
         systemPrompt: RAG_SYSTEM_PROMPT,
-        retrievedContexts
+        retrievedContexts,
+        // Include full context from hybrid approach for LLM
+        fullContext: hybridResult.method === 'hybrid' ? hybridResult.context : undefined
       };
 
       // Generate response
       generationStart = Date.now();
-      const response = await this.chatWithRag(
+      const response = await chatWithRag(
         userInput,
         ragContext,
         chatOptions,
@@ -2332,8 +2109,17 @@ When you have document context available:
         complexity: taskPlan?.estimatedComplexity
       });
 
-      // Build document matches from finalChunks (not just retrievalResult.documents)
-      // This ensures all qualifying documents are included
+      // Build document matches ONLY from chunks actually sent to LLM (selectedChunks)
+      // Filter by relevance score to ensure only relevant documents are shown
+      // Only show documents with score >= 0.5 (configurable threshold)
+      const MIN_RELEVANCE_SCORE = 0.5;
+      
+      const relevantChunksForDocMatches = selectedChunks
+        .filter(chunk => {
+          if (chunk.chunk_id === 'summarized') return false; // Exclude summarized placeholder
+          return (chunk.score || 0) >= MIN_RELEVANCE_SCORE;
+        });
+      
       const docMap = new Map<string, {
         doc_id: string;
         original_file_name: string;
@@ -2345,7 +2131,7 @@ When you have document context available:
         topSnippets: Array<{ chunk_id: string; text: string; score: number; page_number?: number }>;
       }>();
       
-      for (const chunk of finalChunks) {
+      for (const chunk of relevantChunksForDocMatches) {
         const docId = chunk.doc_id || 'unknown';
         const docName = chunk.original_file_name || docId;
         const score = chunk.score || 0;
@@ -2391,57 +2177,114 @@ When you have document context available:
         }
       }
       
-      const documentMatches: DocumentMatch[] = Array.from(docMap.values()).map(doc => ({
-        doc_id: doc.doc_id,
-        original_file_name: doc.original_file_name,
-        s3_url: doc.s3_url,
-        s3_key: doc.s3_key,
-        bestScore: doc.bestScore,
-        totalMatches: doc.totalMatches,
-        pageNumbers: Array.from(doc.pageNumbers).sort((a, b) => a - b),
-        topSnippets: doc.topSnippets
-      }));
+      const documentMatches: DocumentMatch[] = Array.from(docMap.values())
+        .map(doc => ({
+          doc_id: doc.doc_id,
+          original_file_name: doc.original_file_name,
+          s3_url: doc.s3_url,
+          s3_key: doc.s3_key,
+          bestScore: doc.bestScore,
+          totalMatches: doc.totalMatches,
+          pageNumbers: Array.from(doc.pageNumbers).sort((a, b) => a - b),
+          topSnippets: doc.topSnippets
+        }))
+        .sort((a, b) => (b.bestScore || 0) - (a.bestScore || 0)); // Sort by best score descending
+      
+      logger.info('📚 Document matches filtered:', {
+        totalRelevantChunks: relevantChunksForDocMatches.length,
+        uniqueDocuments: documentMatches.length,
+        avgScore: documentMatches.length > 0 
+          ? documentMatches.reduce((sum, d) => sum + (d.bestScore || 0), 0) / documentMatches.length 
+          : 0,
+        minScore: documentMatches.length > 0 
+          ? Math.min(...documentMatches.map(d => d.bestScore || 0))
+          : 0
+      });
 
-      // Build sources from ALL finalChunks (not just selectedChunks for LLM)
-      // This ensures all qualifying documents are shown in frontend
-      const sources = finalChunks.map(chunk => ({
-        chunk_id: chunk.chunk_id || '',
-        doc_id: chunk.doc_id || '',
-        original_file_name: chunk.original_file_name,
-        s3_url: chunk.s3_url,
-        s3_key: chunk.s3_key,
-        text: chunk.text || '',
-        score: chunk.score || 0,
-        page_number: chunk.page_number,
-        section_title: chunk.section_title,
-        clause_number: chunk.clause_number
-      }));
+      // Build sources ONLY from chunks actually sent to LLM (selectedChunks)
+      // Filter out low-relevance chunks and the "summarized" placeholder chunk
+      // Use same MIN_RELEVANCE_SCORE as document matches
+      
+      const relevantChunksForSources = selectedChunks
+        .filter(chunk => {
+          // Exclude the "summarized" placeholder chunk
+          if (chunk.chunk_id === 'summarized') return false;
+          // Only include chunks with sufficient relevance score
+          const score = chunk.score || 0;
+          return score >= MIN_RELEVANCE_SCORE;
+        })
+        .sort((a, b) => (b.score || 0) - (a.score || 0)); // Sort by score descending
+      
+      logger.info('📋 Filtering sources for frontend:', {
+        totalSelectedChunks: selectedChunks.length,
+        relevantChunks: relevantChunksForSources.length,
+        minScore: MIN_RELEVANCE_SCORE,
+        excludedChunks: selectedChunks.length - relevantChunksForSources.length,
+        topScores: relevantChunksForSources.slice(0, 5).map(c => ({
+          chunk_id: c.chunk_id,
+          score: c.score,
+          doc_name: c.original_file_name
+        }))
+      });
+      
+      const sources = await buildSources(
+        relevantChunksForSources.map(chunk => ({
+          chunk_id: chunk.chunk_id || '',
+          doc_id: chunk.doc_id || '',
+          original_file_name: chunk.original_file_name,
+          s3_url: chunk.s3_url,
+          s3_key: chunk.s3_key,
+          text: chunk.text || '',
+          score: chunk.score || 0,
+          page_number: chunk.page_number,
+          section_title: chunk.section_title,
+          clause_number: chunk.clause_number
+        }))
+      );
+      
+      const finalSources = sources || [];
       
       logger.info('📊 Sources built for frontend:', {
-        totalSources: sources.length,
+        totalSources: finalSources.length,
         uniqueDocuments: documentMatches.length,
         selectedForLLM: selectedChunks.length,
-        note: 'All qualifying chunks included in sources for frontend display'
+        relevantSources: relevantChunksForSources.length,
+        note: 'Only relevant chunks (score >= 0.5) included in sources'
       });
 
       return {
         ...response,
-        sources,
+        sources: finalSources,
         documentMatches,
         llmContextChunkIds: selectedChunks.map(c => c.chunk_id || '')
       };
     } catch (error) {
       logger.error('❌ Enhanced RAG failed:', error);
       // Fallback to standard RAG
-      return this.chatWithSearch(userInput, searchOptions, chatOptions, searchOptions.querySpec);
+      return chatWithSearch(userInput, searchOptions, chatOptions, searchOptions.querySpec);
     }
   }
 
-}
-
-// Singleton export for global use
-export const aiService = new AIService();
+// Backward-compatible export object for existing code
+export const aiService = {
+  chat,
+  chatStream,
+  embed,
+  chatWithRag,
+  chatWithRagAndFunctions,
+  streamWithRag,
+  translateText,
+  detectLanguage,
+  simpleChat,
+  chatWithSearch,
+  chatWithMemory,
+  streamWithSearch,
+  analyzeImage,
+  chatWithEnhancedRAG,
+};
 
 export default aiService;
+
+
 
 

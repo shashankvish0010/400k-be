@@ -5,7 +5,7 @@
  */
 
 import { QuerySpec, ConversationContext } from '../types/queryTransformation';
-import { TaskPlan, TaskType, SubTask, TaskPlanningResult } from '../types/taskPlanning';
+import { TaskPlan, TaskType, SubTask, TaskPlanningResult, RetrievalStrategy } from '../types/taskPlanning';
 import { getTaskPlanningPrompt, getTaskClassificationPrompt } from '../prompts/taskPlanningPrompts';
 import { callWithRetry } from '../utils/llmClient';
 import { ChatResponse } from './aiService';
@@ -35,9 +35,58 @@ export async function planTask(
   });
 
   try {
+    // Check for filter refinements first
+    const conversationHistory = context?.recentMessages?.map(m => ({
+      type: m.type,
+      content: m.content
+    })) || [];
+    const filterRefinement = detectFilterRefinement(query, conversationHistory);
+    
+    if (filterRefinement.isRefinement) {
+      logger.info('🔄 Detected filter refinement query');
+      return createFilterRefinementPlan(query, querySpec, filterRefinement.refinementType!);
+    }
+    
+    // Check for document reference queries
+    const docReference = detectDocumentReferenceQuery(query, context);
+    if (docReference.isDocumentReference && docReference.shouldTriggerRAG) {
+      logger.info('📄 Detected document reference query without doc in memory, treating as retrieval task');
+      // Override task type to APPEARANCE_REQUIREMENT or COMPLEX_FACT
+      const taskType = query.toLowerCase().includes('appear') || query.toLowerCase().includes('examination')
+        ? 'APPEARANCE_REQUIREMENT'
+        : 'COMPLEX_FACT';
+      querySpec.taskType = taskType;
+    }
+    
+    // Check for relationship queries
+    const relationship = detectRelationshipQuery(query, querySpec);
+    if (relationship.isRelationship) {
+      logger.info('🔗 Detected relationship query', { entities: relationship.entities });
+      querySpec.taskType = 'RELATIONSHIP';
+      querySpec.mustHaveEntities = relationship.entities;
+    }
+    
     // Use LLM to create task plan
-    const taskType = await classifyTaskType(query, querySpec);
-    const subTasks = await generateSubTasks(taskType, query, querySpec);
+    const taskType = querySpec.taskType || await classifyTaskType(query, querySpec, context);
+    const retrievalStrategy = mapTaskTypeToStrategy(taskType, querySpec);
+    
+    // Only create sub-tasks for ACE_COMPLEX strategy (ACE handles its own decomposition)
+    let subTasks: SubTask[] = [];
+    if (retrievalStrategy === RetrievalStrategy.ACE_COMPLEX) {
+      // For ACE, create a single sub-task that will trigger ACE decomposition
+      subTasks = [{
+        step: 1,
+        description: 'Gather context using ACE strategy (decomposition handled by ACE)',
+        searchQuery: querySpec.query_text || query,
+        searchStrategy: 'ace',
+        extractionNeeded: false,
+        aggregationNeeded: false,
+        dependsOn: []
+      }];
+    } else {
+      // For other strategies, generate sub-tasks normally
+      subTasks = await generateSubTasks(taskType, query, querySpec);
+    }
     
     const plan: TaskPlan = {
       taskType,
@@ -46,7 +95,8 @@ export async function planTask(
       requiresMultiStep: subTasks.length > 1,
       estimatedComplexity: estimateComplexity({ taskType, subTasks } as TaskPlan),
       confidence: querySpec.confidence,
-      reasoning: `Task type: ${taskType}, ${subTasks.length} sub-task(s)`
+      reasoning: `Task type: ${taskType}, Strategy: ${retrievalStrategy}, ${subTasks.length} sub-task(s)`,
+      retrievalStrategy
     };
 
     // Validate plan
@@ -57,6 +107,7 @@ export async function planTask(
 
     logger.info('✅ Task plan created:', {
       taskType: plan.taskType,
+      retrievalStrategy: plan.retrievalStrategy,
       subTasks: plan.subTasks.length,
       complexity: plan.estimatedComplexity,
       requiresAggregation: plan.requiresAggregation
@@ -70,15 +121,61 @@ export async function planTask(
 }
 
 /**
- * Classify task type using LLM
+ * Map task type to retrieval strategy
+ */
+function mapTaskTypeToStrategy(taskType: TaskType, querySpec: QuerySpec): RetrievalStrategy {
+  if (taskType === 'LISTING') {
+    return RetrievalStrategy.SIMPLE_HYBRID;
+  }
+  if (taskType === 'FACT' || taskType === 'RELATIONSHIP') {
+    return RetrievalStrategy.PRIMARY_MULTI_QUERY;
+  }
+  // For COMPLEX_FACT, only use ACE if:
+  // - Confidence is low (< 0.7), OR
+  // - Query is long (> 20 words), OR
+  // - Query explicitly marked as complex
+  if (taskType === 'COMPLEX_FACT') {
+    const queryLength = (querySpec.query_text?.split(/\s+/).length || 0);
+    const isComplex = (querySpec.confidence || 1) < 0.7 || 
+                      queryLength > 20 ||
+                      querySpec.notes?.toLowerCase().includes('complex');
+    return isComplex ? RetrievalStrategy.ACE_COMPLEX : RetrievalStrategy.PRIMARY_MULTI_QUERY;
+  }
+  // APPEARANCE_REQUIREMENT always uses ACE (complex queries about appearances)
+  if (taskType === 'APPEARANCE_REQUIREMENT') {
+    return RetrievalStrategy.ACE_COMPLEX;
+  }
+  // Default to PRIMARY_MULTI_QUERY for other types
+  return RetrievalStrategy.PRIMARY_MULTI_QUERY;
+}
+
+/**
+ * Classify task type using LLM (with heuristic pre-check)
  */
 async function classifyTaskType(
   query: string,
-  querySpec: QuerySpec
+  querySpec: QuerySpec,
+  context?: ConversationContext
 ): Promise<TaskType> {
+  // First try heuristic classification (no LLM call)
+  const heuristicResult = classifyTaskTypeHeuristic(query, querySpec);
+  
+  // Check if heuristic is confident (not GENERAL_QA for simple queries)
+  const isHeuristicConfident = heuristicResult !== 'GENERAL_QA' || 
+    query.split(/\s+/).length < 10; // Short queries are likely GENERAL_QA
+  
+  if (isHeuristicConfident) {
+    logger.info('✅ Using heuristic classification (no LLM call)', { taskType: heuristicResult });
+    return heuristicResult;
+  }
+  
+  // Only call LLM if heuristic is uncertain
   try {
     const service = await getAIService();
     const prompt = getTaskClassificationPrompt(query);
+    
+    // Use cheaper model for classification
+    const classificationModel = process.env.CLASSIFICATION_MODEL || 'gpt-3.5-turbo';
     
     const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
     const initialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '1000', 10);
@@ -87,6 +184,7 @@ async function classifyTaskType(
       () => service.chat([
         { role: 'user', content: prompt }
       ], {
+        model: classificationModel,
         maxTokens: 200,
         temperature: 0.1
       }),
@@ -106,17 +204,21 @@ async function classifyTaskType(
       const taskType = parsed.taskType as TaskType;
       
       // Validate task type
-      const validTypes: TaskType[] = ['LISTING', 'AGGREGATION', 'COMPARISON', 'EXTRACTION', 'SUMMARIZATION', 'LOOKUP', 'GENERAL_QA'];
+      const validTypes: TaskType[] = [
+        'LISTING', 'AGGREGATION', 'COMPARISON', 'EXTRACTION', 'SUMMARIZATION', 'LOOKUP', 'GENERAL_QA',
+        'FACT', 'RELATIONSHIP', 'APPEARANCE_REQUIREMENT', 'FILTER_REFINEMENT', 'SORT_REFINEMENT', 'COMPLEX_FACT'
+      ];
       if (validTypes.includes(taskType)) {
+        logger.info('✅ LLM classification successful', { taskType, model: classificationModel });
         return taskType;
       }
     }
   } catch (error) {
-    logger.warn('Failed to classify task type with LLM:', error);
+    logger.warn('Failed to classify task type with LLM, using heuristic:', error);
   }
 
   // Fallback: heuristic classification
-  return classifyTaskTypeHeuristic(query, querySpec);
+  return heuristicResult;
 }
 
 /**
@@ -162,6 +264,30 @@ function classifyTaskTypeHeuristic(
   if (lowerQuery.includes('find ') || lowerQuery.includes('search for') || 
       lowerQuery.includes('locate') || querySpec.doc_refs?.length) {
     return 'LOOKUP';
+  }
+  
+  // Relationship keywords
+  if (lowerQuery.includes('contact') || lowerQuery.includes('involvement') || 
+      lowerQuery.includes('relationship') || lowerQuery.includes('dealings') ||
+      lowerQuery.includes('communications') || lowerQuery.includes('between')) {
+    return 'RELATIONSHIP';
+  }
+  
+  // Appearance requirement keywords
+  if (lowerQuery.includes('appear') && (lowerQuery.includes('when') || lowerQuery.includes('time') || 
+      lowerQuery.includes('examination') || lowerQuery.includes('hearing'))) {
+    return 'APPEARANCE_REQUIREMENT';
+  }
+  
+  // Complex fact detection (long queries or low confidence)
+  if ((querySpec.confidence || 1) < 0.7 || query.split(/\s+/).length > 20) {
+    return 'COMPLEX_FACT';
+  }
+  
+  // Simple fact queries
+  if (lowerQuery.includes('what is') || lowerQuery.includes('who is') || 
+      lowerQuery.includes('when did') || lowerQuery.includes('where is')) {
+    return 'FACT';
   }
   
   return 'GENERAL_QA';
@@ -226,6 +352,7 @@ async function generateSubTasks(
 
 /**
  * Heuristic sub-task generation
+ * Enhanced to recognize queries asking for multiple answer types
  */
 function generateSubTasksHeuristic(
   taskType: TaskType,
@@ -233,6 +360,43 @@ function generateSubTasksHeuristic(
   querySpec: QuerySpec
 ): SubTask[] {
   const subTasks: SubTask[] = [];
+  const queryLower = query.toLowerCase();
+
+  // Detect queries asking for "when and in what manner" or multiple event types
+  const asksForMultipleEventTypes = (
+    (queryLower.includes('when') && (queryLower.includes('appear') || queryLower.includes('summon'))) ||
+    (queryLower.includes('appear') && (queryLower.includes('examination') || queryLower.includes('deposition'))) ||
+    (queryLower.includes('appear') && queryLower.includes('court'))
+  );
+
+  // If query asks for multiple event types, create sub-tasks for each
+  if (asksForMultipleEventTypes) {
+    logger.info('🔍 Detected query asking for multiple event types, creating specialized sub-tasks');
+    
+    // Sub-task 1: Find court appearance dates and methods
+    subTasks.push({
+      step: 1,
+      description: 'Find court appearance dates and methods (subpoenas, hearings, trials)',
+      searchQuery: `${querySpec.query_text || query} court appearance subpoena hearing trial`,
+      searchStrategy: 'contextual',
+      extractionNeeded: true,
+      aggregationNeeded: false,
+      dependsOn: []
+    });
+
+    // Sub-task 2: Find examination/deposition dates and methods
+    subTasks.push({
+      step: 2,
+      description: 'Find examination/deposition dates and methods (discovery, testimony)',
+      searchQuery: `${querySpec.query_text || query} examination deposition discovery testimony`,
+      searchStrategy: 'contextual',
+      extractionNeeded: true,
+      aggregationNeeded: false,
+      dependsOn: []
+    });
+
+    return subTasks;
+  }
 
   switch (taskType) {
     case 'LISTING':
@@ -302,6 +466,124 @@ function generateSubTasksHeuristic(
   }
 
   return subTasks;
+}
+
+/**
+ * Detect filter refinement queries
+ */
+function detectFilterRefinement(
+  query: string,
+  conversationHistory: Array<{ type: string; content: string }>
+): { isRefinement: boolean; refinementType: 'FILTER_REFINEMENT' | 'SORT_REFINEMENT' | null } {
+  const lowerQuery = query.toLowerCase();
+  const filterKeywords = ['only show', 'just show', 'filter out', 'exclude', 'remove'];
+  const sortKeywords = ['sort by', 'order by', 'arrange by'];
+  
+  // Check if previous query exists and was a LISTING
+  const hasPreviousListing = conversationHistory.length >= 2 && 
+    conversationHistory[conversationHistory.length - 2].type === 'user';
+  
+  if (filterKeywords.some(kw => lowerQuery.includes(kw))) {
+    return { isRefinement: true, refinementType: 'FILTER_REFINEMENT' };
+  }
+  if (sortKeywords.some(kw => lowerQuery.includes(kw))) {
+    return { isRefinement: true, refinementType: 'SORT_REFINEMENT' };
+  }
+  return { isRefinement: false, refinementType: null };
+}
+
+/**
+ * Detect "According to the notice..." patterns
+ */
+function detectDocumentReferenceQuery(
+  query: string,
+  memoryContext?: ConversationContext
+): { isDocumentReference: boolean; docType?: string; shouldTriggerRAG: boolean } {
+  const lowerQuery = query.toLowerCase();
+  const docReferencePatterns = [
+    /according to the (notice|order|email|agreement|document|contract)/i,
+    /under the (notice|order|email|agreement|document|contract)/i,
+    /in the (notice|order|email|agreement|document|contract)/i
+  ];
+  
+  const match = docReferencePatterns.find(pattern => pattern.test(query));
+  if (!match) {
+    return { isDocumentReference: false, shouldTriggerRAG: false };
+  }
+  
+  const docTypeMatch = query.match(/(notice|order|email|agreement|document|contract)/i);
+  const docType = docTypeMatch ? docTypeMatch[1].toLowerCase() : undefined;
+  
+  // Check if document type exists in memory
+  const hasDocInMemory = memoryContext?.activeDocuments?.some(
+    doc => doc.docName?.toLowerCase().includes(docType || '')
+  ) || false;
+  
+  // If no such doc in memory, trigger RAG
+  return {
+    isDocumentReference: true,
+    docType,
+    shouldTriggerRAG: !hasDocInMemory
+  };
+}
+
+/**
+ * Detect relationship queries
+ */
+function detectRelationshipQuery(
+  query: string,
+  querySpec: QuerySpec
+): { isRelationship: boolean; entities: string[] } {
+  const lowerQuery = query.toLowerCase();
+  const relationshipKeywords = ['contact', 'involvement', 'relationship', 'dealings', 'communications', 'between'];
+  
+  const hasRelationshipKeyword = relationshipKeywords.some(kw => lowerQuery.includes(kw));
+  
+  // Extract entities from parties or query
+  const entities: string[] = [];
+  if (querySpec.parties && querySpec.parties.length >= 2) {
+    entities.push(...querySpec.parties);
+  } else {
+    // Try to extract two entities from query (heuristic)
+    const entityPattern = /([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)/g;
+    const matches = query.match(entityPattern);
+    if (matches && matches.length >= 2) {
+      entities.push(...matches.slice(0, 2));
+    }
+  }
+  
+  return {
+    isRelationship: hasRelationshipKeyword && entities.length >= 2,
+    entities
+  };
+}
+
+/**
+ * Create filter refinement plan
+ */
+function createFilterRefinementPlan(
+  query: string,
+  querySpec: QuerySpec,
+  refinementType: 'FILTER_REFINEMENT' | 'SORT_REFINEMENT'
+): TaskPlan {
+  return {
+    taskType: refinementType,
+    subTasks: [{
+      step: 1,
+      description: `Apply ${refinementType.toLowerCase().replace('_', ' ')} to previous results`,
+      searchQuery: querySpec.query_text || query,
+      searchStrategy: 'hybrid',
+      extractionNeeded: false,
+      aggregationNeeded: false,
+      dependsOn: []
+    }],
+    requiresAggregation: false,
+    requiresMultiStep: false,
+    estimatedComplexity: 'simple',
+    confidence: querySpec.confidence || 0.8,
+    reasoning: `Filter refinement: ${refinementType}`,
+    retrievalStrategy: RetrievalStrategy.SIMPLE_HYBRID
+  };
 }
 
 /**

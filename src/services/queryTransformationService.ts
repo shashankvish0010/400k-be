@@ -18,6 +18,7 @@ import {
   JURISDICTION_KEYWORDS,
 } from '../types/queryTransformation';
 import { getQueryTransformationPrompt } from '../prompts/queryTransformationPrompts';
+import { getDefaultModel } from '../utils/modelUtils';
 import logger from '../utils/logger';
 
 // Lazy import to avoid circular dependencies
@@ -100,7 +101,7 @@ Analyze this query and extract the structured information.`;
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt }
     ], {
-      model: 'gpt-5-chat-latest',
+      model: getDefaultModel(),
       temperature: 0.1, // Low temperature for consistent extraction
     });
 
