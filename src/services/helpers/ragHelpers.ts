@@ -14,14 +14,39 @@ import { RAG_SYSTEM_PROMPT } from '../../prompts/ragPrompts';
  * @param userInput - User's input query
  * @param ctx - RAG context with retrieved documents
  * @param conversationHistory - Previous conversation messages
+ * @param querySpec - Optional QuerySpec with retrieval characteristics
  * @returns Array of ChatMessage objects ready for LLM
  */
 export function buildRagMessages(
   userInput: string, 
   ctx?: RagContext,
-  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>
+  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
+  querySpec?: import('../types/queryTransformation').QuerySpec
 ): ChatMessage[] {
-  const system = ctx?.systemPrompt || RAG_SYSTEM_PROMPT;
+  let system = ctx?.systemPrompt || RAG_SYSTEM_PROMPT;
+  
+  // Adapt system prompt based on retrieval characteristics
+  const characteristics = querySpec?.retrievalCharacteristics;
+  if (characteristics) {
+    if (characteristics.needsStructuredOutput) {
+      system += `
+
+CRITICAL FOR STRUCTURED OUTPUT:
+- List ALL items individually, do not summarize or merge
+- Format as a clear table or structured list
+- Do not drop any rows, even if the list is long
+- For "for each X, provide Y" queries, ensure every X is listed`;
+    }
+    
+    if (characteristics.requiresExhaustiveRetrieval) {
+      system += `
+
+CRITICAL FOR EXHAUSTIVE RETRIEVAL:
+- You have been given ALL matching results (not a sample)
+- Ensure your answer includes every relevant item
+- Do not say "here are some" - say "here are all"`;
+    }
+  }
   
   // Use fullContext from hybrid approach if available (includes summaries)
   // Otherwise, build context from retrievedContexts

@@ -71,6 +71,11 @@ GEMINI_REQUEST_TIMEOUT=150000  # Request timeout in milliseconds (default: 15000
 # ACE Strategy Configuration
 # ACE Strategy is automatically used as fallback when task-based RAG finds no context or low quality results
 # No configuration needed - always enabled as fallback strategy
+
+# ACE Query Translation
+# Enable automatic translation of English queries to Korean in ACE strategy
+# When enabled, English queries are translated to Korean before searching for better matching with Korean documents
+ENABLE_ACE_QUERY_TRANSLATION=true
 ```
 
 ### OpenSearch Configuration
@@ -81,6 +86,11 @@ OPENSEARCH_PASSWORD=your_opensearch_password
 EMBEDDING_DIM=1536
 OS_CHUNKS_INDEX=chunks
 OS_DOCS_INDEX=documents
+
+# Exhaustive Retrieval Configuration
+# Maximum number of results to retrieve for exhaustive queries (queries requiring "all" results)
+# Used when query characteristics indicate exhaustive retrieval is needed
+MAX_EXHAUSTIVE_RESULTS=1000
 ```
 
 ### Worker Configuration
@@ -177,6 +187,7 @@ NEXT_PUBLIC_API_URL=http://localhost:5000
 | `OCR_MAX_DISK_USAGE_MB` | Maximum disk usage for OCR files (MB) | No | 300 |
 | `OCR_POLL_INTERVAL_MS` | Polling interval for OCR jobs (ms) | No | 10000 |
 | `NEXT_PUBLIC_API_URL` | Frontend API URL | No | http://localhost:5000 |
+| `ENABLE_ACE_QUERY_TRANSLATION` | Enable automatic translation of English queries to Korean in ACE strategy | No | false |
 
 *At least one AI provider API key is required (OpenAI or Anthropic)
 *OCR API configuration is required for PDF and image text extraction

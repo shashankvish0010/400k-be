@@ -12,6 +12,7 @@ import { ConversationContext } from './queryTransformation';
  */
 export type TaskType = 
   | 'LISTING'           // "all products of X", "list all invoices"
+  | 'STRUCTURED_LISTING' // "locate all X and provide, for each Y, Z" - requires sequential sub-tasks
   | 'AGGREGATION'       // "total billing amount", "sum of all costs"
   | 'COMPARISON'        // "compare X and Y", "differences between"
   | 'EXTRACTION'        // "extract invoice details", "get contract terms"
@@ -56,8 +57,11 @@ export interface SubTask {
   searchStrategy: SearchStrategy;
   extractionNeeded?: boolean;
   aggregationNeeded?: boolean;
+  filteringNeeded?: boolean; // Post-retrieval filtering by criteria
+  structuredExtractionNeeded?: boolean; // Extract structured data (POs, invoices, etc.)
+  formattingNeeded?: boolean; // Format extracted data for output
   dependsOn?: number[]; // Steps this depends on
-  metadata?: Record<string, any>;
+  metadata?: Record<string, any>; // Additional metadata (entityType, filterCriteria, extractionSchema, etc.)
 }
 
 /**

@@ -176,6 +176,7 @@ async function executePrimaryStrategy(
       if (taskPlan) {
         const { recursiveRetrieve } = await import('./recursiveRagService');
         return await recursiveRetrieve(taskPlan, {
+          querySpec,
           taskPlan,
           tenantId,
           docId,

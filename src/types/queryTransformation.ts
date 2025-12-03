@@ -11,7 +11,28 @@ export type QueryIntent =
   | 'TOPIC_SEARCH'
   | 'MATTER_SUMMARY'
   | 'SIMILAR_CASES'
-  | 'GENERAL_QA';
+  | 'GENERAL_QA'
+  | 'LISTING_REPORT';  // For "ALL invoices/POs" queries requiring deterministic retrieval
+
+/**
+ * Retrieval characteristics that determine how queries should be processed
+ * Automatically detected during query transformation to adapt retrieval behavior
+ */
+export interface RetrievalCharacteristics {
+  requiresExhaustiveRetrieval: boolean;  // "all", "locate all", "for each", "every"
+  hasExactCodes?: string[];              // DEPRECATED: Use exactIdentifiers in QuerySpec instead
+  needsStructuredOutput: boolean;          // "provide, for each", "table format", "list all"
+  maxRetrievalSize?: number;               // Auto-determined based on exhaustive flag
+  deterministicSort: boolean;             // Needs fixed sort for consistency
+  disableQueryExpansion: boolean;          // For exact code queries
+  temperature?: number;                    // LLM temperature (0 for deterministic)
+  useDeterministicMode?: boolean;          // Skip vector search, use filters only (for LISTING_REPORT)
+  // Query structure flags for dynamic must/should clause building
+  partiesInMust?: boolean;                 // Should parties be in `must` clause? (default: false, uses should)
+  identifiersInMust?: boolean;              // Should identifiers be in `must` clause? (default: false, uses should)
+  useShouldClause?: boolean;                // Should use `should` with `minimum_should_match`? (default: true)
+  minimumShouldMatch?: number;             // Minimum should match count (default: 1)
+}
 
 export interface QuerySpec {
   intent: QueryIntent;
@@ -54,6 +75,10 @@ export interface QuerySpec {
   followupOn?: string; // Reference to previous query ID/spec
   mustHaveEntities?: string[]; // For relationship queries (entity co-occurrence)
   activeTask?: import('./taskPlanning').TaskPlan; // Current active task for stateful refinements
+  // Distinct identifiers (PO numbers, invoice numbers, case numbers, spec codes, etc.)
+  exactIdentifiers?: string[]; // ["SEA201113A", "MS16995-10B", "PO2205000065"] - LLM-extracted unique identifiers
+  // Adaptive retrieval characteristics
+  retrievalCharacteristics?: RetrievalCharacteristics; // Auto-detected characteristics for adaptive retrieval
 }
 
 export interface ConversationContext {

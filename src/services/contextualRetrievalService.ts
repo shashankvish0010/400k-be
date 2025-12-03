@@ -8,7 +8,7 @@
  */
 
 import { ContextualRetrievalOptions, RetrievalResult } from '../types/retrievalStrategies';
-import { SearchResult, searchChunksHybrid, searchChunksByVector, searchChunksByText } from './searchService';
+import { SearchResult, searchChunksHybrid, searchChunksByVector, searchChunksByText, searchChunksExhaustive } from './searchService';
 import { hasExactMatchPattern, isExactMatchQuery } from '../utils/exactMatchDetection';
 import { isRelationshipQuery } from '../utils/queryTypeDetection';
 import { callWithRetry } from '../utils/llmClient';
@@ -39,13 +39,20 @@ export async function contextualRetrieve(
   });
 
   try {
+    // Check retrieval characteristics
+    const characteristics = options.querySpec?.retrievalCharacteristics;
+    const requiresExhaustive = characteristics?.requiresExhaustiveRetrieval === true;
+    const maxRetrievalSize = characteristics?.maxRetrievalSize || options.maxResults || 50;
+    const deterministicSort = characteristics?.deterministicSort === true;
+    const disableExpansion = characteristics?.disableQueryExpansion === true;
+    
     // Check if this is an exact match query - if so, use simple hybrid search instead
-    const isExactMatch = isExactMatchQuery(options.query, options.querySpec) || hasExactMatchPattern(options.query);
+    const isExactMatch = isExactMatchQuery(options.query, options.querySpec) || hasExactMatchPattern(options.query) || disableExpansion;
     
     if (isExactMatch) {
-      logger.info('🎯 Detected exact match query, using simple hybrid search instead of contextual retrieval');
+      logger.info('🎯 Detected exact match query or expansion disabled, using simple hybrid/exhaustive search instead of contextual retrieval');
       
-      // Use simple hybrid search with original query (no expansion)
+      // Use simple hybrid/exhaustive search with original query (no expansion)
       const service = await getAIService();
       const embeddingMaxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
       const embeddingInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
@@ -64,15 +71,18 @@ export async function contextualRetrieve(
       );
       const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
       
-      const results = await callWithRetry(
-        () => searchChunksHybrid(queryVector, options.query, {
-          size: options.maxResults || 50,
+      // Use exhaustive search if required, otherwise hybrid
+      const searchFunction = requiresExhaustive ? searchChunksExhaustive : searchChunksHybrid;
+      
+      let results = await callWithRetry(
+        () => searchFunction(queryVector, options.query, {
+          size: maxRetrievalSize,
           tenantId: options.tenantId,
           docId: options.docId,
           minScore: options.minScore || 0.6,
           querySpec: options.querySpec
         }),
-        'hybrid search (exact match)',
+        requiresExhaustive ? 'exhaustive search (exact match)' : 'hybrid search (exact match)',
         {
           maxRetries: searchMaxRetries,
           initialDelay: searchInitialDelay,
@@ -81,11 +91,26 @@ export async function contextualRetrieve(
         }
       );
       
+      // Apply deterministic sorting if needed
+      if (deterministicSort) {
+        results = results.sort((a, b) => {
+          const aDate = a.created_at || '';
+          const bDate = b.created_at || '';
+          if (aDate !== bDate) {
+            return aDate.localeCompare(bDate);
+          }
+          const aId = a.chunk_id || a.doc_id || '';
+          const bId = b.chunk_id || b.doc_id || '';
+          return aId.localeCompare(bId);
+        });
+      }
+      
       const documents = buildDocumentSummary(results);
       const searchTime = Date.now() - startTime;
       
-      logger.info('✅ Simple hybrid search complete (exact match):', {
+      logger.info('✅ Simple search complete (exact match):', {
         results: results.length,
+        exhaustive: requiresExhaustive,
         searchTime
       });
       
@@ -94,11 +119,12 @@ export async function contextualRetrieve(
         documents,
         totalCount: results.length,
         searchTime,
-        strategy: 'hybrid-exact',
+        strategy: requiresExhaustive ? 'exhaustive-exact' : 'hybrid-exact',
         metadata: {
           exactMatchDetected: true,
           contextualEmbeddingUsed: false,
-          contextualBM25Used: false
+          contextualBM25Used: false,
+          exhaustiveRetrieval: requiresExhaustive
         }
       };
     }
@@ -113,16 +139,27 @@ export async function contextualRetrieve(
     const searchMaxRetries = parseInt(process.env.OPENSEARCH_MAX_RETRIES || '2', 10);
     const searchInitialDelay = parseInt(process.env.OPENSEARCH_RETRY_INITIAL_DELAY || '2000', 10);
     
+    // Use exhaustive search if required
+    const useExhaustive = requiresExhaustive;
+    
     const [vectorResults, bm25Results] = await Promise.all([
       callWithRetry(
-        () => searchChunksByVector(contextualEmbedding, {
-          size: options.maxResults || 50,
-          tenantId: options.tenantId,
-          docId: options.docId,
-          minScore: options.minScore,
-          querySpec: options.querySpec
-        }),
-        'vector search (contextual)',
+        () => useExhaustive
+          ? searchChunksExhaustive(contextualEmbedding, options.query, {
+              size: maxRetrievalSize,
+              tenantId: options.tenantId,
+              docId: options.docId,
+              minScore: options.minScore,
+              querySpec: options.querySpec
+            })
+          : searchChunksByVector(contextualEmbedding, {
+              size: maxRetrievalSize,
+              tenantId: options.tenantId,
+              docId: options.docId,
+              minScore: options.minScore,
+              querySpec: options.querySpec
+            }),
+        useExhaustive ? 'exhaustive search (contextual)' : 'vector search (contextual)',
         {
           maxRetries: searchMaxRetries,
           initialDelay: searchInitialDelay,
@@ -132,7 +169,7 @@ export async function contextualRetrieve(
       ),
       callWithRetry(
         () => searchChunksByText(contextualBM25Query, {
-          size: options.maxResults || 50,
+          size: maxRetrievalSize,
           tenantId: options.tenantId,
           docId: options.docId,
           minScore: options.minScore,
@@ -149,13 +186,29 @@ export async function contextualRetrieve(
     ]);
 
     // Fuse results
-    const fusedResults = fuseResults(vectorResults, bm25Results);
+    let fusedResults = fuseResults(vectorResults, bm25Results);
 
     // Apply contextual filters
     const filteredResults = applyContextualFilters(options.querySpec, fusedResults);
 
-    // Limit results
-    const limitedResults = filteredResults.slice(0, options.maxResults || 50);
+    // Apply deterministic sorting if needed
+    if (deterministicSort) {
+      filteredResults.sort((a, b) => {
+        const aDate = a.created_at || '';
+        const bDate = b.created_at || '';
+        if (aDate !== bDate) {
+          return aDate.localeCompare(bDate);
+        }
+        const aId = a.chunk_id || a.doc_id || '';
+        const bId = b.chunk_id || b.doc_id || '';
+        return aId.localeCompare(bId);
+      });
+    }
+
+    // Limit results (only if not exhaustive)
+    const limitedResults = requiresExhaustive
+      ? filteredResults // Keep all results for exhaustive retrieval
+      : filteredResults.slice(0, maxRetrievalSize);
 
     // Build document summary
     const documents = buildDocumentSummary(limitedResults);

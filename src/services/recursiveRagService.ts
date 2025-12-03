@@ -10,6 +10,8 @@ import { SearchResult, searchChunksHybrid } from './searchService';
 import { contextualRetrieve } from './contextualRetrievalService';
 import { multiQueryRetrieve } from './multiQueryRagService';
 import { extractDirectQuestion, generateSubQuestions, aceRetrieve } from './aceStrategyService';
+import { extractStructuredEntities, StructuredEntity } from './structuredExtractionService';
+import { filterEntities, FilterCriteria } from './filteringService';
 import logger from '../utils/logger';
 
 // Lazy import to avoid circular dependencies
@@ -46,9 +48,11 @@ export async function recursiveRetrieve(
 
     // Execute sub-tasks in order
     const allResults: SearchResult[][] = [];
+    const structuredEntities: StructuredEntity[][] = []; // Store extracted entities
     const intermediateResults: Array<{
       subTask: string;
       resultCount: number;
+      entityCount?: number;
     }> = [];
 
     for (const subTask of executionOrder) {
@@ -56,30 +60,96 @@ export async function recursiveRetrieve(
       
       // Get previous results for dependent tasks
       const previousResults = getPreviousResults(subTask, allResults, executionOrder);
+      const previousEntities = getPreviousEntities(subTask, structuredEntities, executionOrder);
       
-      // Execute sub-task
-      const subTaskResults = await executeSubTask(
-        subTask,
-        previousResults,
-        options
-      );
-      
-      allResults.push(subTaskResults);
-      intermediateResults.push({
-        subTask: subTask.description || `Step ${subTask.step}`,
-        resultCount: subTaskResults.length
-      });
-      
-      logger.info(`✅ Sub-task ${subTask.step} complete:`, {
-        resultCount: subTaskResults.length
-      });
+      // Execute sub-task based on type
+      if (subTask.structuredExtractionNeeded) {
+        // Structured extraction sub-task
+        const extractionResult = await executeStructuredExtraction(
+          subTask,
+          previousResults,
+          options
+        );
+        structuredEntities.push(extractionResult.entities);
+        intermediateResults.push({
+          subTask: subTask.description || `Step ${subTask.step}`,
+          resultCount: previousResults.length,
+          entityCount: extractionResult.entities.length
+        });
+        logger.info(`✅ Sub-task ${subTask.step} complete:`, {
+          entitiesExtracted: extractionResult.entities.length
+        });
+      } else if (subTask.filteringNeeded) {
+        // Filtering sub-task
+        const filterResult = await executeFiltering(
+          subTask,
+          previousEntities,
+          options
+        );
+        structuredEntities.push(filterResult.filteredEntities);
+        intermediateResults.push({
+          subTask: subTask.description || `Step ${subTask.step}`,
+          resultCount: 0,
+          entityCount: filterResult.filteredEntities.length
+        });
+        logger.info(`✅ Sub-task ${subTask.step} complete:`, {
+          entitiesBefore: filterResult.totalBefore,
+          entitiesAfter: filterResult.totalAfter,
+          filteredOut: filterResult.filteredOut
+        });
+      } else if (subTask.formattingNeeded) {
+        // Formatting sub-task (handled later in LLM)
+        // Just pass through previous entities
+        if (previousEntities.length > 0) {
+          structuredEntities.push(previousEntities);
+        }
+        intermediateResults.push({
+          subTask: subTask.description || `Step ${subTask.step}`,
+          resultCount: 0,
+          entityCount: previousEntities.length
+        });
+        logger.info(`✅ Sub-task ${subTask.step} complete:`, {
+          entitiesToFormat: previousEntities.length
+        });
+      } else {
+        // Regular retrieval sub-task
+        const subTaskResults = await executeSubTask(
+          subTask,
+          previousResults,
+          options
+        );
+        allResults.push(subTaskResults);
+        intermediateResults.push({
+          subTask: subTask.description || `Step ${subTask.step}`,
+          resultCount: subTaskResults.length
+        });
+        logger.info(`✅ Sub-task ${subTask.step} complete:`, {
+          resultCount: subTaskResults.length
+        });
+      }
     }
 
     // Aggregate results from all sub-tasks
     const aggregatedResults = aggregateSubTaskResults(allResults);
+    
+    // Get final structured entities (from last extraction/filtering step)
+    const finalEntities = structuredEntities.length > 0 
+      ? structuredEntities[structuredEntities.length - 1]
+      : [];
 
-    // Limit results
-    const limitedResults = aggregatedResults.slice(0, options.maxResults || 50);
+    // If we have structured entities, convert them to chunks for LLM processing
+    let finalChunks = aggregatedResults;
+    if (finalEntities.length > 0) {
+      // Convert entities to chunks for LLM formatting
+      finalChunks = convertEntitiesToChunks(finalEntities, aggregatedResults);
+    }
+
+    // Limit results (only if not exhaustive)
+    const characteristics = options.querySpec?.retrievalCharacteristics;
+    const requiresExhaustive = characteristics?.requiresExhaustiveRetrieval === true;
+    const limitedResults = requiresExhaustive
+      ? finalChunks
+      : finalChunks.slice(0, options.maxResults || 50);
 
     // Build document summary
     const documents = buildDocumentSummary(limitedResults);
@@ -89,6 +159,7 @@ export async function recursiveRetrieve(
     logger.info('✅ Recursive retrieval complete:', {
       subTasks: taskPlan.subTasks.length,
       totalResults: aggregatedResults.length,
+      finalEntities: finalEntities.length,
       finalResults: limitedResults.length,
       searchTime
     });
@@ -100,7 +171,8 @@ export async function recursiveRetrieve(
       searchTime,
       strategy: 'recursive',
       metadata: {
-        subTaskResults: intermediateResults
+        subTaskResults: intermediateResults,
+        structuredEntities: finalEntities.length > 0 ? finalEntities : undefined
       }
     };
   } catch (error) {
@@ -137,6 +209,11 @@ export async function executeSubTask(
         logger.info(`🎯 Executing ACE strategy for sub-task ${subTask.step}`);
         const { directQuestion } = await extractDirectQuestion(contextualQuery);
         const { subQuestions } = await generateSubQuestions(contextualQuery, directQuestion);
+        
+        // Check for exhaustive retrieval
+        const characteristics = options.querySpec?.retrievalCharacteristics;
+        const maxRetrievalSize = characteristics?.maxRetrievalSize || options.maxResults || 50;
+        
         const aceResult = await aceRetrieve(
           contextualQuery,
           directQuestion,
@@ -144,9 +221,10 @@ export async function executeSubTask(
           {
             tenantId: options.tenantId,
             docId: options.docId,
-            maxResults: options.maxResults || 50,
+            maxResults: maxRetrievalSize,
             minScore: options.minScore || 0.5,
-            searchType: 'hybrid'
+            searchType: 'hybrid',
+            querySpec: options.querySpec
           }
         );
         return aceResult.chunks;
@@ -158,7 +236,8 @@ export async function executeSubTask(
           maxResults: options.maxResults || 50,
           tenantId: options.tenantId,
           docId: options.docId,
-          minScore: options.minScore
+          minScore: options.minScore,
+          querySpec: options.querySpec
         });
         return contextualResult.chunks;
 
@@ -169,7 +248,8 @@ export async function executeSubTask(
           maxResults: options.maxResults || 50,
           tenantId: options.tenantId,
           docId: options.docId,
-          minScore: options.minScore
+          minScore: options.minScore,
+          querySpec: options.querySpec
         });
         return multiQueryResult.chunks;
 
@@ -193,12 +273,29 @@ export async function executeSubTask(
         const embedding = await service.embed(contextualQuery);
         const vector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
         
-        return await searchChunksHybrid(vector, contextualQuery, {
-          size: options.maxResults || 50,
-          tenantId: options.tenantId,
-          docId: options.docId,
-          minScore: options.minScore
-        });
+        // Check for exhaustive retrieval
+        const char = options.querySpec?.retrievalCharacteristics;
+        const maxSize = char?.maxRetrievalSize || options.maxResults || 50;
+        const requiresExhaustive = char?.requiresExhaustiveRetrieval === true;
+        
+        if (requiresExhaustive) {
+          const { searchChunksExhaustive } = await import('./searchService');
+          return await searchChunksExhaustive(vector, contextualQuery, {
+            size: maxSize,
+            tenantId: options.tenantId,
+            docId: options.docId,
+            minScore: options.minScore,
+            querySpec: options.querySpec
+          });
+        } else {
+          return await searchChunksHybrid(vector, contextualQuery, {
+            size: maxSize,
+            tenantId: options.tenantId,
+            docId: options.docId,
+            minScore: options.minScore,
+            querySpec: options.querySpec
+          });
+        }
     }
   } catch (error) {
     logger.error(`❌ Failed to execute sub-task ${subTask.step}:`, error);
@@ -368,6 +465,130 @@ export function resolveDependencies(subTasks: SubTask[]): SubTask[] {
   }
   
   return result;
+}
+
+/**
+ * Execute structured extraction sub-task
+ */
+async function executeStructuredExtraction(
+  subTask: SubTask,
+  previousResults: SearchResult[],
+  options: RecursiveRetrievalOptions
+): Promise<{ entities: StructuredEntity[] }> {
+  const entityType = subTask.metadata?.entityType || 'document';
+  const extractionFields = subTask.metadata?.extractionFields || ['all_fields'];
+  
+  if (previousResults.length === 0) {
+    logger.warn('⚠️ No previous results for extraction');
+    return { entities: [] };
+  }
+
+  const extractionResult = await extractStructuredEntities(
+    previousResults,
+    entityType,
+    extractionFields,
+    subTask.searchQuery
+  );
+
+  return { entities: extractionResult.entities };
+}
+
+/**
+ * Execute filtering sub-task
+ */
+async function executeFiltering(
+  subTask: SubTask,
+  previousEntities: StructuredEntity[],
+  options: RecursiveRetrievalOptions
+): Promise<{ filteredEntities: StructuredEntity[]; totalBefore: number; totalAfter: number; filteredOut: number }> {
+  if (previousEntities.length === 0) {
+    logger.warn('⚠️ No previous entities for filtering');
+    return { filteredEntities: [], totalBefore: 0, totalAfter: 0, filteredOut: 0 };
+  }
+
+  const filterCriteria: FilterCriteria = {
+    exactCodes: subTask.metadata?.filterCriteria?.exactCodes,
+    semanticTerms: subTask.metadata?.filterCriteria?.semanticTerms
+  };
+
+  const filterResult = filterEntities(previousEntities, filterCriteria);
+
+  return {
+    filteredEntities: filterResult.filteredEntities,
+    totalBefore: filterResult.totalBefore,
+    totalAfter: filterResult.totalAfter,
+    filteredOut: filterResult.filteredOut
+  };
+}
+
+/**
+ * Get previous entities for dependent sub-tasks
+ */
+function getPreviousEntities(
+  subTask: SubTask,
+  allEntities: StructuredEntity[][],
+  executionOrder: SubTask[]
+): StructuredEntity[] {
+  if (!subTask.dependsOn || subTask.dependsOn.length === 0) {
+    return [];
+  }
+  
+  // Collect entities from all dependent steps
+  const previousEntities: StructuredEntity[] = [];
+  for (const depStep of subTask.dependsOn) {
+    const depIndex = executionOrder.findIndex(st => st.step === depStep);
+    if (depIndex >= 0 && depIndex < allEntities.length) {
+      previousEntities.push(...allEntities[depIndex]);
+    }
+  }
+  
+  return previousEntities;
+}
+
+/**
+ * Convert structured entities to chunks for LLM processing
+ */
+function convertEntitiesToChunks(
+  entities: StructuredEntity[],
+  originalChunks: SearchResult[]
+): SearchResult[] {
+  // Create chunks from entities for LLM formatting
+  const entityChunks: SearchResult[] = [];
+  
+  for (const entity of entities) {
+    // Build text representation of entity
+    const entityText = buildEntityText(entity);
+    
+    // Find original chunk for metadata
+    const originalChunk = originalChunks.find(c => 
+      c.chunk_id === entity.sourceChunkId || c.doc_id === entity.sourceDocId
+    ) || originalChunks[0];
+
+    entityChunks.push({
+      ...originalChunk,
+      text: entityText,
+      chunk_id: `entity_${entity.identifier}_${entity.sourceChunkId}`,
+      score: entity.confidence
+    });
+  }
+
+  return entityChunks;
+}
+
+/**
+ * Build text representation of entity for LLM
+ */
+function buildEntityText(entity: StructuredEntity): string {
+  const parts: string[] = [];
+  parts.push(`${entity.entityType.toUpperCase()}: ${entity.identifier}`);
+  
+  for (const [field, value] of Object.entries(entity.fields)) {
+    if (value !== undefined && value !== null) {
+      parts.push(`${field}: ${value}`);
+    }
+  }
+  
+  return parts.join('\n');
 }
 
 /**

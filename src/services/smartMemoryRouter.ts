@@ -168,6 +168,23 @@ export function heuristicMemoryCheck(
 } {
   const lowerQuery = query.toLowerCase();
   
+  // Keywords for listing documents (asking about sources/references)
+  const listDocumentKeywords = [
+    'list', 'show', 'which documents', 'what documents', 
+    'name the documents', 'documents you used', 'sources',
+    'references', 'cite', 'where did you get', 'from which',
+    'list the documents', 'show the documents', 'name documents',
+    'what are the documents', 'which files', 'what files',
+    'list sources', 'show sources', 'what sources',
+    'where did you get this', 'show me that document', 'show me the document',
+    'can you show me', 'can you show', 'show me', 'where from',
+    'from where', 'which document', 'what document'
+  ];
+
+  // Check if query is asking to list documents (only if there's history)
+  const isListDocumentsQuery = history.length > 0 && 
+    listDocumentKeywords.some(kw => lowerQuery.includes(kw));
+  
   // Strong indicators for memory use
   const memoryKeywords = [
     'these documents', 'those documents', 'the documents above',
@@ -180,14 +197,16 @@ export function heuristicMemoryCheck(
 
   const hasMemoryKeyword = memoryKeywords.some(kw => lowerQuery.includes(kw));
   
-  // Strong indicators for new query
+  // Strong indicators for new query (but exclude "list documents" queries)
   const newQueryKeywords = [
     'find', 'search', 'get', 'show me all', 'list all',
     'new', 'another', 'different', 'other',
     'can you', 'please find', 'locate'
   ];
 
-  const hasNewQueryKeyword = newQueryKeywords.some(kw => lowerQuery.includes(kw));
+  // Don't treat "list documents" as new query if there's history
+  const hasNewQueryKeyword = !isListDocumentsQuery && 
+    newQueryKeywords.some(kw => lowerQuery.includes(kw));
 
   // Check if query references previous conversation
   const referencesPrevious = history.length > 0 && (
@@ -197,6 +216,16 @@ export function heuristicMemoryCheck(
     lowerQuery.includes('they') ||
     lowerQuery.includes('them')
   );
+
+  // Handle "list documents" queries - route to memory if there's history
+  if (isListDocumentsQuery) {
+    return {
+      useMemory: true,
+      confident: true,
+      confidence: 0.95,
+      reasoning: 'Query is asking to list documents from previous responses - routing to memory'
+    };
+  }
 
   if (hasMemoryKeyword && !hasNewQueryKeyword) {
     return {
