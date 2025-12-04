@@ -78,6 +78,7 @@ export interface RerankingOptions {
  */
 export interface MultiQueryOptions {
   query: string;
+  querySpec?: QuerySpec;
   taskPlan?: TaskPlan;
   numVariations?: number; // Default: 3-5
   tenantId?: string;
@@ -91,6 +92,7 @@ export interface MultiQueryOptions {
  */
 export interface RecursiveRetrievalOptions {
   taskPlan: TaskPlan;
+  querySpec?: QuerySpec;
   tenantId?: string;
   docId?: string;
   maxResults?: number;

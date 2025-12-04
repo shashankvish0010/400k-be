@@ -167,7 +167,20 @@ export async function addToQueryHistory(
   query: string,
   response: string,
   usedRAG: boolean,
-  documentIds: string[] = []
+  documentIds: string[] = [],
+  documentsUsed?: Array<{
+    docId: string;
+    docName: string;
+    chunkIds: string[];
+    pageNumbers?: number[];
+    scores?: number[];
+  }>,
+  sources?: Array<{
+    doc_id: string;
+    original_file_name: string;
+    chunk_id: string;
+    page_number?: number;
+  }>
 ): Promise<void> {
   const memoryRepo = AppDataSource.getRepository(ChatMemory);
   const memory = await getOrCreateMemory(sessionId);
@@ -186,12 +199,19 @@ export async function addToQueryHistory(
     response,
     timestamp: new Date(),
     usedRAG,
-    documentIds
+    documentIds,
+    documentsUsed,
+    sources
   });
 
   memory.lastUpdated = new Date();
   await memoryRepo.save(memory);
-  logger.debug('Added to query history', { sessionId, queryLength: query.length });
+  logger.debug('Added to query history', { 
+    sessionId, 
+    queryLength: query.length,
+    hasDocumentsUsed: !!documentsUsed && documentsUsed.length > 0,
+    hasSources: !!sources && sources.length > 0
+  });
 }
 
 /**

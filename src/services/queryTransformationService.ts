@@ -47,8 +47,12 @@ export async function transformQuery(
   });
 
   if (useLLM) {
-    // Use GPT-5 for transformation
-    return await transformQueryWithLLM(rawQuery, context);
+    // Two-step process: Extract identifiers first, then build QuerySpec
+    logger.info('🔄 Step 1: Extracting identifiers from query...');
+    const exactCodes = await extractIdentifiers(rawQuery);
+    
+    logger.info('🔄 Step 2: Building QuerySpec with extracted codes...');
+    return await buildQuerySpecWithCodes(rawQuery, exactCodes, context);
   } else {
     // Fallback to pattern-based transformation
     const intent = interpretIntent(rawQuery, context);
@@ -66,18 +70,84 @@ export async function transformQuery(
 }
 
 /**
- * Transform query using GPT-5
+ * Step 1: Dedicated identifier extraction
+ * Simple LLM call that ONLY extracts exact codes/IDs from the query
  */
-async function transformQueryWithLLM(
+async function extractIdentifiers(rawQuery: string): Promise<string[]> {
+  const service = await getAIService();
+  const extractorPrompt = `You are an identifier extractor.
+
+Your ONLY job is to find any distinct codes in the user query that look like unique identifiers,
+such as invoice numbers, purchase order numbers, case numbers, or technical part specifications.
+
+Rules:
+- A "code" is usually a short token or phrase that contains BOTH letters and digits
+  (e.g., SEA201113A, H2022040003, MS16995-10B, 2:19-cv-00321).
+- Only include codes that appear EXACTLY in the user query.
+- Do NOT change their casing, hyphens, or characters.
+- If there are no such codes, return an empty array.
+
+Return JSON ONLY, with this shape:
+{ "exactCodes": string[] }
+
+Now process the following user query:
+
+"${rawQuery}"`;
+
+  try {
+    const response = await service.chat([
+      { role: 'system', content: 'You are a precise identifier extractor. Return only valid JSON.' },
+      { role: 'user', content: extractorPrompt }
+    ], {
+      model: getDefaultModel(),
+      temperature: 0, // Deterministic extraction
+    });
+
+    // Parse JSON response
+    const jsonMatch = response.text.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      logger.warn('⚠️ No JSON found in identifier extraction response');
+      return [];
+    }
+
+    const result = JSON.parse(jsonMatch[0]);
+    let exactCodes = Array.isArray(result.exactCodes) ? result.exactCodes : [];
+
+    // Hardening: filter out any codes that don't actually appear in the query
+    exactCodes = exactCodes.filter((code: string) => {
+      const codeInQuery = rawQuery.includes(code);
+      if (!codeInQuery) {
+        logger.warn(`⚠️ Filtered out hallucinated code: "${code}" (not in query)`);
+      }
+      return codeInQuery;
+    });
+
+    logger.info('✅ Identifier extraction complete:', {
+      codesFound: exactCodes.length,
+      codes: exactCodes
+    });
+
+    return exactCodes;
+  } catch (error) {
+    logger.error('❌ Identifier extraction failed:', error);
+    return [];
+  }
+}
+
+/**
+ * Step 2: Build QuerySpec with forced exactCodes
+ * This call focuses on taskType, retrieval characteristics, and MUST use the provided exactCodes
+ */
+async function buildQuerySpecWithCodes(
   rawQuery: string,
+  exactCodes: string[],
   context?: ConversationContext
 ): Promise<QuerySpec> {
   const service = await getAIService();
   
-  // Build context string - Multi-turn awareness: last 1-3 user+assistant messages
+  // Build context string
   let contextString = '';
   if (context?.recentMessages && context.recentMessages.length > 0) {
-    // Get last 1-3 messages (prefer pairs: user + assistant)
     const recentMessages = context.recentMessages.slice(-3);
     const recentContext = recentMessages.map(msg => 
       `${msg.type}: ${msg.content}`
@@ -90,11 +160,62 @@ async function transformQueryWithLLM(
     contextString += `\n\nAttached documents: ${docNames}`;
   }
 
-  const systemPrompt = getQueryTransformationPrompt(contextString);
+  // Strict prompt that forces exactCodes
+  const systemPrompt = `You are a query analyzer for a legal/financial RAG system.
 
-  const userPrompt = `Query: "${rawQuery}"${contextString}
+The user query is:
+"${rawQuery}"
 
-Analyze this query and extract the structured information.`;
+We have ALREADY extracted these exact codes from the query:
+${JSON.stringify(exactCodes, null, 2)}
+
+You MUST:
+- Respect the provided exactCodes as-is.
+- Do NOT invent new codes.
+- Do NOT change or drop any of the codes.
+- Set exactIdentifiers to exactly: ${JSON.stringify(exactCodes)}
+
+Your job is to return a QuerySpec with this EXACT structure:
+
+{
+  "intent": "SPECIFIC_CASE_LOOKUP" | "COUNTRY_CASES" | "TOPIC_SEARCH" | "MATTER_SUMMARY" | "SIMILAR_CASES" | "GENERAL_QA" | "LISTING_REPORT",
+  "query_text": "original user text (keep as-is)",
+  "parties": ["party names"] or null,
+  "case_names": ["case names"] or null,
+  "jurisdictions": ["IN", "KR"] or null,
+  "countries": ["India", "South Korea"] or null,
+  "topics": ["data privacy"] or null,
+  "date_range": { "from_year": 2010, "to_year": 2025 } or null,
+  "filters": {
+    "doc_types": ["invoice", "purchase_order"] or null
+  } or null,
+  "limit": 30,
+  "confidence": 0.82,
+  "exactIdentifiers": ${JSON.stringify(exactCodes)},
+  "retrievalCharacteristics": {
+    "requiresExhaustiveRetrieval": true or false,
+    "needsStructuredOutput": true or false,
+    "maxRetrievalSize": 1000 or null,
+    "deterministicSort": true or false,
+    "disableQueryExpansion": true or false,
+    "temperature": 0 or null,
+    "useDeterministicMode": true or false,
+    "useShouldClause": true or false,
+    "minimumShouldMatch": 1 or null
+  }
+}
+
+Rules:
+- intent = "LISTING_REPORT" if the query asks to "locate all invoices/POs" and then report fields.
+- requiresExhaustiveRetrieval = true when the question asks for "all" documents.
+- needsStructuredOutput = true when the user wants per-document or per-part fields.
+- useDeterministicMode = true if intent is LISTING_REPORT AND exactIdentifiers.length > 0.
+- useShouldClause = true for flexible matching (default).
+- exactIdentifiers MUST be exactly: ${JSON.stringify(exactCodes)}
+
+Return ONLY valid JSON. No explanations.`;
+
+  const userPrompt = `Analyze this query and extract the structured information.${contextString}`;
 
   try {
     const response = await service.chat([
@@ -197,8 +318,89 @@ Analyze this query and extract the structured information.`;
       querySpec.notes = llmResult.notes;
     }
 
+    // FORCE exactIdentifiers from Step 1 (don't trust LLM to preserve them)
+    querySpec.exactIdentifiers = exactCodes;
+    logger.info('✅ Forced exactIdentifiers from Step 1:', {
+      identifiers: exactCodes,
+      count: exactCodes.length
+    });
+    
+    // Validate LLM didn't change them
+    if (llmResult.exactIdentifiers && Array.isArray(llmResult.exactIdentifiers)) {
+      const llmCodes = llmResult.exactIdentifiers;
+      const codesMatch = JSON.stringify(llmCodes.sort()) === JSON.stringify(exactCodes.sort());
+      if (!codesMatch) {
+        logger.warn('⚠️ LLM changed exactIdentifiers, using Step 1 extraction instead:', {
+          llmProvided: llmCodes,
+          step1Extracted: exactCodes
+        });
+      }
+    }
+
+    // Extract and validate retrieval characteristics
+    if (llmResult.retrievalCharacteristics) {
+      const rc = llmResult.retrievalCharacteristics;
+      const exactIdentifiers = (querySpec.exactIdentifiers && Array.isArray(querySpec.exactIdentifiers)) ? querySpec.exactIdentifiers : [];
+      
+      const characteristics: import('../types/queryTransformation').RetrievalCharacteristics = {
+        requiresExhaustiveRetrieval: rc.requiresExhaustiveRetrieval === true,
+        needsStructuredOutput: rc.needsStructuredOutput === true,
+        maxRetrievalSize: typeof rc.maxRetrievalSize === 'number' && rc.maxRetrievalSize > 0
+          ? rc.maxRetrievalSize
+          : (rc.requiresExhaustiveRetrieval === true ? 1000 : 50),
+        deterministicSort: rc.deterministicSort === true || rc.requiresExhaustiveRetrieval === true || rc.needsStructuredOutput === true,
+        disableQueryExpansion: rc.disableQueryExpansion === true || (exactIdentifiers.length > 0),
+        temperature: typeof rc.temperature === 'number'
+          ? rc.temperature
+          : (rc.requiresExhaustiveRetrieval === true || rc.needsStructuredOutput === true ? 0 : undefined),
+        useDeterministicMode: rc.useDeterministicMode === true || 
+          (llmResult.intent === 'LISTING_REPORT') ||
+          (rc.requiresExhaustiveRetrieval === true && 
+           exactIdentifiers.length > 0 && 
+           rc.needsStructuredOutput === true),
+        // Query structure flags
+        partiesInMust: rc.partiesInMust === true,
+        identifiersInMust: rc.identifiersInMust === true,
+        useShouldClause: rc.useShouldClause !== false, // Default to true
+        minimumShouldMatch: typeof rc.minimumShouldMatch === 'number' && rc.minimumShouldMatch > 0
+          ? rc.minimumShouldMatch
+          : 1, // Default to 1
+      };
+      querySpec.retrievalCharacteristics = characteristics;
+    }
+
     // Validate and apply fallback if needed
     const validated = validateAndFallback(querySpec, querySpec.intent);
+
+    // Log detailed QuerySpec for debugging deterministic mode
+    if (validated.retrievalCharacteristics?.useDeterministicMode || validated.intent === 'LISTING_REPORT') {
+      logger.info('📋 QuerySpec for DETERMINISTIC MODE:', {
+        intent: validated.intent,
+        queryText: validated.query_text?.substring(0, 200),
+        parties: validated.parties || [],
+        exactIdentifiers: validated.exactIdentifiers || [],
+        docTypes: validated.filters?.doc_types || [],
+        dateRange: validated.date_range || null,
+        requiresExhaustive: validated.retrievalCharacteristics?.requiresExhaustiveRetrieval,
+        needsStructured: validated.retrievalCharacteristics?.needsStructuredOutput,
+        useDeterministicMode: validated.retrievalCharacteristics?.useDeterministicMode,
+        hasExactIdentifiers: (validated.exactIdentifiers?.length || 0) > 0
+      });
+      console.log('📋 QuerySpec for DETERMINISTIC MODE:', JSON.stringify({
+        intent: validated.intent,
+        queryText: validated.query_text?.substring(0, 200),
+        parties: validated.parties || [],
+        exactIdentifiers: validated.exactIdentifiers || [],
+        docTypes: validated.filters?.doc_types || [],
+        dateRange: validated.date_range || null,
+        requiresExhaustive: validated.retrievalCharacteristics?.requiresExhaustiveRetrieval,
+        needsStructured: validated.retrievalCharacteristics?.needsStructuredOutput,
+        useDeterministicMode: validated.retrievalCharacteristics?.useDeterministicMode,
+        hasExactIdentifiers: (validated.exactIdentifiers?.length || 0) > 0,
+        useShouldClause: validated.retrievalCharacteristics?.useShouldClause,
+        minimumShouldMatch: validated.retrievalCharacteristics?.minimumShouldMatch
+      }, null, 2));
+    }
 
     logger.info('✅ Query transformation complete (LLM-based):', {
       intent: validated.intent,
@@ -211,6 +413,17 @@ Analyze this query and extract the structured information.`;
       hasDateRange: !!validated.date_range,
       hasFilters: !!validated.filters,
       limit: validated.limit,
+      hasRetrievalCharacteristics: !!validated.retrievalCharacteristics,
+      hasExactIdentifiers: (validated.exactIdentifiers?.length || 0) > 0,
+      exactIdentifiersCount: validated.exactIdentifiers?.length || 0,
+      retrievalCharacteristics: validated.retrievalCharacteristics ? {
+        requiresExhaustiveRetrieval: validated.retrievalCharacteristics.requiresExhaustiveRetrieval,
+        needsStructuredOutput: validated.retrievalCharacteristics.needsStructuredOutput,
+        maxRetrievalSize: validated.retrievalCharacteristics.maxRetrievalSize,
+        useDeterministicMode: validated.retrievalCharacteristics.useDeterministicMode,
+        useShouldClause: validated.retrievalCharacteristics.useShouldClause,
+        minimumShouldMatch: validated.retrievalCharacteristics.minimumShouldMatch,
+      } : null,
     });
 
     return validated;

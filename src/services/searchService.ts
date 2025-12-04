@@ -687,6 +687,15 @@ export interface SearchResult {
   created_at?: string;
   score: number;
   metadata?: Record<string, any>;
+  // Entity fields
+  judiciary?: string[];
+  parties?: string[];
+  dates?: string[];
+  jurisdictions?: string[];
+  case_names?: string[];
+  topics?: string[];
+  case_numbers?: string[];
+  language?: string[];
 }
 
 export interface DocumentSearchResult {
@@ -1024,6 +1033,100 @@ export async function searchChunksByText(
   return results;
 }
 
+/**
+ * Build adaptive query based on retrieval characteristics
+ * Uses strict term matching for exact codes, semantic matching for other terms
+ */
+function buildAdaptiveQuery(
+  queryVector: number[],
+  queryText: string,
+  characteristics?: import('../types/queryTransformation').RetrievalCharacteristics,
+  options: SearchOptions = {}
+): any {
+  const hasExactCodes = characteristics?.hasExactCodes && characteristics.hasExactCodes.length > 0;
+  
+  if (hasExactCodes && characteristics.hasExactCodes) {
+    // Build strict term/phrase matching for codes
+    const codeClauses = characteristics.hasExactCodes.map(code => ({
+      match_phrase: {
+        [TEXT_FIELD]: {
+          query: code,
+          boost: 10.0
+        }
+      }
+    }));
+
+    // Build semantic terms from query (remove codes)
+    const semanticTerms = queryText
+      .split(/\s+/)
+      .filter(term => {
+        const upperTerm = term.toUpperCase();
+        return !characteristics.hasExactCodes!.some(code => 
+          upperTerm.includes(code.toUpperCase()) || code.toUpperCase().includes(upperTerm)
+        );
+      })
+      .filter(term => term.length > 2)
+      .join(' ');
+
+    const vectorClause = buildVectorClause(queryVector, options.size || 10);
+    
+    // Build query with codes in must, semantic terms in should
+    const shouldClauses: any[] = [vectorClause];
+    
+    if (semanticTerms.trim().length > 0) {
+      shouldClauses.push({
+        multi_match: {
+          query: semanticTerms,
+          fields: [`${TEXT_FIELD}^2`, 'doc_id^1.5'],
+          type: 'best_fields',
+          fuzziness: 'AUTO'
+        }
+      });
+    }
+
+    return {
+      bool: {
+        must: codeClauses,
+        should: shouldClauses,
+        minimum_should_match: 0 // Codes are required, semantic terms are optional boost
+      }
+    };
+  }
+  
+  // Default: use existing hybrid query building
+  const vectorClause = buildVectorClause(queryVector, options.size || 10);
+  const shouldClauses: any[] = [
+    vectorClause,
+    {
+      multi_match: {
+        query: queryText,
+        fields: [`${TEXT_FIELD}^2`, 'doc_id^1.5'],
+        type: 'best_fields',
+        fuzziness: 'AUTO'
+      }
+    }
+  ];
+  
+  // Add exact match boosting if exact matches are detected
+  try {
+    const { extractExactMatches, buildExactMatchBoosts } = require('../utils/exactMatchDetection');
+    const exactMatches = extractExactMatches(queryText);
+    
+    if (exactMatches.length > 0) {
+      const exactMatchBoosts = buildExactMatchBoosts(exactMatches);
+      shouldClauses.push(...exactMatchBoosts);
+    }
+  } catch (error) {
+    // Continue without exact match boosts
+  }
+  
+  return {
+    bool: {
+      should: shouldClauses
+    }
+  };
+}
+
 // Hybrid search combining vector and text search
 export async function searchChunksHybrid(
   queryVector: number[],
@@ -1054,41 +1157,53 @@ export async function searchChunksHybrid(
     const querySpecFilters = buildQuerySpecFilters(options.querySpec);
     filters.push(...querySpecFilters);
 
-    const vectorClause = buildVectorClause(queryVector, options.size || 10);
+    // Use adaptive query building if characteristics are present
+    const characteristics = options.querySpec?.retrievalCharacteristics;
+    let queryClause: any;
     
-    // Build should clauses
-    const shouldClauses: any[] = [
-            vectorClause,
-            {
-              multi_match: {
-                query: queryText,
-                fields: [`${TEXT_FIELD}^2`, 'doc_id^1.5'],
-                type: 'best_fields',
-                fuzziness: 'AUTO'
-              }
-            }
-    ];
-    
-    // Add exact match boosting if exact matches are detected
-    try {
-      const { extractExactMatches, buildExactMatchBoosts } = await import('../utils/exactMatchDetection');
-      const exactMatches = extractExactMatches(queryText);
+    if (characteristics) {
+      queryClause = buildAdaptiveQuery(queryVector, queryText, characteristics, options);
+    } else {
+      // Default hybrid query building
+      const vectorClause = buildVectorClause(queryVector, options.size || 10);
+      const shouldClauses: any[] = [
+        vectorClause,
+        {
+          multi_match: {
+            query: queryText,
+            fields: [`${TEXT_FIELD}^2`, 'doc_id^1.5'],
+            type: 'best_fields',
+            fuzziness: 'AUTO'
+          }
+        }
+      ];
       
-      if (exactMatches.length > 0) {
-        logger.info('🎯 Adding exact match boosts to hybrid search:', { exactMatches });
-        const exactMatchBoosts = buildExactMatchBoosts(exactMatches);
-        shouldClauses.push(...exactMatchBoosts);
+      // Add exact match boosting if exact matches are detected
+      try {
+        const { extractExactMatches, buildExactMatchBoosts } = await import('../utils/exactMatchDetection');
+        const exactMatches = extractExactMatches(queryText);
+        
+        if (exactMatches.length > 0) {
+          logger.info('🎯 Adding exact match boosts to hybrid search:', { exactMatches });
+          const exactMatchBoosts = buildExactMatchBoosts(exactMatches);
+          shouldClauses.push(...exactMatchBoosts);
+        }
+      } catch (error) {
+        logger.warn('Failed to add exact match boosts:', error);
       }
-    } catch (error) {
-      logger.warn('Failed to add exact match boosts:', error);
-      // Continue without exact match boosts
+      
+      queryClause = {
+        bool: {
+          should: shouldClauses
+        }
+      };
     }
     
     const body = {
       size: options.size || 10,
       query: {
         bool: {
-          should: shouldClauses,
+          ...queryClause.bool,
           filter: filters
         }
       },
@@ -1233,6 +1348,746 @@ export async function searchChunksHybrid(
     }
     throw error;
   }
+}
+
+/**
+ * Exhaustive search using OpenSearch scroll API
+ * Retrieves all matching results up to a configurable limit with deterministic sorting
+ */
+export async function searchChunksExhaustive(
+  queryVector: number[],
+  queryText: string,
+  options: SearchOptions = {}
+): Promise<SearchResult[]> {
+  const maxExhaustiveResults = parseInt(process.env.MAX_EXHAUSTIVE_RESULTS || '1000', 10);
+  
+  try {
+    // Apply docId filter from QuerySpec if available
+    const effectiveDocId = options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 0
+      ? options.querySpec.doc_refs[0]
+      : options.docId;
+
+    // Build filters array
+    const filters: any[] = [];
+    if (options.tenantId) {
+      filters.push({ term: { tenant_id: options.tenantId } });
+    }
+    if (effectiveDocId) {
+      if (options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 1) {
+        filters.push({ terms: { doc_id: options.querySpec.doc_refs } });
+      } else {
+        filters.push({ term: { doc_id: effectiveDocId } });
+      }
+    }
+
+    // Add QuerySpec filters (date range, parties, etc.)
+    const querySpecFilters = buildQuerySpecFilters(options.querySpec);
+    filters.push(...querySpecFilters);
+
+    const vectorClause = buildVectorClause(queryVector, maxExhaustiveResults);
+    
+    // Build should clauses
+    const shouldClauses: any[] = [
+      vectorClause,
+      {
+        multi_match: {
+          query: queryText,
+          fields: [`${TEXT_FIELD}^2`, 'doc_id^1.5'],
+          type: 'best_fields',
+          fuzziness: 'AUTO'
+        }
+      }
+    ];
+    
+    // Add exact match boosting if exact matches are detected
+    try {
+      const { extractExactMatches, buildExactMatchBoosts } = await import('../utils/exactMatchDetection');
+      const exactMatches = extractExactMatches(queryText);
+      
+      if (exactMatches.length > 0) {
+        logger.info('🎯 Adding exact match boosts to exhaustive search:', { exactMatches });
+        const exactMatchBoosts = buildExactMatchBoosts(exactMatches);
+        shouldClauses.push(...exactMatchBoosts);
+      }
+    } catch (error) {
+      logger.warn('Failed to add exact match boosts:', error);
+    }
+    
+    // Initial search with scroll
+    const body = {
+      size: Math.min(1000, maxExhaustiveResults), // Scroll batch size
+      query: {
+        bool: {
+          should: shouldClauses,
+          filter: filters
+        }
+      },
+      sort: [
+        { created_at: { order: 'asc' } },
+        { _id: { order: 'asc' } }
+      ],
+      ...(options.minScore ? { min_score: options.minScore } : {})
+    };
+
+    logger.info('🔍 Exhaustive search (scroll) request:', {
+      maxResults: maxExhaustiveResults,
+      batchSize: body.size,
+      hasFilters: filters.length > 0
+    });
+
+    const initialResponse = await request(`/${CHUNKS_INDEX}/_search?scroll=1m`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    });
+
+    const scrollId = initialResponse._scroll_id;
+    const allResults: SearchResult[] = [];
+
+    // Process initial batch
+    if (initialResponse.hits?.hits) {
+      const batch = initialResponse.hits.hits.map((hit: any) => ({
+        chunk_id: hit._source.chunk_id,
+        doc_id: hit._source.doc_id,
+        tenant_id: hit._source.tenant_id,
+        original_file_name: hit._source.original_file_name,
+        s3_url: hit._source.s3_url,
+        s3_key: hit._source.s3_key,
+        text: hit._source.text,
+        page_start: hit._source.page_start,
+        page_end: hit._source.page_end,
+        page_number: hit._source.page_number,
+        section_title: hit._source.section_title,
+        clause_number: hit._source.clause_number,
+        source_context: hit._source.source_context,
+        start_index: hit._source.start_index,
+        end_index: hit._source.end_index,
+        model_version: hit._source.model_version,
+        created_at: hit._source.created_at,
+        score: hit._score,
+        judiciary: hit._source.judiciary,
+        parties: hit._source.parties,
+        dates: hit._source.dates,
+        jurisdictions: hit._source.jurisdictions,
+        case_names: hit._source.case_names,
+        topics: hit._source.topics,
+        case_numbers: hit._source.case_numbers,
+        language: hit._source.language,
+        ...(options.includeMetadata && { metadata: hit._source })
+      }));
+      allResults.push(...batch);
+    }
+
+    // Continue scrolling until we have all results or hit the limit
+    let hasMore = initialResponse.hits?.hits?.length === body.size;
+    while (hasMore && allResults.length < maxExhaustiveResults && scrollId) {
+      const scrollResponse = await request(`/_search/scroll`, {
+        method: 'POST',
+        body: JSON.stringify({
+          scroll: '1m',
+          scroll_id: scrollId
+        })
+      });
+
+      if (scrollResponse.hits?.hits && scrollResponse.hits.hits.length > 0) {
+        const batch = scrollResponse.hits.hits.map((hit: any) => ({
+          chunk_id: hit._source.chunk_id,
+          doc_id: hit._source.doc_id,
+          tenant_id: hit._source.tenant_id,
+          original_file_name: hit._source.original_file_name,
+          s3_url: hit._source.s3_url,
+          s3_key: hit._source.s3_key,
+          text: hit._source.text,
+          page_start: hit._source.page_start,
+          page_end: hit._source.page_end,
+          page_number: hit._source.page_number,
+          section_title: hit._source.section_title,
+          clause_number: hit._source.clause_number,
+          source_context: hit._source.source_context,
+          start_index: hit._source.start_index,
+          end_index: hit._source.end_index,
+          model_version: hit._source.model_version,
+          created_at: hit._source.created_at,
+          score: hit._score,
+          judiciary: hit._source.judiciary,
+          parties: hit._source.parties,
+          dates: hit._source.dates,
+          jurisdictions: hit._source.jurisdictions,
+          case_names: hit._source.case_names,
+          topics: hit._source.topics,
+          case_numbers: hit._source.case_numbers,
+          language: hit._source.language,
+          ...(options.includeMetadata && { metadata: hit._source })
+        }));
+        allResults.push(...batch);
+        hasMore = scrollResponse.hits.hits.length === body.size;
+      } else {
+        hasMore = false;
+      }
+    }
+
+    // Clear scroll context
+    if (scrollId) {
+      try {
+        await request(`/_search/scroll`, {
+          method: 'DELETE',
+          body: JSON.stringify({ scroll_id: [scrollId] })
+        });
+      } catch (error) {
+        logger.warn('Failed to clear scroll context:', error);
+      }
+    }
+
+    // Limit to maxExhaustiveResults
+    const limitedResults = allResults.slice(0, maxExhaustiveResults);
+
+    // Apply file extension filter if specified
+    let results = limitedResults;
+    if (options.querySpec?.filters?.file_extensions && options.querySpec.filters.file_extensions.length > 0) {
+      const allowedExtensions = options.querySpec.filters.file_extensions.map(ext => ext.toLowerCase());
+      results = results.filter((result: any) => {
+        if (!result.original_file_name) return false;
+        const fileName = result.original_file_name.toLowerCase();
+        const fileExtension = fileName.split('.').pop()?.toLowerCase();
+        return fileExtension && allowedExtensions.includes(fileExtension);
+      });
+    }
+
+    // Apply document type filter post-search
+    if (options.querySpec?.filters?.doc_types && options.querySpec.filters.doc_types.length > 0) {
+      const allowedDocTypes = options.querySpec.filters.doc_types.map(t => t.toLowerCase());
+      results = results.filter((result: any) => {
+        const fileName = (result.original_file_name || '').toLowerCase();
+        const text = (result.text || '').toLowerCase();
+        
+        return allowedDocTypes.some(docType => {
+          const keywords: Record<string, string[]> = {
+            'invoice': ['invoice', 'inv-', 'inv_'],
+            'shipping_document': ['shipping', 'shipment', 'delivery', 'packing list', 'bill of lading'],
+            'purchase_order': ['purchase order', 'po-', 'po_', 'p.o.'],
+            'receipt': ['receipt', 'rec-', 'rec_'],
+            'bill': ['bill', 'billing'],
+            'statement': ['statement', 'stmt'],
+            'report': ['report', 'rpt'],
+            'memo': ['memo', 'memorandum'],
+            'letter': ['letter'],
+            'email': ['email', 'e-mail'],
+            'contract': ['contract', 'agreement'],
+            'agreement': ['agreement', 'contract'],
+            'order': ['order', 'court order'],
+            'judgment': ['judgment', 'judgement'],
+            'case_law': ['case', 'law', 'legal'],
+          };
+          
+          const typeKeywords = keywords[docType] || [docType];
+          return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
+        });
+      });
+    }
+
+    // Apply document date filtering
+    results = filterByDocumentDates(results, options.querySpec?.date_range);
+
+    logger.info('✅ Exhaustive search complete:', {
+      totalRetrieved: allResults.length,
+      finalResults: results.length,
+      maxLimit: maxExhaustiveResults
+    });
+
+    return results;
+  } catch (error: any) {
+    logger.error('❌ Exhaustive search failed:', error);
+    // Fallback to regular hybrid search
+    logger.info('⚠️ Falling back to regular hybrid search');
+    return await searchChunksHybrid(queryVector, queryText, options);
+  }
+}
+
+/**
+ * Deterministic search using ONLY filters (no vector similarity)
+ * For "ALL invoices with PO X" queries - guarantees completeness
+ * Uses scroll API to retrieve ALL matching documents
+ */
+export async function searchChunksDeterministic(
+  querySpec: import('../types/queryTransformation').QuerySpec,
+  options: SearchOptions = {}
+): Promise<SearchResult[]> {
+  const maxResults = parseInt(process.env.MAX_DETERMINISTIC_RESULTS || '10000', 10);
+  
+  try {
+    console.log('🎯 Starting DETERMINISTIC search (filter-based, no vector similarity)');
+    logger.info('🎯 Starting DETERMINISTIC search:', {
+      query: querySpec.query_text?.substring(0, 100),
+      hasParties: (querySpec.parties?.length || 0) > 0,
+      hasExactIdentifiers: (querySpec.exactIdentifiers?.length || 0) > 0,
+      exactIdentifiers: querySpec.exactIdentifiers || [],
+      docTypes: querySpec.filters?.doc_types || [],
+      useShouldClause: querySpec.retrievalCharacteristics?.useShouldClause,
+      minimumShouldMatch: querySpec.retrievalCharacteristics?.minimumShouldMatch
+    });
+
+    // Build MUST filters (deterministic, no scoring)
+    const mustFilters: any[] = [];
+    
+    // 1. Tenant filter
+    if (options.tenantId) {
+      mustFilters.push({ term: { tenant_id: options.tenantId } });
+    }
+    
+    // 2. Doc ID filter (if specified)
+    const effectiveDocId = querySpec.doc_refs && querySpec.doc_refs.length > 0
+      ? querySpec.doc_refs[0]
+      : options.docId;
+    
+    if (effectiveDocId) {
+      if (querySpec.doc_refs && querySpec.doc_refs.length > 1) {
+        mustFilters.push({ terms: { doc_id: querySpec.doc_refs } });
+      } else {
+        mustFilters.push({ term: { doc_id: effectiveDocId } });
+      }
+    }
+    
+    // 3-5. Build query structure based on flags (parties and identifiers)
+    const rc = querySpec.retrievalCharacteristics;
+    const useShouldClause = rc?.useShouldClause !== false; // Default to true
+    const partiesInMust = rc?.partiesInMust === true;
+    const identifiersInMust = rc?.identifiersInMust === true;
+    const minimumShouldMatch = rc?.minimumShouldMatch || 1;
+    
+    // Build party clauses
+    const partyClauses: any[] = [];
+    if (querySpec.parties && querySpec.parties.length > 0) {
+      querySpec.parties.forEach(party => {
+        partyClauses.push({
+          match_phrase: { 
+            parties: {
+              query: party,
+              slop: 0
+            }
+          }
+        });
+      });
+    }
+    
+    // Build identifier clauses
+    const identifierClauses: any[] = [];
+    if (querySpec.exactIdentifiers && querySpec.exactIdentifiers.length > 0) {
+      querySpec.exactIdentifiers.forEach(identifier => {
+        identifierClauses.push({
+          match_phrase: { 
+            text: {
+              query: identifier,
+              slop: 0  // No word reordering allowed
+            }
+          }
+        });
+      });
+      logger.info('🎯 Adding exact identifier filters:', { 
+        identifiers: querySpec.exactIdentifiers,
+        identifierCount: querySpec.exactIdentifiers.length 
+      });
+      console.log('🎯 Adding exact identifier filters:', querySpec.exactIdentifiers);
+    }
+    
+    // 4. Date range filter will be handled in final query building (to separate required vs flexible filters)
+    
+    // Build query structure based on flags
+    if (useShouldClause && (partyClauses.length > 0 || identifierClauses.length > 0)) {
+      // Use should clause with minimum_should_match (flexible matching)
+      const shouldClauses: any[] = [];
+      
+      // Combine parties and identifiers in a nested should clause
+      if (partyClauses.length > 0 || identifierClauses.length > 0) {
+        const combinedShould: any[] = [];
+        if (partyClauses.length > 0) {
+          combinedShould.push(...partyClauses);
+        }
+        if (identifierClauses.length > 0) {
+          combinedShould.push(...identifierClauses);
+        }
+        
+        // Create nested bool.should structure matching the example
+        shouldClauses.push({
+          bool: {
+            should: combinedShould,
+            minimum_should_match: minimumShouldMatch
+          }
+        });
+      }
+      
+      // Wrap in outer should clause
+      mustFilters.push({
+        bool: {
+          should: shouldClauses,
+          minimum_should_match: 1
+        }
+      });
+    } else {
+      // Use must clauses (strict matching)
+      if (partiesInMust && partyClauses.length > 0) {
+        mustFilters.push({
+          bool: {
+            must: partyClauses
+          }
+        });
+      } else if (partyClauses.length > 0) {
+        // Add parties to should if not in must
+        mustFilters.push({
+          bool: {
+            should: partyClauses,
+            minimum_should_match: 1
+          }
+        });
+      }
+      
+      if (identifiersInMust && identifierClauses.length > 0) {
+        mustFilters.push({
+          bool: {
+            must: identifierClauses
+          }
+        });
+      } else if (identifierClauses.length > 0) {
+        // Add identifiers to should if not in must
+        mustFilters.push({
+          bool: {
+            should: identifierClauses,
+            minimum_should_match: 1
+          }
+        });
+      }
+    }
+    
+    if (querySpec.exactIdentifiers && querySpec.exactIdentifiers.length === 0) {
+      logger.warn('⚠️ No exact identifiers available for deterministic search filter');
+      console.log('⚠️ No exact identifiers available for deterministic search filter');
+    }
+    
+    // If no filters, we can't do deterministic search (would return everything)
+    if (mustFilters.length === 0) {
+      logger.warn('⚠️ No filters available for deterministic search, falling back to exhaustive');
+      // Fallback: use exhaustive search with vector similarity
+      const { embed } = await import('./aiService');
+      const embeddingResult = await embed(querySpec.query_text);
+      const queryVector = Array.isArray(embeddingResult) 
+        ? embeddingResult[0].vector 
+        : embeddingResult.vector;
+      return await searchChunksExhaustive(queryVector, querySpec.query_text, options);
+    }
+    
+    // Build query structure: Use should at top level if useShouldClause is true
+    // Separate required filters (tenant, doc_id) from flexible filters (parties, identifiers)
+    const requiredFilters: any[] = [];
+    if (options.tenantId) {
+      requiredFilters.push({ term: { tenant_id: options.tenantId } });
+    }
+    if (effectiveDocId) {
+      if (querySpec.doc_refs && querySpec.doc_refs.length > 1) {
+        requiredFilters.push({ terms: { doc_id: querySpec.doc_refs } });
+      } else {
+        requiredFilters.push({ term: { doc_id: effectiveDocId } });
+      }
+    }
+    
+    // Date range filters are also required
+    if (querySpec.date_range) {
+      const dateFilters = buildQuerySpecFilters({ ...querySpec, parties: undefined });
+      requiredFilters.push(...dateFilters.filter(f => f.script));
+    }
+    
+    // Build final query structure
+    let finalQuery: any;
+    
+    if (useShouldClause && (partyClauses.length > 0 || identifierClauses.length > 0)) {
+      // Pure should clause at top level (matching user's example)
+      const combinedShould: any[] = [];
+      if (partyClauses.length > 0) {
+        combinedShould.push(...partyClauses);
+      }
+      if (identifierClauses.length > 0) {
+        combinedShould.push(...identifierClauses);
+      }
+      
+      // Create nested bool.should structure matching the example
+      const shouldClause = {
+        bool: {
+          should: [
+            {
+              bool: {
+                should: combinedShould,
+                minimum_should_match: minimumShouldMatch
+              }
+            }
+          ]
+        }
+      };
+      
+      // Combine required filters with should clause
+      if (requiredFilters.length > 0) {
+        finalQuery = {
+          bool: {
+            must: requiredFilters,
+            should: shouldClause.bool.should,
+            minimum_should_match: 1
+          }
+        };
+      } else {
+        finalQuery = shouldClause;
+      }
+    } else {
+      // Use must clauses (strict matching) - combine all filters
+      const allMustFilters = [...requiredFilters, ...mustFilters];
+      finalQuery = {
+        bool: {
+          must: allMustFilters
+        }
+      };
+    }
+    
+    const body = {
+      size: 1000, // Scroll batch size
+      query: finalQuery,
+      sort: [
+        { created_at: { order: 'asc' } },
+        { _id: { order: 'asc' } }
+      ]
+    };
+    
+    // Log detailed QuerySpec information
+    logger.info('📋 QuerySpec for deterministic search:', {
+      queryText: querySpec.query_text?.substring(0, 200),
+      intent: querySpec.intent,
+      parties: querySpec.parties || [],
+      exactCodes: querySpec.retrievalCharacteristics?.hasExactCodes || [],
+      docTypes: querySpec.filters?.doc_types || [],
+      dateRange: querySpec.date_range || null,
+      tenantId: options.tenantId,
+      docId: effectiveDocId,
+      useDeterministicMode: querySpec.retrievalCharacteristics?.useDeterministicMode
+    });
+
+    // Log the OpenSearch query body (without embedding/vector fields - there are none in deterministic mode)
+    const loggableBody = {
+      size: body.size,
+      query: {
+        bool: {
+          must: mustFilters.map((filter: any) => {
+            // Remove any vector/embedding fields if they exist (they shouldn't in deterministic mode)
+            const cleaned = JSON.parse(JSON.stringify(filter));
+            // Log filter type and key fields
+            if (cleaned.term) {
+              return { type: 'term', field: Object.keys(cleaned.term)[0], value: Object.values(cleaned.term)[0] };
+            } else if (cleaned.terms) {
+              return { type: 'terms', field: Object.keys(cleaned.terms)[0], values: Object.values(cleaned.terms)[0] };
+            } else if (cleaned.script) {
+              return { type: 'script', description: 'date_range_filter' };
+            } else if (cleaned.bool) {
+              return { type: 'bool', description: 'exact_code_match', shouldCount: cleaned.bool.should?.length || 0 };
+            }
+            return { type: 'unknown', filter: cleaned };
+          })
+        }
+      },
+      sort: body.sort
+    };
+
+    logger.info('🔍 Deterministic search OpenSearch query (no embeddings):', JSON.stringify(loggableBody, null, 2));
+    console.log('🔍 Deterministic search OpenSearch query (no embeddings):', JSON.stringify(loggableBody, null, 2));
+    
+    // Also log the full query body for debugging (it's already clean - no embeddings)
+    logger.info('🔍 Full OpenSearch query body:', JSON.stringify(body, null, 2));
+    console.log('🔍 Full OpenSearch query body:', JSON.stringify(body, null, 2));
+    
+    logger.info('🔍 Deterministic search query summary:', {
+      mustFilters: mustFilters.length,
+      batchSize: body.size,
+      maxResults,
+      filterTypes: mustFilters.map((f: any) => {
+        if (f.term) return `term:${Object.keys(f.term)[0]}`;
+        if (f.terms) return `terms:${Object.keys(f.terms)[0]}`;
+        if (f.script) return 'script:date_range';
+        if (f.bool) return 'bool:exact_codes';
+        return 'unknown';
+      }).join(', ')
+    });
+    
+    // Use scroll to get ALL matching documents
+    const initialResponse = await request(`/${CHUNKS_INDEX}/_search?scroll=1m`, {
+      method: 'POST',
+      body: JSON.stringify(body)
+    });
+    
+    // Log OpenSearch response details
+    const totalHits = initialResponse.hits?.total?.value || initialResponse.hits?.total || 0;
+    const hitsReturned = initialResponse.hits?.hits?.length || 0;
+    logger.info('📡 OpenSearch deterministic search response:', {
+      totalHits,
+      hitsReturned,
+      scrollId: initialResponse._scroll_id ? 'present' : 'missing',
+      took: initialResponse.took,
+      timedOut: initialResponse.timed_out || false
+    });
+    console.log('📡 OpenSearch deterministic search response:', {
+      totalHits,
+      hitsReturned,
+      scrollId: initialResponse._scroll_id ? 'present' : 'missing',
+      took: initialResponse.took,
+      timedOut: initialResponse.timed_out || false
+    });
+    
+    const scrollId = initialResponse._scroll_id;
+    const allResults: SearchResult[] = [];
+    
+    // Helper to map hits to SearchResult
+    const mapHitsToResults = (hits: any[]): SearchResult[] => {
+      return hits.map((hit: any) => ({
+        chunk_id: hit._source.chunk_id,
+        doc_id: hit._source.doc_id,
+        tenant_id: hit._source.tenant_id,
+        original_file_name: hit._source.original_file_name,
+        s3_url: hit._source.s3_url,
+        s3_key: hit._source.s3_key,
+        text: hit._source.text,
+        page_start: hit._source.page_start,
+        page_end: hit._source.page_end,
+        page_number: hit._source.page_number,
+        section_title: hit._source.section_title,
+        clause_number: hit._source.clause_number,
+        source_context: hit._source.source_context,
+        start_index: hit._source.start_index,
+        end_index: hit._source.end_index,
+        model_version: hit._source.model_version,
+        created_at: hit._source.created_at,
+        score: hit._score || 1.0, // No scoring in deterministic mode, but keep field
+        judiciary: hit._source.judiciary,
+        parties: hit._source.parties,
+        dates: hit._source.dates,
+        jurisdictions: hit._source.jurisdictions,
+        case_names: hit._source.case_names,
+        topics: hit._source.topics,
+        case_numbers: hit._source.case_numbers,
+        language: hit._source.language,
+        ...(options.includeMetadata && { metadata: hit._source })
+      }));
+    };
+    
+    // Process initial batch
+    if (initialResponse.hits?.hits) {
+      allResults.push(...mapHitsToResults(initialResponse.hits.hits));
+    }
+    
+    // Continue scrolling until we have all results
+    let hasMore = initialResponse.hits?.hits?.length === body.size;
+    while (hasMore && allResults.length < maxResults && scrollId) {
+      const scrollResponse = await request(`/_search/scroll`, {
+        method: 'POST',
+        body: JSON.stringify({
+          scroll: '1m',
+          scroll_id: scrollId
+        })
+      });
+      
+      if (scrollResponse.hits?.hits && scrollResponse.hits.hits.length > 0) {
+        allResults.push(...mapHitsToResults(scrollResponse.hits.hits));
+        hasMore = scrollResponse.hits.hits.length === body.size;
+      } else {
+        hasMore = false;
+      }
+    }
+    
+    // Clear scroll context
+    if (scrollId) {
+      try {
+        await request(`/_search/scroll`, {
+          method: 'DELETE',
+          body: JSON.stringify({ scroll_id: [scrollId] })
+        });
+      } catch (error) {
+        logger.warn('Failed to clear scroll context:', error);
+      }
+    }
+    
+    // Post-filter by document type (text matching on filename/content)
+    let filteredResults = allResults;
+    if (querySpec.filters?.doc_types && querySpec.filters.doc_types.length > 0) {
+      filteredResults = filterByDocumentType(allResults, querySpec.filters.doc_types);
+    }
+    
+    // Apply file extension filter if specified
+    if (querySpec.filters?.file_extensions && querySpec.filters.file_extensions.length > 0) {
+      const allowedExtensions = querySpec.filters.file_extensions.map(ext => ext.toLowerCase());
+      filteredResults = filteredResults.filter((result: any) => {
+        if (!result.original_file_name) return false;
+        const fileName = result.original_file_name.toLowerCase();
+        const fileExtension = fileName.split('.').pop()?.toLowerCase();
+        return fileExtension && allowedExtensions.includes(fileExtension);
+      });
+    }
+    
+    // Apply document date filtering
+    filteredResults = filterByDocumentDates(filteredResults, querySpec.date_range);
+    
+    logger.info('✅ Deterministic search complete:', {
+      totalRetrieved: allResults.length,
+      filteredResults: filteredResults.length,
+      uniqueDocs: new Set(filteredResults.map(r => r.doc_id)).size,
+      filters: mustFilters.length,
+      initialHits: initialResponse.hits?.total?.value || initialResponse.hits?.total || 0,
+      scrollBatches: Math.ceil(allResults.length / body.size)
+    });
+    console.log('✅ Deterministic search complete:', {
+      totalRetrieved: allResults.length,
+      filteredResults: filteredResults.length,
+      uniqueDocs: new Set(filteredResults.map(r => r.doc_id)).size,
+      filters: mustFilters.length,
+      initialHits: initialResponse.hits?.total?.value || initialResponse.hits?.total || 0
+    });
+    
+    return filteredResults;
+  } catch (error: any) {
+    logger.error('❌ Deterministic search failed:', error);
+    // Fallback: use exhaustive search
+    logger.info('⚠️ Falling back to exhaustive search');
+    const { embed } = await import('./aiService');
+    const embeddingResult = await embed(querySpec.query_text);
+    const queryVector = Array.isArray(embeddingResult) 
+      ? embeddingResult[0].vector 
+      : embeddingResult.vector;
+    return await searchChunksExhaustive(queryVector, querySpec.query_text, options);
+  }
+}
+
+/**
+ * Filter results by document type (post-search text matching)
+ */
+function filterByDocumentType(results: SearchResult[], docTypes: string[]): SearchResult[] {
+  const allowedDocTypes = docTypes.map(t => t.toLowerCase());
+  
+  return results.filter((result: any) => {
+    const fileName = (result.original_file_name || '').toLowerCase();
+    const text = (result.text || '').toLowerCase();
+    
+    const keywords: Record<string, string[]> = {
+      'invoice': ['invoice', 'inv-', 'inv_', 'inv '],
+      'shipping_document': ['shipping', 'shipment', 'delivery', 'packing list', 'bill of lading'],
+      'purchase_order': ['purchase order', 'po-', 'po_', 'p.o.', 'po '],
+      'receipt': ['receipt', 'rec-', 'rec_'],
+      'bill': ['bill', 'billing'],
+      'statement': ['statement', 'stmt'],
+      'report': ['report', 'rpt'],
+      'memo': ['memo', 'memorandum'],
+      'letter': ['letter'],
+      'email': ['email', 'e-mail'],
+      'contract': ['contract', 'agreement'],
+      'agreement': ['agreement', 'contract'],
+      'order': ['order', 'court order'],
+      'judgment': ['judgment', 'judgement'],
+      'case_law': ['case', 'law', 'legal'],
+    };
+    
+    return allowedDocTypes.some(docType => {
+      const typeKeywords = keywords[docType] || [docType];
+      return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
+    });
+  });
 }
 
 // Search documents by metadata

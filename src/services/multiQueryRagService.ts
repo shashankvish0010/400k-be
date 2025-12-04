@@ -5,7 +5,7 @@
  */
 
 import { MultiQueryOptions, RetrievalResult } from '../types/retrievalStrategies';
-import { SearchResult, searchChunksHybrid } from './searchService';
+import { SearchResult, searchChunksHybrid, searchChunksExhaustive } from './searchService';
 import { TaskPlan } from '../types/taskPlanning';
 import logger from '../utils/logger';
 
@@ -33,16 +33,28 @@ export async function multiQueryRetrieve(
   });
 
   try {
-    // Generate query variations
-    const queryVariations = await generateQueryVariations(
-      query,
-      options.taskPlan,
-      options.numVariations || 3
-    );
+    // Check retrieval characteristics
+    const characteristics = options.querySpec?.retrievalCharacteristics;
+    const shouldExpand = !characteristics?.disableQueryExpansion;
+    const requiresExhaustive = characteristics?.requiresExhaustiveRetrieval === true;
+    const maxRetrievalSize = characteristics?.maxRetrievalSize || options.maxResults || 50;
+    const deterministicSort = characteristics?.deterministicSort === true;
+
+    // Generate query variations (skip if expansion is disabled)
+    const queryVariations = shouldExpand
+      ? await generateQueryVariations(
+          query,
+          options.taskPlan,
+          options.numVariations || 3
+        )
+      : [query]; // Use original query only if expansion is disabled
 
     logger.info('✅ Generated query variations:', {
       count: queryVariations.length,
-      variations: queryVariations
+      variations: queryVariations,
+      expansionDisabled: !shouldExpand,
+      exhaustiveRetrieval: requiresExhaustive,
+      maxRetrievalSize
     });
     
     // Log all queries being used for OpenSearch
@@ -51,21 +63,51 @@ export async function multiQueryRetrieve(
     // Search with each variation in parallel
     const searchPromises = queryVariations.map(async (variation) => {
       const embedding = await getEmbedding(variation);
-      return searchChunksHybrid(embedding, variation, {
-        size: options.maxResults || 50,
-        tenantId: options.tenantId,
-        docId: options.docId,
-        minScore: options.minScore
-      });
+      
+      // Use exhaustive search if required, otherwise use hybrid
+      if (requiresExhaustive) {
+        return searchChunksExhaustive(embedding, variation, {
+          size: maxRetrievalSize,
+          tenantId: options.tenantId,
+          docId: options.docId,
+          minScore: options.minScore,
+          querySpec: options.querySpec
+        });
+      } else {
+        return searchChunksHybrid(embedding, variation, {
+          size: maxRetrievalSize,
+          tenantId: options.tenantId,
+          docId: options.docId,
+          minScore: options.minScore,
+          querySpec: options.querySpec
+        });
+      }
     });
 
     const resultSets = await Promise.all(searchPromises);
 
     // Fuse results using RRF
-    const fusedResults = fuseWithRRF(resultSets);
+    let fusedResults = fuseWithRRF(resultSets);
 
-    // Limit results
-    const limitedResults = fusedResults.slice(0, options.maxResults || 50);
+    // Apply deterministic sorting if needed
+    if (deterministicSort) {
+      fusedResults = fusedResults.sort((a, b) => {
+        // Sort by created_at first, then by _id for consistency
+        const aDate = a.created_at || '';
+        const bDate = b.created_at || '';
+        if (aDate !== bDate) {
+          return aDate.localeCompare(bDate);
+        }
+        const aId = a.chunk_id || a.doc_id || '';
+        const bId = b.chunk_id || b.doc_id || '';
+        return aId.localeCompare(bId);
+      });
+    }
+
+    // Limit results (only if not exhaustive)
+    const limitedResults = requiresExhaustive
+      ? fusedResults // Keep all results for exhaustive retrieval
+      : fusedResults.slice(0, maxRetrievalSize);
 
     // Build document summary
     const documents = buildDocumentSummary(limitedResults);
@@ -96,6 +138,113 @@ export async function multiQueryRetrieve(
 }
 
 /**
+ * Generate multilingual query variations
+ * Creates translations and semantic variations in both English and Korean
+ */
+async function generateMultilingualQueryVariations(
+  query: string,
+  taskPlan?: TaskPlan,
+  numVariations: number = 3
+): Promise<string[]> {
+  try {
+    const service = await getAIService();
+    
+    // First, detect the language
+    let detectedLang = { language: 'en', confidence: 0.5 };
+    try {
+      detectedLang = await service.detectLanguage(query);
+      logger.info('🌐 Detected query language:', {
+        language: detectedLang.language,
+        confidence: detectedLang.confidence
+      });
+    } catch (error) {
+      logger.warn('Language detection failed, defaulting to English:', error);
+    }
+    
+    const isEnglish = detectedLang.language === 'en' || detectedLang.language === 'en-US';
+    const isKorean = detectedLang.language === 'ko' || detectedLang.language === 'ko-KR';
+    
+    // Determine target languages for translation
+    const targetLanguages: string[] = [];
+    if (isEnglish) {
+      targetLanguages.push('Korean (한국어)');
+    } else if (isKorean) {
+      targetLanguages.push('English');
+    } else {
+      // If neither English nor Korean, still try both
+      targetLanguages.push('English', 'Korean (한국어)');
+    }
+    
+    const prompt = `You are a multilingual query expansion assistant for a legal document system that handles both English and Korean documents.
+
+Original query: "${query}"
+Detected language: ${detectedLang.language} (confidence: ${detectedLang.confidence})
+
+Generate query variations for document search:
+1. ${isEnglish ? 'Provide a Korean translation that preserves the exact meaning and key terms' : isKorean ? 'Provide an English translation that preserves the exact meaning and key terms' : 'Provide translations in both English and Korean'}
+2. Generate ${numVariations - (isEnglish || isKorean ? 1 : 2)} additional semantic variations in the original language
+
+CRITICAL REQUIREMENTS:
+- Preserve exact part numbers, specifications, and technical terms (e.g., "MS16995-10B", "MS16995-20", "PO2205000065")
+- Preserve exact entity names, document types, and identifiers
+- Maintain the same intent and information requirements
+- For purchase orders (PO), invoices, receipts, use appropriate terminology:
+  * English: "purchase order", "PO", "invoice", "receipt"
+  * Korean: "구매주문서", "PO", "인보이스", "영수증"
+- For delivery dates, use appropriate formats:
+  * English: "delivery date", "delivery"
+  * Korean: "납기일", "납기"
+- For quantities, use appropriate terms:
+  * English: "quantity", "ordered quantity", "total quantity"
+  * Korean: "수량", "주문 수량", "총 수량"
+
+Return a JSON array of query strings. The first variation should be the translation (if applicable), followed by semantic variations:
+["translation or variation 1", "variation 2", "variation 3", ...]
+
+Only return the JSON array, no other text.`;
+
+    const response = await service.chat([
+      { role: 'user', content: prompt }
+    ], {
+      maxTokens: 800, // Increased for multilingual content
+      temperature: 0.3 // Lower temperature for more accurate translations
+    });
+
+    // Parse JSON response
+    const jsonMatch = response.text.match(/\[[\s\S]*\]/);
+    if (jsonMatch) {
+      const variations = JSON.parse(jsonMatch[0]);
+      if (Array.isArray(variations) && variations.length > 0) {
+        // Include original query as first variation, then add translations and variations
+        const allVariations = [query];
+        
+        // Add translations and variations, avoiding duplicates
+        for (const variation of variations) {
+          if (variation && variation.trim() && variation !== query) {
+            allVariations.push(variation.trim());
+          }
+        }
+        
+        // Return unique variations up to numVariations
+        const uniqueVariations = Array.from(new Set(allVariations));
+        logger.info('✅ Generated multilingual query variations:', {
+          originalLanguage: detectedLang.language,
+          totalVariations: uniqueVariations.length,
+          variations: uniqueVariations
+        });
+        
+        return uniqueVariations.slice(0, numVariations);
+      }
+    }
+  } catch (error) {
+    logger.warn('Failed to generate multilingual query variations with LLM:', error);
+  }
+
+  // Fallback: return original query
+  return [query];
+}
+
+/**
  * Generate query variations using LLM
  */
 async function generateQueryVariations(
@@ -103,6 +252,20 @@ async function generateQueryVariations(
   taskPlan?: TaskPlan,
   numVariations: number = 3
 ): Promise<string[]> {
+  // Check if multilingual expansion is enabled
+  const useMultilingual = process.env.ENABLE_MULTILINGUAL_QUERY_EXPANSION === 'true';
+  
+  if (useMultilingual) {
+    try {
+      logger.info('🌐 Using multilingual query expansion');
+      return await generateMultilingualQueryVariations(query, taskPlan, numVariations);
+    } catch (error) {
+      logger.warn('Multilingual expansion failed, falling back to standard variations:', error);
+      // Continue to standard variations below
+    }
+  }
+  
+  // Standard query variation generation
   try {
     const service = await getAIService();
     

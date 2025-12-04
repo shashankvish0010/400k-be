@@ -316,9 +316,39 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
         }
 
         // Build context from memory (and RAG if available)
-        let memoryContextText = memoryDocs.map(doc => 
+        // First, list all available documents prominently
+        const docNamesList = memoryDocs.map(doc => doc.docName).join(', ');
+        let memoryContextText = `## Available Documents in Memory:\n${docNamesList}\n\n## Document Details:\n${memoryDocs.map(doc => 
           `Document: ${doc.docName} (${doc.docId})\nSummary: ${doc.summary}\nKey Facts: ${doc.keyFacts.join(', ')}`
-        ).join('\n\n');
+        ).join('\n\n')}`;
+
+        // Add query history with document information
+        if (memoryContext.queryHistory && memoryContext.queryHistory.length > 0) {
+          const recentHistory = memoryContext.queryHistory.slice(-5);
+          const historyText = recentHistory.map((q, idx) => {
+            const isMostRecent = idx === recentHistory.length - 1;
+            let text = `${isMostRecent ? '**MOST RECENT QUERY:**\n' : ''}Q: ${q.query}\nA: ${q.response.substring(0, 200)}${q.response.length > 200 ? '...' : ''}`;
+            // Add document names if available - make it very prominent
+            if (q.documentsUsed && q.documentsUsed.length > 0) {
+              const docNames = q.documentsUsed.map(d => d.docName).join(', ');
+              text += `\n**📄 Documents used in this response: ${docNames}**`;
+            } else if (q.sources && q.sources.length > 0) {
+              // Fallback to sources if documentsUsed not available
+              const docNames = [...new Set(q.sources.map(s => s.original_file_name))].join(', ');
+              text += `\n**📄 Documents used in this response: ${docNames}**`;
+            } else if (q.documentIds && q.documentIds.length > 0) {
+              // Fallback to documentIds if neither available
+              const docNames = q.documentIds.map(id => {
+                const doc = memoryDocs.find(d => d.docId === id);
+                return doc ? doc.docName : id;
+              }).join(', ');
+              text += `\n**📄 Documents used in this response: ${docNames}**`;
+            }
+            return text;
+          }).join('\n\n---\n\n');
+          
+          memoryContextText = `${memoryContextText}\n\n## Recent Query History (with document sources):\n${historyText}`;
+        }
 
         // Add RAG context if available
         if (ragContext && ragContext.chunks.length > 0) {
@@ -630,7 +660,7 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
               pageNumbers: entry.pageNumbers.sort((a, b) => a - b),
               topSnippets: entry.topSnippets
             }))
-            .sort((a, b) => b.bestScore - a.bestScore);
+            .sort((a, b) => (b.totalMatches || 0) - (a.totalMatches || 0));
 
           response.multiLoopResults = multiLoopResults; // Add multi-loop categorization
           effectiveSearchOptions = ragSearchOptions;
@@ -728,11 +758,34 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
       
       // Handle no context scenario for non-document modes
       const functionCalled = (response as any).functionCalled;
-      const shouldHandleNoContext = searchMode !== 'document' && 
-                                    (!response.sources || response.sources.length === 0 || 
-                                    response.text === '' || response.model === 'none' ||
-                                    (functionCalled && functionCalled.name === 'no_relevant_documents'));
-      
+
+      // Normalized access for optional fields
+      const sources = (response as any).sources as any[] | undefined;
+      const documentMatches = response.documentMatches as any[] | undefined;
+
+      // A response is considered "valid" if:
+      // - We have non-empty text
+      // - AND we have either sources or documentMatches (deterministic / RAG success)
+      const hasValidResponse =
+        typeof response.text === 'string' &&
+        response.text.trim().length > 0 &&
+        ((sources && sources.length > 0) ||
+         (documentMatches && documentMatches.length > 0));
+
+      // Only run no-context handler if:
+      // - We don't have a valid response
+      // - We're not in 'document' search mode
+      // - And the previous conditions indicate "no context"
+      const shouldHandleNoContext =
+        !hasValidResponse &&
+        searchMode !== 'document' &&
+        (
+          !sources || sources.length === 0 ||
+          !response.text || response.text === '' ||
+          response.model === 'none' ||
+          (functionCalled && functionCalled.name === 'no_relevant_documents')
+        );
+
       if (shouldHandleNoContext) {
         response = await handleNoContextScenario(
           message,
@@ -782,12 +835,85 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
     // Update query history in memory
     if (sessionId) {
       try {
+        // Extract documentsUsed and sources from response
+        let documentsUsed: Array<{
+          docId: string;
+          docName: string;
+          chunkIds: string[];
+          pageNumbers?: number[];
+          scores?: number[];
+        }> | undefined;
+        
+        let sourcesForHistory: Array<{
+          doc_id: string;
+          original_file_name: string;
+          chunk_id: string;
+          page_number?: number;
+        }> | undefined;
+
+        if (response.sources && response.sources.length > 0) {
+          // Build sources array for history
+          sourcesForHistory = response.sources.map((source: any) => ({
+            doc_id: source.doc_id || '',
+            original_file_name: source.original_file_name || 'Unknown',
+            chunk_id: source.chunk_id || '',
+            page_number: source.page_number
+          }));
+
+          // Group sources by doc_id to build documentsUsed
+          const docMap = new Map<string, {
+            docId: string;
+            docName: string;
+            chunkIds: string[];
+            pageNumbers: number[];
+            scores: number[];
+          }>();
+
+          // Get llmContextChunkIds to filter only chunks actually used by LLM
+          const llmChunkIds = new Set(response.llmContextChunkIds || []);
+
+          for (const source of response.sources) {
+            const docId = source.doc_id;
+            const chunkId = source.chunk_id;
+            
+            // Only include chunks that were actually sent to LLM
+            if (!docId || !chunkId || !llmChunkIds.has(chunkId)) {
+              continue;
+            }
+
+            if (!docMap.has(docId)) {
+              docMap.set(docId, {
+                docId,
+                docName: source.original_file_name || 'Unknown',
+                chunkIds: [],
+                pageNumbers: [],
+                scores: []
+              });
+            }
+
+            const docEntry = docMap.get(docId)!;
+            if (!docEntry.chunkIds.includes(chunkId)) {
+              docEntry.chunkIds.push(chunkId);
+              if (source.page_number !== undefined && source.page_number !== null) {
+                docEntry.pageNumbers.push(source.page_number);
+              }
+              if (source.score !== undefined && source.score !== null) {
+                docEntry.scores.push(source.score);
+              }
+            }
+          }
+
+          documentsUsed = Array.from(docMap.values());
+        }
+
         await addToQueryHistory(
           sessionId,
           message,
           response.text,
           usedRAG,
-          retrievedDocIds
+          retrievedDocIds,
+          documentsUsed,
+          sourcesForHistory
         );
       } catch (error) {
         logger.warn('Failed to update query history:', error);

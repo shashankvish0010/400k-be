@@ -44,6 +44,20 @@ export interface MemoryContext {
     timestamp: Date;
     usedRAG: boolean;
     documentIds: string[];
+    // Store actual documents/chunks used by LLM
+    documentsUsed?: Array<{
+      docId: string;
+      docName: string;
+      chunkIds: string[]; // Chunk IDs actually sent to LLM
+      pageNumbers?: number[];
+      scores?: number[];
+    }>;
+    sources?: Array<{ // Store source details for easy retrieval
+      doc_id: string;
+      original_file_name: string;
+      chunk_id: string;
+      page_number?: number;
+    }>;
   }>;
 }
 

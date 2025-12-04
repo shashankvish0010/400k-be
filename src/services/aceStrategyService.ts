@@ -10,9 +10,9 @@
  */
 
 import { DirectQuestionResult, SubQuestionResult, AceRetrievalOptions, AceRetrievalResult } from '../types/aceStrategy';
-import { SearchResult, searchChunksHybrid } from './searchService';
+import { SearchResult, searchChunksHybrid, searchChunksExhaustive } from './searchService';
 import { getDirectQuestionExtractionPrompt, getSubQuestionGenerationPrompt } from '../prompts/aceStrategyPrompts';
-import { embed, chat, ChatResponse } from './aiService';
+import { embed, chat, ChatResponse, detectLanguage, translateText } from './aiService';
 import { callWithRetry } from '../utils/llmClient';
 import logger from '../utils/logger';
 
@@ -141,6 +141,77 @@ export async function generateSubQuestions(query: string, directQuestion: string
 }
 
 /**
+ * Translate query to Korean if it's in English (for better matching with Korean documents)
+ * Uses a custom prompt to preserve technical terms like part numbers, PO numbers, etc.
+ */
+async function translateQueryIfNeeded(question: string): Promise<string> {
+  // Check if multilingual translation is enabled
+  const enableTranslation = process.env.ENABLE_ACE_QUERY_TRANSLATION === 'true';
+  
+  if (!enableTranslation) {
+    return question;
+  }
+
+  try {
+    const service = await getAIService();
+    
+    // Detect language
+    const langResult = await detectLanguage(question);
+    const isEnglish = langResult.language === 'en' || langResult.language === 'en-US';
+    
+    if (!isEnglish) {
+      logger.debug('Query is not in English, skipping translation:', {
+        language: langResult.language
+      });
+      return question;
+    }
+
+    logger.info('🌐 Translating English query to Korean for better document matching:', {
+      originalQuery: question.substring(0, 100),
+      detectedLanguage: langResult.language
+    });
+
+    // Use custom translation with technical term preservation
+    const systemPrompt = `You are a professional translator specializing in legal and business documents. Translate the following query from English to Korean.
+
+CRITICAL REQUIREMENTS:
+- Preserve EXACT part numbers, specifications, and technical codes (e.g., "MS16995-10B", "MS16995-20", "PO2205000065")
+- Preserve EXACT document identifiers, case numbers, and reference codes
+- Use appropriate Korean business/legal terminology:
+  * "purchase order" or "PO" → "구매주문서" or "PO"
+  * "delivery date" → "납기일"
+  * "ordered quantity" or "quantity" → "주문 수량" or "수량"
+  * "invoice" → "인보이스"
+  * "receipt" → "영수증"
+- Maintain the same intent and information requirements
+- Use natural, fluent Korean
+
+Only return the translated text, nothing else.`;
+
+    const response = await service.chat([
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: question }
+    ], {
+      temperature: 0.1, // Low temperature for accurate translation
+      maxTokens: 500
+    });
+
+    const translatedText = response.text.trim();
+
+    logger.info('✅ Query translated to Korean:', {
+      originalLength: question.length,
+      translatedLength: translatedText.length,
+      translatedQuery: translatedText.substring(0, 100)
+    });
+
+    return translatedText;
+  } catch (error) {
+    logger.warn('Failed to translate query, using original:', error);
+    return question;
+  }
+}
+
+/**
  * Perform ACE retrieval with direct question and sub-questions
  */
 export async function aceRetrieve(
@@ -158,13 +229,54 @@ export async function aceRetrieve(
     maxResults: options.maxResults
   });
 
-  // Combine all questions (direct + sub-questions)
-  const allQuestions = [directQuestion, ...subQuestions];
+  // Translate direct question to Korean if needed
+  const translatedDirectQuestion = await translateQueryIfNeeded(directQuestion);
+  
+  // Translate sub-questions to Korean if needed
+  const translatedSubQuestions = await Promise.all(
+    subQuestions.map(q => translateQueryIfNeeded(q))
+  );
+
+  // Combine all questions (use translated versions)
+  const allQuestions = [translatedDirectQuestion, ...translatedSubQuestions];
   const queriesUsed: string[] = [];
   const retrievalCounts: Record<string, number> = {};
 
-  // Perform parallel RAG retrieval for all questions
-  const retrievalPromises = allQuestions.map(async (question) => {
+  // Transform each question to extract entities and create QuerySpec for better filtering
+  logger.info('🔄 Transforming ACE questions to extract entities...');
+  const { transformQuery } = await import('./queryTransformationService');
+  
+  const transformedQuestions = await Promise.all(
+    allQuestions.map(async (question) => {
+      try {
+        // Transform query to extract entities (parties, dates, part numbers, etc.)
+        const querySpec = await transformQuery(question, undefined, true);
+        logger.debug(`✅ Transformed question "${question.substring(0, 50)}...":`, {
+          intent: querySpec.intent,
+          hasParties: (querySpec.parties?.length || 0) > 0,
+          hasDates: !!querySpec.date_range,
+          hasTopics: (querySpec.topics?.length || 0) > 0
+        });
+        return { question, querySpec };
+      } catch (error) {
+        logger.warn(`⚠️ Failed to transform question "${question.substring(0, 50)}...", using without QuerySpec:`, error);
+        return { question, querySpec: undefined };
+      }
+    })
+  );
+
+  // Check retrieval characteristics from options.querySpec
+  const characteristics = options.querySpec?.retrievalCharacteristics;
+  const requiresExhaustive = characteristics?.requiresExhaustiveRetrieval === true;
+  const maxRetrievalSize = characteristics?.maxRetrievalSize || options.maxResults || 20;
+  const disableExpansion = characteristics?.disableQueryExpansion === true;
+  
+  // If expansion is disabled, skip ACE rewriting for exact codes
+  // But still use ACE for the main query structure
+  const shouldUseACE = !disableExpansion || !characteristics?.hasExactCodes || characteristics.hasExactCodes.length === 0;
+
+  // Perform parallel RAG retrieval for all questions with their QuerySpecs
+  const retrievalPromises = transformedQuestions.map(async ({ question, querySpec }) => {
     try {
       // Generate embedding for question
       const embeddingResult = await embed(question);
@@ -172,16 +284,25 @@ export async function aceRetrieve(
         ? embeddingResult[0].vector 
         : embeddingResult.vector;
 
-      // Perform hybrid search
-      const searchResults = await searchChunksHybrid(
+      // Merge characteristics from options.querySpec into individual querySpecs
+      const mergedQuerySpec = querySpec ? {
+        ...querySpec,
+        retrievalCharacteristics: characteristics
+      } : options.querySpec;
+
+      // Use exhaustive search if required, otherwise hybrid
+      const searchFunction = requiresExhaustive ? searchChunksExhaustive : searchChunksHybrid;
+
+      // Perform search with QuerySpec for structured filtering
+      const searchResults = await searchFunction(
         queryVector,
         question,
         {
-          size: options.maxResults || 20,
+          size: maxRetrievalSize,
           tenantId: options.tenantId,
           docId: options.docId,
           minScore: options.minScore || 0.5, // Lower threshold for ACE
-          querySpec: undefined // Don't use query spec for sub-questions
+          querySpec: mergedQuerySpec // Use merged QuerySpec with characteristics
         }
       );
 
@@ -189,7 +310,13 @@ export async function aceRetrieve(
       retrievalCounts[question] = searchResults.length;
 
       logger.info(`✅ ACE retrieval for question "${question.substring(0, 50)}...":`, {
-        resultCount: searchResults.length
+        resultCount: searchResults.length,
+        hasQuerySpec: !!querySpec,
+        extractedEntities: querySpec ? {
+          parties: querySpec.parties?.length || 0,
+          dates: !!querySpec.date_range,
+          topics: querySpec.topics?.length || 0
+        } : null
       });
 
       return searchResults;

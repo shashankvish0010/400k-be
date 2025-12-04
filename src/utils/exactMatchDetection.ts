@@ -42,8 +42,28 @@ export function extractExactMatches(query: string): string[] {
   const dateMatches = query.match(/\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{2}-\d{2}/g);
   if (dateMatches) matches.push(...dateMatches);
   
-  // IDs and codes
-  const idMatches = query.match(/[A-Z0-9-]{8,}/gi);
+  // IDs and codes (standalone alphanumeric codes like SEA201113A, MS16995-10B)
+  // Pattern: 2+ letters followed by 3+ digits, optionally followed by more alphanumeric/dashes
+  // Use non-word-boundary approach for Korean text compatibility (removed \b, added 'i' flag)
+  const standaloneCodePattern = /([A-Z]{2,}\d{3,}[A-Z0-9-]*)/gi;
+  const standaloneMatches = query.match(standaloneCodePattern);
+  if (standaloneMatches) {
+    // Filter out common words and keep only codes
+    const filtered = standaloneMatches.filter(code => {
+      const upper = code.toUpperCase();
+      // Common words to exclude (case-insensitive check)
+      const exclude = ['ELECTRONICS', 'PURCHASE', 'ORDER', 'INVOICE', 'DOCUMENT', 'NUMBER', 'AMOUNT', 'QUANTITY'];
+      const isExcluded = exclude.some(word => upper.includes(word));
+      // Must be at least 6 chars and contain both letters and digits
+      const hasLetters = /[A-Z]/.test(upper);
+      const hasDigits = /\d/.test(upper);
+      return !isExcluded && code.length >= 6 && hasLetters && hasDigits;
+    });
+    matches.push(...filtered);
+  }
+  
+  // Also catch longer alphanumeric codes (8+ chars) that might be IDs
+  const idMatches = query.match(/\b[A-Z0-9-]{8,}\b/gi);
   if (idMatches) {
     // Filter out common words and keep only IDs
     const filtered = idMatches.filter(id => {
@@ -54,6 +74,7 @@ export function extractExactMatches(query: string): string[] {
                          'find', 'show', 'get', 'search', 'display', 'list'];
       return !stopWords.includes(lowerId) && id.length >= 8;
     });
+    matches.push(...filtered);
   }
   
   // Case/Reference numbers

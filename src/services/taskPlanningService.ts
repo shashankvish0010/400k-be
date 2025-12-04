@@ -70,9 +70,12 @@ export async function planTask(
     const taskType = querySpec.taskType || await classifyTaskType(query, querySpec, context);
     const retrievalStrategy = mapTaskTypeToStrategy(taskType, querySpec);
     
-    // Only create sub-tasks for ACE_COMPLEX strategy (ACE handles its own decomposition)
+    // Create sub-tasks based on task type
     let subTasks: SubTask[] = [];
-    if (retrievalStrategy === RetrievalStrategy.ACE_COMPLEX) {
+    if (taskType === 'STRUCTURED_LISTING') {
+      // Generate sequential sub-tasks for structured listing queries
+      subTasks = await generateStructuredListingSubTasks(query, querySpec);
+    } else if (retrievalStrategy === RetrievalStrategy.ACE_COMPLEX) {
       // For ACE, create a single sub-task that will trigger ACE decomposition
       subTasks = [{
         step: 1,
@@ -124,6 +127,10 @@ export async function planTask(
  * Map task type to retrieval strategy
  */
 function mapTaskTypeToStrategy(taskType: TaskType, querySpec: QuerySpec): RetrievalStrategy {
+  if (taskType === 'STRUCTURED_LISTING') {
+    // Structured listing requires recursive execution with sequential sub-tasks
+    return RetrievalStrategy.ACE_COMPLEX; // Use ACE for comprehensive retrieval, then sequential processing
+  }
   if (taskType === 'LISTING') {
     return RetrievalStrategy.SIMPLE_HYBRID;
   }
@@ -150,26 +157,14 @@ function mapTaskTypeToStrategy(taskType: TaskType, querySpec: QuerySpec): Retrie
 }
 
 /**
- * Classify task type using LLM (with heuristic pre-check)
+ * Classify task type using semantic LLM understanding (no keyword-based heuristics)
  */
 async function classifyTaskType(
   query: string,
   querySpec: QuerySpec,
   context?: ConversationContext
 ): Promise<TaskType> {
-  // First try heuristic classification (no LLM call)
-  const heuristicResult = classifyTaskTypeHeuristic(query, querySpec);
-  
-  // Check if heuristic is confident (not GENERAL_QA for simple queries)
-  const isHeuristicConfident = heuristicResult !== 'GENERAL_QA' || 
-    query.split(/\s+/).length < 10; // Short queries are likely GENERAL_QA
-  
-  if (isHeuristicConfident) {
-    logger.info('✅ Using heuristic classification (no LLM call)', { taskType: heuristicResult });
-    return heuristicResult;
-  }
-  
-  // Only call LLM if heuristic is uncertain
+  // Always use LLM for semantic understanding - no keyword-based heuristics
   try {
     const service = await getAIService();
     const prompt = getTaskClassificationPrompt(query);
@@ -205,91 +200,21 @@ async function classifyTaskType(
       
       // Validate task type
       const validTypes: TaskType[] = [
-        'LISTING', 'AGGREGATION', 'COMPARISON', 'EXTRACTION', 'SUMMARIZATION', 'LOOKUP', 'GENERAL_QA',
+        'LISTING', 'STRUCTURED_LISTING', 'AGGREGATION', 'COMPARISON', 'EXTRACTION', 'SUMMARIZATION', 'LOOKUP', 'GENERAL_QA',
         'FACT', 'RELATIONSHIP', 'APPEARANCE_REQUIREMENT', 'FILTER_REFINEMENT', 'SORT_REFINEMENT', 'COMPLEX_FACT'
       ];
       if (validTypes.includes(taskType)) {
-        logger.info('✅ LLM classification successful', { taskType, model: classificationModel });
+        logger.info('✅ LLM classification successful', { taskType, model: classificationModel, confidence: parsed.confidence });
         return taskType;
       }
     }
   } catch (error) {
-    logger.warn('Failed to classify task type with LLM, using heuristic:', error);
+    logger.warn('Failed to classify task type with LLM, using fallback:', error);
   }
 
-  // Fallback: heuristic classification
-  return heuristicResult;
-}
-
-/**
- * Heuristic task type classification
- */
-function classifyTaskTypeHeuristic(
-  query: string,
-  querySpec: QuerySpec
-): TaskType {
-  const lowerQuery = query.toLowerCase();
-  
-  // Aggregation keywords
-  if (lowerQuery.includes('total') || lowerQuery.includes('sum') || 
-      lowerQuery.includes('calculate') || lowerQuery.includes('aggregate')) {
-    return 'AGGREGATION';
-  }
-  
-  // Listing keywords
-  if (lowerQuery.includes('all ') || lowerQuery.includes('list ') || 
-      lowerQuery.includes('show all') || lowerQuery.includes('every')) {
-    return 'LISTING';
-  }
-  
-  // Comparison keywords
-  if (lowerQuery.includes('compare') || lowerQuery.includes('difference') || 
-      lowerQuery.includes('versus') || lowerQuery.includes('vs')) {
-    return 'COMPARISON';
-  }
-  
-  // Extraction keywords
-  if (lowerQuery.includes('extract') || lowerQuery.includes('get ') || 
-      lowerQuery.includes('retrieve')) {
-    return 'EXTRACTION';
-  }
-  
-  // Summarization keywords
-  if (lowerQuery.includes('summarize') || lowerQuery.includes('summary') || 
-      lowerQuery.includes('brief') || lowerQuery.includes('overview')) {
-    return 'SUMMARIZATION';
-  }
-  
-  // Lookup keywords
-  if (lowerQuery.includes('find ') || lowerQuery.includes('search for') || 
-      lowerQuery.includes('locate') || querySpec.doc_refs?.length) {
-    return 'LOOKUP';
-  }
-  
-  // Relationship keywords
-  if (lowerQuery.includes('contact') || lowerQuery.includes('involvement') || 
-      lowerQuery.includes('relationship') || lowerQuery.includes('dealings') ||
-      lowerQuery.includes('communications') || lowerQuery.includes('between')) {
-    return 'RELATIONSHIP';
-  }
-  
-  // Appearance requirement keywords
-  if (lowerQuery.includes('appear') && (lowerQuery.includes('when') || lowerQuery.includes('time') || 
-      lowerQuery.includes('examination') || lowerQuery.includes('hearing'))) {
-    return 'APPEARANCE_REQUIREMENT';
-  }
-  
-  // Complex fact detection (long queries or low confidence)
-  if ((querySpec.confidence || 1) < 0.7 || query.split(/\s+/).length > 20) {
-    return 'COMPLEX_FACT';
-  }
-  
-  // Simple fact queries
-  if (lowerQuery.includes('what is') || lowerQuery.includes('who is') || 
-      lowerQuery.includes('when did') || lowerQuery.includes('where is')) {
-    return 'FACT';
-  }
-  
+  // Fallback: Use GENERAL_QA with lower confidence (semantic fallback, not keyword-based)
+  // This is still better than keyword matching as it acknowledges uncertainty
+  logger.warn('⚠️ Using GENERAL_QA fallback due to LLM classification failure');
   return 'GENERAL_QA';
 }
 
@@ -465,6 +390,171 @@ function generateSubTasksHeuristic(
       });
   }
 
+  return subTasks;
+}
+
+/**
+ * Generate sequential sub-tasks for structured listing queries
+ * Example: "Locate all purchase orders... and provide, for each PO number, the delivery date..."
+ */
+async function generateStructuredListingSubTasks(
+  query: string,
+  querySpec: QuerySpec
+): Promise<SubTask[]> {
+  const subTasks: SubTask[] = [];
+  const queryLower = query.toLowerCase();
+  
+  // Detect entity type (purchase orders, invoices, contracts, etc.)
+  let entityType = 'document';
+  let entityPlural = 'documents';
+  if (queryLower.includes('purchase order') || queryLower.includes('po ')) {
+    entityType = 'purchase_order';
+    entityPlural = 'purchase orders';
+  } else if (queryLower.includes('invoice')) {
+    entityType = 'invoice';
+    entityPlural = 'invoices';
+  } else if (queryLower.includes('contract')) {
+    entityType = 'contract';
+    entityPlural = 'contracts';
+  }
+  
+  // Extract filter criteria (specifications, codes, etc.)
+  const characteristics = querySpec.retrievalCharacteristics;
+  const exactCodes = characteristics?.hasExactCodes || [];
+  const filterTerms: string[] = [];
+  
+  // Extract semantic filter terms (screws, bolts, etc.)
+  const semanticFilters = query
+    .split(/\s+(?:with|referencing|containing|including)\s+/i)
+    .slice(1)
+    .join(' ')
+    .split(/\s+(?:and|or)\s+/i)
+    .filter(term => term.length > 2 && !exactCodes.some(code => term.includes(code)));
+  
+  filterTerms.push(...semanticFilters);
+  
+  // Step 1: Retrieve all relevant documents (exhaustive retrieval)
+  subTasks.push({
+    step: 1,
+    description: `Retrieve all ${entityPlural} matching the query criteria`,
+    searchQuery: querySpec.query_text || query,
+    searchStrategy: 'ace', // Use ACE for comprehensive retrieval
+    extractionNeeded: false,
+    aggregationNeeded: false,
+    filteringNeeded: false,
+    structuredExtractionNeeded: false,
+    formattingNeeded: false,
+    dependsOn: [],
+    metadata: {
+      exhaustiveRetrieval: true,
+      entityType
+    }
+  });
+  
+  // Step 2: Extract all entity instances (PO numbers, invoice numbers, etc.)
+  subTasks.push({
+    step: 2,
+    description: `Extract all ${entityPlural} identifiers and basic information`,
+    searchQuery: '', // No search, uses results from step 1
+    searchStrategy: 'hybrid', // Not used, but required
+    extractionNeeded: true,
+    aggregationNeeded: false,
+    filteringNeeded: false,
+    structuredExtractionNeeded: true,
+    formattingNeeded: false,
+    dependsOn: [1],
+    metadata: {
+      entityType,
+      extractionFields: ['identifier', 'basic_info']
+    }
+  });
+  
+  // Step 3: Filter entities by criteria (if filters exist)
+  if (exactCodes.length > 0 || filterTerms.length > 0) {
+    subTasks.push({
+      step: 3,
+      description: `Filter ${entityPlural} by specification codes and criteria`,
+      searchQuery: '', // No search, uses results from step 2
+      searchStrategy: 'hybrid', // Not used, but required
+      extractionNeeded: false,
+      aggregationNeeded: false,
+      filteringNeeded: true,
+      structuredExtractionNeeded: false,
+      formattingNeeded: false,
+      dependsOn: [2],
+      metadata: {
+        entityType,
+        filterCriteria: {
+          exactCodes,
+          semanticTerms: filterTerms
+        }
+      }
+    });
+  }
+  
+  // Step 4: Extract structured data per entity (delivery dates, quantities, etc.)
+  // Detect what fields to extract from "provide, for each X, Y"
+  const extractionFields: string[] = [];
+  if (queryLower.includes('delivery date') || queryLower.includes('delivery')) {
+    extractionFields.push('deliveryDate');
+  }
+  if (queryLower.includes('quantity') || queryLower.includes('qty') || queryLower.includes('amount')) {
+    extractionFields.push('quantity');
+  }
+  if (queryLower.includes('total')) {
+    extractionFields.push('total');
+  }
+  if (queryLower.includes('date')) {
+    extractionFields.push('date');
+  }
+  if (queryLower.includes('specification') || queryLower.includes('spec')) {
+    extractionFields.push('specification');
+  }
+  
+  const filterStep = exactCodes.length > 0 || filterTerms.length > 0 ? 3 : 2;
+  
+  subTasks.push({
+    step: filterStep + 1,
+    description: `Extract structured data fields for each ${entityType}`,
+    searchQuery: '', // No search, uses results from previous step
+    searchStrategy: 'hybrid', // Not used, but required
+    extractionNeeded: false,
+    aggregationNeeded: false,
+    filteringNeeded: false,
+    structuredExtractionNeeded: true,
+    formattingNeeded: false,
+    dependsOn: [filterStep],
+    metadata: {
+      entityType,
+      extractionFields: extractionFields.length > 0 ? extractionFields : ['all_fields']
+    }
+  });
+  
+  // Step 5: Format as structured output
+  subTasks.push({
+    step: filterStep + 2,
+    description: `Format extracted data as structured table/list`,
+    searchQuery: '', // No search, uses results from previous step
+    searchStrategy: 'hybrid', // Not used, but required
+    extractionNeeded: false,
+    aggregationNeeded: false,
+    filteringNeeded: false,
+    structuredExtractionNeeded: false,
+    formattingNeeded: true,
+    dependsOn: [filterStep + 1],
+    metadata: {
+      entityType,
+      outputFormat: 'structured_table'
+    }
+  });
+  
+  logger.info('✅ Generated structured listing sub-tasks:', {
+    entityType,
+    steps: subTasks.length,
+    extractionFields,
+    hasFilters: exactCodes.length > 0 || filterTerms.length > 0
+  });
+  
   return subTasks;
 }
 
