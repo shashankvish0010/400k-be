@@ -2419,7 +2419,7 @@ export async function chatWithEnhancedRAG(
           searchOptions.querySpec,
           {
             tenantId: searchOptions.tenantId,
-            maxIterations: 3,
+            maxIterations: 2,
             chunksPerSlave: 20
           }
         );
@@ -2691,7 +2691,7 @@ export async function chatWithEnhancedRAG(
           pageNumbers: Array.from(doc.pageNumbers).sort((a, b) => a - b),
           topSnippets: doc.topSnippets
         }))
-        .sort((a, b) => (b.bestScore || 0) - (a.bestScore || 0)); // Sort by best score descending
+        .sort((a, b) => (b.totalMatches || 0) - (a.totalMatches || 0)); // Sort by chunk count descending
       
       logger.info('📚 Document matches filtered:', {
         totalRelevantChunks: relevantChunksForDocMatches.length,

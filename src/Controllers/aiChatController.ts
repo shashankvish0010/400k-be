@@ -660,7 +660,7 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
               pageNumbers: entry.pageNumbers.sort((a, b) => a - b),
               topSnippets: entry.topSnippets
             }))
-            .sort((a, b) => b.bestScore - a.bestScore);
+            .sort((a, b) => (b.totalMatches || 0) - (a.totalMatches || 0));
 
           response.multiLoopResults = multiLoopResults; // Add multi-loop categorization
           effectiveSearchOptions = ragSearchOptions;

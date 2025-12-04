@@ -83,7 +83,7 @@ interface MasterSlaveRAGResult {
 }
 
 const CHUNKS_PER_SLAVE = 20;
-const MAX_ITERATIONS = 3;
+const MAX_ITERATIONS = 2;
 
 /**
  * Process query using master-slave architecture with context persistence
@@ -547,8 +547,12 @@ async function aggregateWithMaster(
     isFinal
   );
 
+  const systemPrompt = isFinal 
+    ? 'You are a master coordinator agent responsible for creating the final, user-facing response. Your role is to synthesize information from multiple worker agents and present it in a clear, professional, and well-organized manner that is easy for users to read and understand. Format your response with proper structure, use clear headings when appropriate, and ensure the information flows logically. Remove duplicates but preserve all unique information. Make the response presentable and user-friendly.'
+    : 'You are a master coordinator agent. Synthesize responses from multiple worker agents across ALL iterations. Include information from both original and refined responses. Remove duplicates but preserve all unique information.';
+
   const response = await aiService.chat([
-    { role: 'system', content: 'You are a master coordinator agent. Synthesize responses from multiple worker agents across ALL iterations. Include information from both original and refined responses. Remove duplicates but preserve all unique information.' },
+    { role: 'system', content: systemPrompt },
     { role: 'user', content: aggregationPrompt }
   ], {
     maxTokens: 4000,
@@ -826,10 +830,35 @@ function buildMasterAggregationPrompt(
 ): string {
   const needsStructured = querySpec?.retrievalCharacteristics?.needsStructuredOutput;
   
+  if (isFinal) {
+    // Enhanced prompt for final, user-facing response
+    return `Query: ${query}
+
+${needsStructured ? 'IMPORTANT: Format response as structured data (table, list with specific fields per item).\n' : ''}
+FINAL AGGREGATION: This is the final response that will be presented directly to the user. Ensure it is complete, accurate, and professionally formatted.
+
+Responses from worker agents (across ALL iterations):
+${aggregationContext}
+
+Instructions for Final Response:
+1. Synthesize all responses into a comprehensive, well-structured answer
+2. Include information from BOTH original and refined responses
+3. Remove duplicates but preserve all unique information
+4. ${needsStructured ? 'Format as structured output (table/list) with all requested fields. Use clear column headers and organize data logically.' : 'Present in a clear, organized, and professional format. Use:\n   - Clear headings and subheadings when appropriate\n   - Bullet points or numbered lists for multiple items\n   - Paragraphs that flow logically\n   - Professional language that is easy to understand'}
+5. Ensure ALL items found across all agents and iterations are included
+6. Maintain accuracy and completeness - verify all facts are correct
+7. If responses were refined, prioritize the most complete/refined information
+8. Make the response visually appealing and easy to scan
+9. Use proper formatting (bold for emphasis when needed, clear section breaks)
+10. Ensure the response directly answers the user's query in a comprehensive manner
+
+Present your final response in a manner that is ready for direct presentation to the user:`;
+  }
+  
+  // Standard prompt for intermediate aggregations
   return `Query: ${query}
 
 ${needsStructured ? 'IMPORTANT: Format response as structured data (table, list with specific fields per item).\n' : ''}
-${isFinal ? 'FINAL AGGREGATION: This is the final response. Ensure completeness and accuracy.\n' : ''}
 
 Responses from worker agents (across ALL iterations):
 ${aggregationContext}
@@ -843,7 +872,7 @@ Instructions:
 6. Maintain accuracy and completeness
 7. If responses were refined, prioritize the most complete/refined information
 
-Final Response:`;
+Response:`;
 }
 
 /**
