@@ -7,6 +7,7 @@
 import { ChatMessage } from '../aiService';
 import { RagContext } from '../aiService';
 import { RAG_SYSTEM_PROMPT } from '../../prompts/ragPrompts';
+import { QuerySpec } from '../../types/queryTransformation';
 
 /**
  * Build RAG messages with context and conversation history
@@ -21,7 +22,7 @@ export function buildRagMessages(
   userInput: string, 
   ctx?: RagContext,
   conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
-  querySpec?: import('../types/queryTransformation').QuerySpec
+  querySpec?: QuerySpec
 ): ChatMessage[] {
   let system = ctx?.systemPrompt || RAG_SYSTEM_PROMPT;
   
