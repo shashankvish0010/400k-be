@@ -16,6 +16,7 @@ export interface AceRetrievalOptions {
   maxResults?: number;
   minScore?: number;
   searchType?: 'vector' | 'text' | 'hybrid';
+  querySpec?: QuerySpec;
 }
 
 /**

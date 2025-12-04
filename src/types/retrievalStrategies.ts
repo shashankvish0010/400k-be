@@ -17,7 +17,8 @@ export type RetrievalStrategy =
   | 'recursive'         // Recursive RAG
   | 'adaptive'          // Adaptive RAG
   | 'hybrid'            // Hybrid search (vector + BM25)
-  | 'hybrid-exact';      // Hybrid search with exact match boosting
+  | 'hybrid-exact'      // Hybrid search with exact match boosting
+  | 'exhaustive-exact'; // Exhaustive search with exact match boosting
 
 /**
  * Options for contextual retrieval
@@ -57,6 +58,8 @@ export interface RetrievalResult {
       resultCount: number;
     }>;
     exactMatchDetected?: boolean;
+    exhaustiveRetrieval?: boolean;
+    structuredEntities?: any[];
   };
 }
 
