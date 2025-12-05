@@ -185,13 +185,15 @@ Now analyze the user query and provide both routing and transformation.`;
  * @param sessionId - Optional session ID for memory context
  * @param conversationContext - Optional conversation context
  * @param conversationHistory - Optional conversation history
+ * @param searchMode - Optional search mode ('document', 'web', or 'all')
  * @returns Unified analysis result with routing and query spec
  */
 export async function unifiedQueryAnalysis(
   query: string,
   sessionId: string | undefined,
   conversationContext?: ConversationContext,
-  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>
+  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
+  searchMode?: string
 ): Promise<UnifiedAnalysisResult> {
   logger.info('🔄 Starting unified query analysis:', {
     query: query.substring(0, 100) + (query.length > 100 ? '...' : ''),
@@ -372,6 +374,39 @@ export async function unifiedQueryAnalysis(
       analysisResult.querySpec.memory_references = [];
     }
 
+    // Override: Only 'web' mode can use web search. 'document' and 'all' modes must use RAG only.
+    if (searchMode !== 'web') {
+      if (analysisResult.routing.needsWebSearch) {
+        const modeName = searchMode === 'document' ? 'document' : 'database/all';
+        logger.info(`📄 ${modeName} mode override: Preventing web search, forcing RAG instead`);
+        analysisResult.routing.needsWebSearch = false;
+        // If web search was suggested, override to use RAG
+        if (!analysisResult.routing.needsExternalRAG && !analysisResult.routing.useMemory) {
+          analysisResult.routing.needsExternalRAG = true;
+        }
+        analysisResult.routing.reasoning = `${modeName} mode: ${analysisResult.routing.reasoning} (web search disabled, using RAG)`;
+        // Update querySpec routing decision to match
+        analysisResult.querySpec.routing_decision = {
+          needsRAG: analysisResult.routing.needsExternalRAG,
+          needsWeb: false,
+          useMemory: analysisResult.routing.useMemory,
+          confidence: analysisResult.routing.confidence,
+          reasoning: analysisResult.routing.reasoning
+        };
+      } else {
+        const modeName = searchMode === 'document' ? 'document' : 'database/all';
+        logger.info(`📄 ${modeName} mode: Routing decision already RAG-only, no override needed`);
+      }
+      
+      // Final safety: Always ensure web search is false for non-web modes
+      analysisResult.routing.needsWebSearch = false;
+      if (analysisResult.querySpec.routing_decision) {
+        analysisResult.querySpec.routing_decision.needsWeb = false;
+      }
+    } else {
+      logger.debug('Web mode: Allowing web search if routing suggests it');
+    }
+
     logger.info('✅ Unified analysis complete:', {
       routing: {
         needsRAG: analysisResult.routing.needsExternalRAG,
@@ -384,7 +419,8 @@ export async function unifiedQueryAnalysis(
         confidence: analysisResult.querySpec.confidence,
         hasParties: (analysisResult.querySpec.parties?.length || 0) > 0,
         hasTopics: (analysisResult.querySpec.topics?.length || 0) > 0
-      }
+      },
+      searchMode: searchMode || 'all'
     });
 
     return analysisResult;

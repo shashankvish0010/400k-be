@@ -130,7 +130,8 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
           message,
           sessionId,
           conversationContext,
-          conversationHistory
+          conversationHistory,
+          searchMode
         );
         routingDecision = unifiedResult.routing;
         querySpec = unifiedResult.querySpec;
@@ -180,13 +181,14 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
       
       if (!querySpec) {
         // Step 1: Query Router - Determine processing path
-        routingDecision = await routeQuery(message, sessionId, conversationHistory);
+        routingDecision = await routeQuery(message, sessionId, conversationHistory, searchMode);
         logger.info('🔀 Routing decision:', {
           needsRAG: routingDecision.needsExternalRAG,
           needsWeb: routingDecision.needsWebSearch,
           useMemory: routingDecision.useMemory,
           confidence: routingDecision.confidence,
-          reasoning: routingDecision.reasoning
+          reasoning: routingDecision.reasoning,
+          searchMode: searchMode || 'all'
         });
 
         // Transform query using Query Transformation Layer
@@ -231,7 +233,7 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
     let retrievedDocIds: string[] = [];
     
     if (searchMode === 'web') {
-      // Simple GPT search without OpenSearch
+      // Simple GPT search without OpenSearch - ONLY for web mode
       logger.info('Using simple GPT search (web mode)');
       response = await aiService.simpleChat(message, {
         tenantId: req.user?.tenantId,
@@ -241,14 +243,26 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
         ...searchOptions
       });
     } else if (routingDecision.needsWebSearch) {
-      // Web search with memory context
-      logger.info('Using web search with memory context');
-      const memoryContext = sessionId ? await getRelevantMemory(sessionId, message) : null;
-      response = await aiService.simpleChat(message, {
-        tenantId: req.user?.tenantId,
-        model: 'gpt-5-chat-latest',
-        ...searchOptions
-      });
+      // Safety override: Prevent web search for non-web modes
+      // This should never happen if routing overrides work correctly, but adding as safety net
+      const modeName = searchMode === 'document' ? 'document' : 'database/all';
+      logger.warn(`🚨 ${modeName} mode: Routing suggested web search, but ${modeName} mode requires RAG-only. Forcing RAG instead.`);
+      routingDecision.needsWebSearch = false;
+      if (!routingDecision.needsExternalRAG && !routingDecision.useMemory) {
+        routingDecision.needsExternalRAG = true;
+      }
+      routingDecision.reasoning = `${modeName} mode override: ${routingDecision.reasoning} (web search disabled)`;
+      // Update querySpec to keep in sync
+      if (querySpec) {
+        querySpec.routing_decision = {
+          needsRAG: routingDecision.needsExternalRAG,
+          needsWeb: false,
+          useMemory: routingDecision.useMemory,
+          confidence: routingDecision.confidence,
+          reasoning: routingDecision.reasoning
+        };
+      }
+      // Fall through to RAG processing below
     } else if (routingDecision.useMemory && !routingDecision.needsExternalRAG) {
       // Answer from memory - but check if document context is needed
       logger.info('Answering from memory');
