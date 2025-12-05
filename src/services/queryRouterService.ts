@@ -30,7 +30,8 @@ async function getAIService() {
 export async function routeQuery(
   query: string,
   sessionId: string | undefined,
-  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>
+  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
+  searchMode?: string
 ): Promise<RoutingDecision> {
   logger.info('🔀 Routing query:', {
     query: query.substring(0, 100) + (query.length > 100 ? '...' : ''),
@@ -185,6 +186,28 @@ export async function routeQuery(
       routingDecision.memoryReferences = [];
     }
 
+    // Override: Only 'web' mode can use web search. 'document' and 'all' modes must use RAG only.
+    if (searchMode !== 'web') {
+      if (routingDecision.needsWebSearch) {
+        const modeName = searchMode === 'document' ? 'document' : 'database/all';
+        logger.info(`📄 ${modeName} mode override: Preventing web search, forcing RAG instead`);
+        routingDecision.needsWebSearch = false;
+        // If web search was suggested, override to use RAG
+        if (!routingDecision.needsExternalRAG && !routingDecision.useMemory) {
+          routingDecision.needsExternalRAG = true;
+        }
+        routingDecision.reasoning = `${modeName} mode: ${routingDecision.reasoning} (web search disabled, using RAG)`;
+      } else {
+        const modeName = searchMode === 'document' ? 'document' : 'database/all';
+        logger.info(`📄 ${modeName} mode: Routing decision already RAG-only, no override needed`);
+      }
+      
+      // Final safety: Always ensure web search is false for non-web modes
+      routingDecision.needsWebSearch = false;
+    } else {
+      logger.debug('Web mode: Allowing web search if routing suggests it');
+    }
+
     logger.info('✅ Routing decision:', {
       needsRAG: routingDecision.needsExternalRAG,
       needsWeb: routingDecision.needsWebSearch,
@@ -192,7 +215,8 @@ export async function routeQuery(
       confidence: routingDecision.confidence,
       reasoning: routingDecision.reasoning,
       memoryRefs: routingDecision.memoryReferences?.length || 0,
-      hasMemory: hasMemory // ✅ Log memory status
+      hasMemory: hasMemory, // ✅ Log memory status
+      searchMode: searchMode || 'all' // Log search mode
     });
 
     return routingDecision;
