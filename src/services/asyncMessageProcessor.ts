@@ -382,7 +382,7 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
       const memoryContext = sessionId ? await getRelevantMemory(sessionId, message) : null;
       
       if (memoryContext && memoryContext.documents.length > 0) {
-        const memoryDocs = routingDecision.memoryReferences && routingDecision.memoryReferences.length > 0
+        const memoryDocs = (routingDecision.memoryReferences && routingDecision.memoryReferences.length > 0 && sessionId)
           ? await getDocumentsFromMemory(sessionId, routingDecision.memoryReferences)
           : memoryContext.documents;
 
