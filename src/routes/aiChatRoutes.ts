@@ -31,7 +31,7 @@ router.post('/debug/test-ai-service', testAiService);
 router.post('/send-async', sendAsyncMessage);
 
 // Get processing status and result
-router.get('/status/:processingId', getProcessingStatus);
+router.get('/processing/:processingId', getProcessingStatus);
 
 // Admin endpoint to validate and fix index mapping
 router.post('/admin/fix-index', fixIndexMapping);
