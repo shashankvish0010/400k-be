@@ -80,3 +80,14 @@ export function sanitizeSourceText(text: string | undefined | null): string {
     .trim();
 }
 
+/**
+ * Sanitize sources array to remove null bytes and other problematic characters for PostgreSQL JSONB
+ */
+export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
+  if (!sources) return sources;
+  return sources.map(source => ({
+    ...source,
+    text: sanitizeSourceText(source.text)
+  }));
+}
+

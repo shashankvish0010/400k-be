@@ -2,7 +2,7 @@ import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, UpdateDateCol
 import { User } from './User';
 import { ChatSession } from './ChatSession';
 
-export type ProcessingStatus = 'pending' | 'transforming' | 'searching' | 'generating' | 'completed' | 'failed';
+export type ProcessingStatus = 'pending' | 'analyzing' | 'searching' | 'processing' | 'generating' | 'completed' | 'failed';
 
 @Entity('query_processing_states')
 export class QueryProcessingState {
@@ -18,6 +18,12 @@ export class QueryProcessingState {
   @Index()
   @Column({ type: 'varchar', length: 50, default: 'pending' })
   status!: ProcessingStatus;
+
+  @Column({ type: 'text', nullable: true })
+  currentStepMessage?: string;
+
+  @Column({ type: 'integer', nullable: true })
+  progressPercentage?: number;
 
   @Column({ type: 'text' })
   rawQuery!: string;
