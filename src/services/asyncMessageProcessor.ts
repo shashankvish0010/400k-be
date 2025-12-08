@@ -242,8 +242,16 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
     // Update state: Analyzing
     await updateProcessingState(processingId, 'analyzing', 'Understanding your question', 10);
 
-    // Retrieve conversation context
-    const { conversationContext, conversationHistory } = await getConversationContext(sessionId, session);
+    // Parallel: Fetch conversation context and memory simultaneously
+    const [contextResult, memoryContext] = await Promise.all([
+      getConversationContext(sessionId, session),
+      sessionId ? getRelevantMemory(sessionId, message).catch(err => {
+        logger.warn('Memory retrieval failed, continuing without memory:', err);
+        return null;
+      }) : Promise.resolve(null)
+    ]);
+
+    const { conversationContext, conversationHistory } = contextResult;
 
     // Check if unified query analysis is enabled
     let useUnifiedAnalysis = process.env.USE_UNIFIED_QUERY_ANALYSIS === 'true';
@@ -259,7 +267,8 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
           sessionId,
           conversationContext,
           conversationHistory,
-          searchMode
+          searchMode,
+          memoryContext  // Pass pre-fetched memory
         );
         routingDecision = unifiedResult.routing;
         querySpec = unifiedResult.querySpec;
@@ -480,10 +489,13 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
       logger.info('Performing enhanced RAG with task planning');
       usedRAG = true;
       
-      const { docIdFilter, updatedQuerySpec } = determineDocumentFilter(querySpec, searchMode, session);
-      const { llmLimit, displayLimit } = calculateSearchLimits(searchOptions);
+      // Parallel: These operations are independent
+      const [{ docIdFilter, updatedQuerySpec }, { llmLimit, displayLimit }] = await Promise.all([
+        Promise.resolve(determineDocumentFilter(querySpec, searchMode, session)),
+        Promise.resolve(calculateSearchLimits(searchOptions))
+      ]);
 
-      // Step 1: Task Planning
+      // Step 1: Task Planning (depends on querySpec, which is ready)
       const { planTask } = await import('./taskPlanningService');
       const taskPlan = await planTask(message, querySpec, conversationContext);
       logger.info('📋 Task plan created:', {
@@ -710,8 +722,11 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
       // Update state: Searching
       await updateProcessingState(processingId, 'searching', 'Searching relevant documents', 40);
       
-      const { docIdFilter, updatedQuerySpec } = determineDocumentFilter(querySpec, searchMode, session);
-      const { llmLimit, displayLimit } = calculateSearchLimits(searchOptions);
+      // Parallel: These operations are independent
+      const [{ docIdFilter, updatedQuerySpec }, { llmLimit, displayLimit }] = await Promise.all([
+        Promise.resolve(determineDocumentFilter(querySpec, searchMode, session)),
+        Promise.resolve(calculateSearchLimits(searchOptions))
+      ]);
       const effectiveSearchType = searchMode === 'document' 
         ? 'text'
         : (searchOptions.searchType || 'hybrid');

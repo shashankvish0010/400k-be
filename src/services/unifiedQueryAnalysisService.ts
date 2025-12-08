@@ -7,7 +7,7 @@
  * This service is opt-in via USE_UNIFIED_QUERY_ANALYSIS feature flag.
  */
 
-import { RoutingDecision } from '../types/ragTypes';
+import { RoutingDecision, MemoryContext } from '../types/ragTypes';
 import { QuerySpec, ConversationContext } from '../types/queryTransformation';
 import { formatMemoryContext } from '../utils/memoryRelevanceUtils';
 import { callWithRetry } from '../utils/llmClient';
@@ -186,6 +186,7 @@ Now analyze the user query and provide both routing and transformation.`;
  * @param conversationContext - Optional conversation context
  * @param conversationHistory - Optional conversation history
  * @param searchMode - Optional search mode ('document', 'web', or 'all')
+ * @param preFetchedMemory - Optional pre-fetched memory context to avoid duplicate fetching
  * @returns Unified analysis result with routing and query spec
  */
 export async function unifiedQueryAnalysis(
@@ -193,7 +194,8 @@ export async function unifiedQueryAnalysis(
   sessionId: string | undefined,
   conversationContext?: ConversationContext,
   conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
-  searchMode?: string
+  searchMode?: string,
+  preFetchedMemory?: MemoryContext | null
 ): Promise<UnifiedAnalysisResult> {
   logger.info('🔄 Starting unified query analysis:', {
     query: query.substring(0, 100) + (query.length > 100 ? '...' : ''),
@@ -205,15 +207,27 @@ export async function unifiedQueryAnalysis(
     // Get memory context if session exists
     let memoryContextString = '';
     if (sessionId) {
-      try {
-        const { getRelevantMemory } = await import('./memoryService');
+      // Use pre-fetched memory if available, otherwise fetch
+      let memoryContext: MemoryContext | null = null;
+      
+      if (preFetchedMemory) {
+        memoryContext = preFetchedMemory;
+        logger.debug('Using pre-fetched memory context');
+      } else {
+        try {
+          const { getRelevantMemory } = await import('./memoryService');
+          const { hasValidMemory, formatMemoryContext } = await import('../utils/memoryRelevanceUtils');
+          memoryContext = await getRelevantMemory(sessionId, query);
+        } catch (error) {
+          logger.warn('Failed to retrieve memory context for unified analysis:', error);
+        }
+      }
+      
+      if (memoryContext) {
         const { hasValidMemory, formatMemoryContext } = await import('../utils/memoryRelevanceUtils');
-        const memoryContext = await getRelevantMemory(sessionId, query);
         if (hasValidMemory(memoryContext)) {
           memoryContextString = formatMemoryContext(memoryContext);
         }
-      } catch (error) {
-        logger.warn('Failed to retrieve memory context for unified analysis:', error);
       }
     }
 
