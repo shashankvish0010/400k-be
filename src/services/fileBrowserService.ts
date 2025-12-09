@@ -317,8 +317,12 @@ export async function searchFiles(
     const allItems: FileItem[] = [];
     let continuationToken: string | undefined;
     const maxIterations = 100; // Safety limit
+    let foundEnough = false; // Flag to track if we have enough results
     
     for (let i = 0; i < maxIterations; i++) {
+      // Early exit if we already have enough results
+      if (foundEnough) break;
+      
       const listCommand = new ListObjectsV2Command({
         Bucket: BUCKET,
         Prefix: filters.folderPath || '',
@@ -381,13 +385,16 @@ export async function searchFiles(
             status: 'active'
           });
           
-          // If we have enough results, break
-          if (allItems.length >= limit) break;
+          // If we have enough results, set flag and break from inner loop
+          if (allItems.length >= limit) {
+            foundEnough = true;
+            break;
+          }
         }
       }
       
-      // If we have enough results or no more items, break
-      if (allItems.length >= limit || !s3Response.IsTruncated) break;
+      // If no more items in S3, break
+      if (!s3Response.IsTruncated) break;
       
       continuationToken = s3Response.NextContinuationToken;
     }
