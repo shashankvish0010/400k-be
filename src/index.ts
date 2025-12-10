@@ -78,6 +78,15 @@ AppDataSource.initialize()
     } catch (error) {
       logger.error('❌ Failed to start memory flush cron:', error);
     }
+    
+    // Start queue observability monitoring
+    try {
+      const { startAlertMonitoring } = await import('./services/queueObservabilityService');
+      startAlertMonitoring(5 * 60 * 1000); // Check every 5 minutes
+      logger.info('✅ Queue observability monitoring started');
+    } catch (error) {
+      logger.error('❌ Failed to start queue observability:', error);
+    }
   })
   .catch((error: any) => {
     logger.error('Error during database connection:', error);
@@ -267,6 +276,15 @@ const gracefulShutdown = async (signal: string) => {
     const { stopPersistenceMonitoring } = await import('./services/redisPersistenceService');
     stopPersistenceMonitoring();
     logger.info('✅ Redis persistence monitoring stopped');
+  } catch (error) {
+    // Ignore - monitoring may not be running
+  }
+  
+  // Stop queue observability monitoring
+  try {
+    const { stopAlertMonitoring } = await import('./services/queueObservabilityService');
+    stopAlertMonitoring();
+    logger.info('✅ Queue observability monitoring stopped');
   } catch (error) {
     // Ignore - monitoring may not be running
   }

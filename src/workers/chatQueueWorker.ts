@@ -94,6 +94,17 @@ function getWorkerOptions() {
     limiter: {
       max: 10, // Max 10 jobs per interval
       duration: 1000 // Per second
+    },
+    // Stall detection: mark jobs as stalled if they don't update for 5 minutes
+    stalledInterval: parseInt(process.env.CHAT_QUEUE_STALLED_INTERVAL || '300000', 10), // 5 minutes default
+    maxStalledCount: 2, // Retry stalled jobs up to 2 times
+    // Remove stalled jobs after max attempts
+    removeOnComplete: {
+      age: 24 * 3600, // Keep completed jobs for 24 hours
+      count: 1000
+    },
+    removeOnFail: {
+      age: 7 * 24 * 3600 // Keep failed jobs for 7 days
     }
   };
 }
@@ -353,10 +364,14 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
 function setupWorkerEventHandlers() {
   if (standardWorker) {
     standardWorker.on('completed', (job: Job<ChatJobData, ChatJobResult>) => {
+      const processingTime = job.finishedOn && job.processedOn 
+        ? job.finishedOn - job.processedOn 
+        : undefined;
       logger.info('✅ Standard worker job completed:', {
         jobId: job.id,
         sessionId: job.data.sessionId,
-        messageIndex: job.data.messageIndex
+        messageIndex: job.data.messageIndex,
+        processingTimeMs: processingTime
       });
     });
 
@@ -365,17 +380,46 @@ function setupWorkerEventHandlers() {
         jobId: job?.id,
         sessionId: job?.data.sessionId,
         messageIndex: job?.data.messageIndex,
-        error: err.message
+        error: err.message,
+        stack: err.stack,
+        attemptsMade: job?.attemptsMade,
+        attemptsRemaining: job?.opts?.attempts ? job.opts.attempts - (job.attemptsMade || 0) : 0
+      });
+    });
+
+    standardWorker.on('stalled', (jobId: string) => {
+      logger.warn('⚠️ Standard worker job stalled:', {
+        jobId,
+        message: 'Job appears to be stuck and will be retried'
+      });
+    });
+
+    standardWorker.on('error', (err: Error) => {
+      logger.error('❌ Standard worker error:', {
+        error: err.message,
+        stack: err.stack
+      });
+    });
+
+    standardWorker.on('active', (job: Job<ChatJobData, ChatJobResult>) => {
+      logger.debug('🔄 Standard worker job started:', {
+        jobId: job.id,
+        sessionId: job.data.sessionId,
+        messageIndex: job.data.messageIndex
       });
     });
   }
 
   if (priorityWorker) {
     priorityWorker.on('completed', (job: Job<ChatJobData, ChatJobResult>) => {
+      const processingTime = job.finishedOn && job.processedOn 
+        ? job.finishedOn - job.processedOn 
+        : undefined;
       logger.info('✅ Priority worker job completed:', {
         jobId: job.id,
         sessionId: job.data.sessionId,
-        messageIndex: job.data.messageIndex
+        messageIndex: job.data.messageIndex,
+        processingTimeMs: processingTime
       });
     });
 
@@ -384,9 +428,68 @@ function setupWorkerEventHandlers() {
         jobId: job?.id,
         sessionId: job?.data.sessionId,
         messageIndex: job?.data.messageIndex,
-        error: err.message
+        error: err.message,
+        stack: err.stack,
+        attemptsMade: job?.attemptsMade,
+        attemptsRemaining: job?.opts?.attempts ? job.opts.attempts - (job.attemptsMade || 0) : 0
       });
     });
+
+    priorityWorker.on('stalled', (jobId: string) => {
+      logger.warn('⚠️ Priority worker job stalled:', {
+        jobId,
+        message: 'Job appears to be stuck and will be retried'
+      });
+    });
+
+    priorityWorker.on('error', (err: Error) => {
+      logger.error('❌ Priority worker error:', {
+        error: err.message,
+        stack: err.stack
+      });
+    });
+
+    priorityWorker.on('active', (job: Job<ChatJobData, ChatJobResult>) => {
+      logger.debug('🔄 Priority worker job started:', {
+        jobId: job.id,
+        sessionId: job.data.sessionId,
+        messageIndex: job.data.messageIndex
+      });
+    });
+  }
+}
+
+/**
+ * Check Redis connection before starting workers
+ */
+async function checkRedisConnection(): Promise<boolean> {
+  try {
+    const redisConnection = getRedisConnection();
+    const Redis = await import('redis');
+    
+    const testClient = Redis.createClient({
+      socket: {
+        host: (redisConnection as any).host,
+        port: (redisConnection as any).port,
+        ...((redisConnection as any).tls ? { tls: true } : {})
+      },
+      ...((redisConnection as any).password ? { password: (redisConnection as any).password } : {}),
+      ...((redisConnection as any).username ? { username: (redisConnection as any).username } : {})
+    });
+    
+    testClient.on('error', (err) => {
+      logger.warn('Redis test client error:', err);
+    });
+    
+    await testClient.connect();
+    await testClient.ping();
+    await testClient.quit();
+    
+    logger.info('✅ Redis connection verified');
+    return true;
+  } catch (error) {
+    logger.error('❌ Redis connection check failed:', error);
+    return false;
   }
 }
 
@@ -395,6 +498,13 @@ function setupWorkerEventHandlers() {
  */
 export async function startChatWorkers(): Promise<void> {
   logger.info('🚀 Starting chat queue workers...');
+  
+  // Pre-flight check: Verify Redis connection
+  const redisHealthy = await checkRedisConnection();
+  if (!redisHealthy) {
+    logger.error('❌ Redis connection check failed. Workers may not function correctly.');
+    // Don't throw - allow workers to start and fail gracefully if Redis is down
+  }
   
   // Initialize database if running standalone
   if (!AppDataSource.isInitialized) {
@@ -415,7 +525,10 @@ export async function startChatWorkers(): Promise<void> {
       processChatJob,
       workerOptions as any
     );
-    logger.info('✅ Standard worker created');
+    logger.info('✅ Standard worker created', {
+      concurrency: workerOptions.concurrency,
+      stalledInterval: workerOptions.stalledInterval
+    });
   }
   
   if (!priorityWorker) {
@@ -428,7 +541,10 @@ export async function startChatWorkers(): Promise<void> {
         concurrency: parseInt(process.env.PRIORITY_CHAT_QUEUE_CONCURRENCY || '3', 10)
       } as any
     );
-    logger.info('✅ Priority worker created');
+    logger.info('✅ Priority worker created', {
+      concurrency: parseInt(process.env.PRIORITY_CHAT_QUEUE_CONCURRENCY || '3', 10),
+      stalledInterval: workerOptions.stalledInterval
+    });
   }
   
   // Set up event handlers

@@ -348,7 +348,7 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
     }
 
     // Try queue-based job first
-    const { getJobStatus } = await import('../services/queueService');
+    const { getJobStatus, getQueueHealth } = await import('../services/queueService');
     const jobStatus = await getJobStatus(processingId);
     
     if (jobStatus) {
@@ -361,9 +361,29 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
           progress: jobStatus.progress,
           createdAt: jobStatus.createdAt,
           processedAt: jobStatus.processedAt,
-          finishedAt: jobStatus.finishedAt
+          finishedAt: jobStatus.finishedAt,
+          delayed: jobStatus.delayed,
+          stalled: jobStatus.stalled,
+          waitTime: jobStatus.waitTime,
+          estimatedCompletion: jobStatus.estimatedCompletion
         }
       };
+      
+      // If job is stalled or delayed, check queue health
+      if (jobStatus.stalled || (jobStatus.delayed && jobStatus.waitTime && jobStatus.waitTime > 60000)) {
+        try {
+          const health = await getQueueHealth();
+          if (!health.healthy || health.issues.length > 0) {
+            response.data.healthWarning = {
+              message: 'Queue or worker health issues detected',
+              issues: health.issues,
+              hasWorkers: health.queues.standard.hasWorkers || health.queues.priority.hasWorkers
+            };
+          }
+        } catch (error) {
+          logger.warn('Failed to get queue health for status check:', error);
+        }
+      }
       
       if (jobStatus.state === 'completed' && jobStatus.result) {
         response.data.result = jobStatus.result;
@@ -378,9 +398,34 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
         }
       } else if (jobStatus.state === 'failed' && jobStatus.error) {
         response.data.error = jobStatus.error;
+      } else if (jobStatus.state === 'waiting' || jobStatus.state === 'delayed') {
+        // Provide helpful message for waiting jobs
+        response.data.message = jobStatus.stalled 
+          ? 'Job appears to be stalled. Workers may not be processing jobs.'
+          : 'Job is queued and waiting for processing.';
       }
       
       return res.json(response);
+    }
+    
+    // If job not found, check if it's a worker/queue issue
+    try {
+      const health = await getQueueHealth();
+      if (!health.healthy || !health.queues.standard.hasWorkers) {
+        return res.status(503).json({
+          success: false,
+          message: 'Job not found. Queue or worker health issues detected.',
+          data: {
+            health: {
+              healthy: health.healthy,
+              issues: health.issues,
+              hasWorkers: health.queues.standard.hasWorkers || health.queues.priority.hasWorkers
+            }
+          }
+        });
+      }
+    } catch (error) {
+      logger.warn('Failed to check queue health:', error);
     }
     
     // Fallback to legacy QueryProcessingState

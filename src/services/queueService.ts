@@ -227,7 +227,7 @@ export async function enqueueChatMessage(
 }
 
 /**
- * Get job status
+ * Get job status with enhanced error handling and stall detection
  */
 export async function getJobStatus(jobId: string): Promise<{
   id: string;
@@ -238,11 +238,17 @@ export async function getJobStatus(jobId: string): Promise<{
   createdAt?: Date;
   processedAt?: Date;
   finishedAt?: Date;
+  delayed?: boolean;
+  stalled?: boolean;
+  waitTime?: number;
+  estimatedCompletion?: Date;
 } | null> {
   // Check both queues
   let job = await getChatQueue().getJob(jobId);
+  let queue = getChatQueue();
   if (!job) {
     job = await getPriorityChatQueue().getJob(jobId);
+    queue = getPriorityChatQueue();
   }
   
   if (!job) {
@@ -254,6 +260,37 @@ export async function getJobStatus(jobId: string): Promise<{
   const result = job.returnvalue as ChatJobResult | undefined;
   const failedReason = job.failedReason;
   
+  // Check if job is stalled (active but hasn't updated in a while)
+  let stalled: boolean | undefined = undefined;
+  let waitTime: number | undefined;
+  let estimatedCompletion: Date | undefined;
+  
+  if (state === 'active' && job.processedOn) {
+    const timeSinceProcessed = Date.now() - job.processedOn;
+    const STALL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+    stalled = timeSinceProcessed > STALL_THRESHOLD_MS;
+    
+    if (stalled) {
+      logger.warn('Job appears stalled:', {
+        jobId,
+        timeSinceProcessed: Math.round(timeSinceProcessed / 1000),
+        progress
+      });
+    }
+  }
+  
+  if (state === 'waiting' || state === 'delayed') {
+    waitTime = Date.now() - job.timestamp;
+    
+    // Estimate completion based on average processing time (if we have metrics)
+    // Default estimate: 2 minutes for waiting jobs
+    const estimatedProcessingTime = 2 * 60 * 1000;
+    estimatedCompletion = new Date(Date.now() + estimatedProcessingTime);
+  }
+  
+  // Check if job is delayed (scheduled for future)
+  const delayed: boolean = state === 'delayed' || (!!job.opts?.delay && job.opts.delay > 0);
+  
   return {
     id: job.id!,
     state,
@@ -262,7 +299,11 @@ export async function getJobStatus(jobId: string): Promise<{
     error: failedReason,
     createdAt: new Date(job.timestamp),
     processedAt: job.processedOn ? new Date(job.processedOn) : undefined,
-    finishedAt: job.finishedOn ? new Date(job.finishedOn) : undefined
+    finishedAt: job.finishedOn ? new Date(job.finishedOn) : undefined,
+    delayed,
+    stalled,
+    waitTime,
+    estimatedCompletion
   };
 }
 
@@ -290,6 +331,7 @@ export async function getQueueMetrics(): Promise<{
   completed: number;
   failed: number;
   delayed: number;
+  stalled?: number;
 }> {
   const [waiting, active, completed, failed, delayed] = await Promise.all([
     await getChatQueue().getWaitingCount(),
@@ -307,13 +349,158 @@ export async function getQueueMetrics(): Promise<{
     await getPriorityChatQueue().getDelayedCount()
   ]);
   
+  // Get stalled jobs count (jobs that are active but haven't updated in a while)
+  let stalled = 0;
+  try {
+    const standardJobs = await getChatQueue().getJobs(['active'], 0, 100);
+    const priorityJobs = await getPriorityChatQueue().getJobs(['active'], 0, 100);
+    const allActiveJobs = [...standardJobs, ...priorityJobs];
+    
+    const now = Date.now();
+    const STALL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+    
+    stalled = allActiveJobs.filter(job => {
+      const processedOn = job.processedOn;
+      if (!processedOn) return false;
+      const timeSinceProcessed = now - processedOn;
+      return timeSinceProcessed > STALL_THRESHOLD_MS;
+    }).length;
+  } catch (error) {
+    logger.warn('Failed to get stalled jobs count:', error);
+  }
+  
   return {
     waiting: waiting + priorityWaiting,
     active: active + priorityActive,
     completed: completed + priorityCompleted,
     failed: failed + priorityFailed,
-    delayed: delayed + priorityDelayed
+    delayed: delayed + priorityDelayed,
+    ...(stalled > 0 ? { stalled } : {})
   };
+}
+
+/**
+ * Check queue and worker health
+ * Returns health status including worker availability
+ */
+export async function getQueueHealth(): Promise<{
+  healthy: boolean;
+  queues: {
+    standard: { connected: boolean; hasWorkers: boolean };
+    priority: { connected: boolean; hasWorkers: boolean };
+  };
+  metrics: {
+    waiting: number;
+    active: number;
+    delayed: number;
+    stalled: number;
+    failed: number;
+  };
+  lastProcessed?: Date;
+  issues: string[];
+}> {
+  const issues: string[] = [];
+  let lastProcessed: Date | undefined;
+  
+  try {
+    const metrics = await getQueueMetrics();
+    
+    // Check if workers are processing jobs
+    // Workers are considered healthy if they've processed a job in the last 10 minutes
+    try {
+      const recentCompleted = await getChatQueue().getJobs(['completed'], 0, 1);
+      const priorityCompleted = await getPriorityChatQueue().getJobs(['completed'], 0, 1);
+      const allRecent = [...recentCompleted, ...priorityCompleted];
+      
+      if (allRecent.length > 0) {
+        const mostRecent = allRecent.sort((a, b) => 
+          (b.finishedOn || 0) - (a.finishedOn || 0)
+        )[0];
+        if (mostRecent.finishedOn) {
+          lastProcessed = new Date(mostRecent.finishedOn);
+          const timeSinceLastProcessed = Date.now() - mostRecent.finishedOn;
+          const WORKER_IDLE_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes
+          
+          if (timeSinceLastProcessed > WORKER_IDLE_THRESHOLD_MS && metrics.waiting > 0) {
+            issues.push(`Workers appear idle - last job processed ${Math.round(timeSinceLastProcessed / 1000 / 60)} minutes ago`);
+          }
+        }
+      } else if (metrics.waiting > 0) {
+        issues.push('No completed jobs found but jobs are waiting - workers may not be running');
+      }
+    } catch (error) {
+      logger.warn('Failed to check last processed time:', error);
+    }
+    
+    // Check for stalled jobs
+    if (metrics.stalled && metrics.stalled > 0) {
+      issues.push(`${metrics.stalled} job(s) appear stalled (active > 5 minutes)`);
+    }
+    
+    // Check for excessive failed jobs
+    if (metrics.failed > 100) {
+      issues.push(`High number of failed jobs: ${metrics.failed}`);
+    }
+    
+    // Check for excessive delayed jobs
+    if (metrics.delayed > 50) {
+      issues.push(`High number of delayed jobs: ${metrics.delayed}`);
+    }
+    
+    // Check queue connectivity
+    let standardConnected = false;
+    let priorityConnected = false;
+    try {
+      await getChatQueue().getWaitingCount();
+      standardConnected = true;
+    } catch (error) {
+      issues.push('Standard queue connection issue');
+    }
+    
+    try {
+      await getPriorityChatQueue().getWaitingCount();
+      priorityConnected = true;
+    } catch (error) {
+      issues.push('Priority queue connection issue');
+    }
+    
+    // Workers are considered available if jobs are being processed or no jobs waiting
+    const hasWorkers = lastProcessed !== undefined || metrics.waiting === 0;
+    
+    return {
+      healthy: issues.length === 0 && standardConnected && priorityConnected,
+      queues: {
+        standard: { connected: standardConnected, hasWorkers },
+        priority: { connected: priorityConnected, hasWorkers }
+      },
+      metrics: {
+        waiting: metrics.waiting,
+        active: metrics.active,
+        delayed: metrics.delayed || 0,
+        stalled: metrics.stalled || 0,
+        failed: metrics.failed
+      },
+      lastProcessed,
+      issues
+    };
+  } catch (error: any) {
+    logger.error('Failed to get queue health:', error);
+    return {
+      healthy: false,
+      queues: {
+        standard: { connected: false, hasWorkers: false },
+        priority: { connected: false, hasWorkers: false }
+      },
+      metrics: {
+        waiting: 0,
+        active: 0,
+        delayed: 0,
+        stalled: 0,
+        failed: 0
+      },
+      issues: [`Health check failed: ${error.message}`]
+    };
+  }
 }
 
 /**
