@@ -92,7 +92,7 @@ Understand what information the user needs, then generate sub-questions that cov
 "${directQuestion}"
 
 ## Task:
-Generate 2-4 sub-questions that will help retrieve relevant documents. Use different question strategies based on understanding the information needs:
+Generate ONLY 2 sub-questions that will help retrieve relevant documents (limited to avoid OpenSearch nested clause errors). Use different question strategies based on understanding the information needs:
 
 1. **Existence-first**: "Does any document mention [entity/topic]?"
    - Checks if topic exists in documents
@@ -116,19 +116,19 @@ Generate 2-4 sub-questions that will help retrieve relevant documents. Use diffe
 
 ## Instructions:
 - **Understand First**: Understand what information the user needs
-- **Generate Strategically**: Generate 2-4 sub-questions using different strategies
+- **Generate Strategically**: Generate ONLY 2 sub-questions using different strategies (to avoid OpenSearch limits)
 - **Coverage**: Each sub-question should target the same information but from different angles
 - **Preserve Entities**: Keep all important entities, names, dates, legal concepts, business terms
 - **Clarity**: Make questions clear and searchable
-- **Variety**: Vary the question types for better coverage
+- **Variety**: Vary the question types for better coverage (pick the 2 most effective strategies)
 - **Domain-Aware**: Consider legal vs business context when generating questions
 
 ## Output Format:
-Return a JSON object:
+Return a JSON object with EXACTLY 2 sub-questions:
 {
-  "subQuestions": ["question1", "question2", "question3", "question4"],
-  "questionTypes": ["existence-first", "retrieval-focused", "direct-fact", "super-simple"],
-  "reasoning": "brief explanation of why these questions were chosen"
+  "subQuestions": ["question1", "question2"],
+  "questionTypes": ["strategy1", "strategy2"],
+  "reasoning": "brief explanation of why these 2 questions were chosen"
 }
 
 ## Examples:
@@ -138,13 +138,11 @@ Direct Question: "when and at what time is Hee Jeong Leah Moon required to appea
 
 Output: {
   "subQuestions": [
-    "Does any document mention Hee Jeong Leah Moon examination?",
     "Find documents that state when Hee Jeong Leah Moon must appear for examination",
-    "What is the date and time of Hee Jeong Leah Moon's examination?",
-    "Hee Jeong Leah Moon examination time"
+    "What is the date and time of Hee Jeong Leah Moon's examination?"
   ],
-  "questionTypes": ["existence-first", "retrieval-focused", "direct-fact", "super-simple"],
-  "reasoning": "Generated questions cover existence check, explicit retrieval, concrete fact extraction, and simple keyword search"
+  "questionTypes": ["retrieval-focused", "direct-fact"],
+  "reasoning": "Generated 2 most effective questions: explicit document retrieval and direct fact extraction"
 }
 
 Now generate sub-questions for the direct question above.`;

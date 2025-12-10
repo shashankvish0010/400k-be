@@ -1,73 +1,23 @@
-import { Request, Response } from 'express';
-import aiService from '../services/aiService';
-import { transformQuery, logQueryTransformation } from '../services/queryTransformationService';
-import { createAndProcessQuery } from '../services/queryProcessorService';
-import { validateAndFixIndexMapping } from '../services/searchService';
-import { ConversationContext } from '../types/queryTransformation';
-import { AppDataSource } from '../Database/config/database';
-import { ChatSession } from '../Database/models/ChatSession';
-import { ChatMessage } from '../Database/models/ChatMessage';
-import { QueryProcessingState } from '../Database/models/QueryProcessingState';
-import { routeQuery } from '../services/queryRouterService';
-import { performMultiLoopSearch } from '../services/multiLoopRagService';
-import { 
-  getRelevantMemory, 
-  addDocumentToMemory, 
-  addToQueryHistory,
-  getDocumentsFromMemory 
-} from '../services/memoryService';
-import { sanitizeSourceText } from '../utils/sourceUtils';
-import { trackError } from '../services/monitoringService';
-import { getDefaultModel } from '../utils/modelUtils';
-import logger from '../utils/logger';
-import { querySpecStateManager } from '../services/querySpecStateManager';
-import { createProcessingState } from '../services/processingStateService';
-import { processMessageAsync } from '../services/asyncMessageProcessor';
-
 /**
- * Determine if document context from OpenSearch is needed for memory-based responses
- * Returns true for filter queries, analysis queries, or when specific details are needed
+ * AI Chat Controller
+ * 
+ * Clean architecture implementation with separation of concerns
+ * All business logic moved to helpers
  */
-async function shouldUseDocumentContext(
-  query: string,
-  memoryDocuments: Array<{ docId: string; docName: string; summary: string; keyFacts: string[] }>,
-  filterInstructions?: string
-): Promise<boolean> {
-  // Always use document context for filter queries
-  if (filterInstructions) {
-    logger.info('📚 Filter instructions detected - document context needed');
-    return true;
-  }
 
-  // Check for filter/analysis keywords
-  const filterKeywords = [
-    'filter', 'sort', 'analyze', 'compare', 'summarize', 'extract',
-    'find', 'show', 'list', 'which', 'what are', 'details', 'specific',
-    'from these', 'from those', 'in these', 'in those', 'among these'
-  ];
-  
-  const queryLower = query.toLowerCase();
-  const hasFilterKeyword = filterKeywords.some(keyword => queryLower.includes(keyword));
-  
-  if (hasFilterKeyword) {
-    logger.info('📚 Filter/analysis keyword detected - document context needed');
-    return true;
-  }
-
-  // If query asks for specific information that might need document details
-  const detailKeywords = ['page', 'section', 'clause', 'paragraph', 'quote', 'exact', 'precise'];
-  const hasDetailKeyword = detailKeywords.some(keyword => queryLower.includes(keyword));
-  
-  if (hasDetailKeyword) {
-    logger.info('📚 Detail keyword detected - document context needed');
-    return true;
-  }
-
-  // Default: use document context for better responses
-  // This ensures documents are always attached for memory-based responses
-  logger.info('📚 Using document context by default for memory responses');
-  return true;
-}
+import { Request, Response } from 'express';
+import { analyzeQuery } from './helpers/queryAnalysisHelper';
+import { 
+  handleWebSearch,
+  handleMemoryResponse,
+  handleRAGResponse,
+  getOrCreateSession,
+  getConversationContext,
+  saveMessages
+} from './helpers/aiChatControllerHelper';
+import { addToQueryHistory } from '../services/memoryService';
+import { logQueryTransformation } from '../services/queryTransformationService';
+import logger from '../utils/logger';
 
 // Extend Request type to include user
 interface AuthenticatedRequest extends Request {
@@ -80,7 +30,8 @@ interface AuthenticatedRequest extends Request {
 
 /**
  * Send chat message with RAG
- * Handles the main chat endpoint with query transformation, search, and response generation
+ * Main entry point for chat queries
+ * Now uses queue-based architecture for async processing
  */
 export const sendMessage = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
@@ -92,7 +43,7 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
       timestamp: new Date().toISOString()
     });
 
-    const { message, searchOptions = {}, sessionId, searchMode = 'all' } = req.body;
+    const { message, searchOptions = {}, sessionId, searchMode = 'all', priority = false } = req.body;
     
     if (!message) {
       logger.warn('Missing message in request');
@@ -107,51 +58,67 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
       return res.status(401).json({ success: false, message: 'User not authenticated' });
     }
 
-    // Get or create session
+    // Step 1: Get or create session
     const session = await getOrCreateSession(userId, sessionId, message);
     if (!session) {
       return res.status(404).json({ success: false, message: 'Session not found or could not be created' });
     }
 
-    logger.debug('Starting smart chat flow...');
+    // Step 1.5: Hydrate memory from DB to Redis if session exists
+    if (sessionId) {
+      try {
+        const { hydrateMemoryToRedis } = await import('../services/redisMemoryService');
+        await hydrateMemoryToRedis(sessionId);
+      } catch (error) {
+        logger.warn('Failed to hydrate memory to Redis:', error);
+        // Continue anyway, not critical
+      }
+    }
+
+    // Step 2: Get conversation context
+    const { conversationHistory } = await getConversationContext(sessionId, session);
     
-    // Retrieve conversation context for processing state
-    const { conversationContext } = await getConversationContext(sessionId, session);
+    // Step 3: Calculate reliable message index
+    // Use session.messageCount (atomic, accurate) instead of conversationHistory.length
+    // Each exchange = 2 messages (user + assistant), so next message index = (count / 2) + 1
+    // Add timestamp component to ensure uniqueness and prevent race conditions
+    const baseMessageIndex = Math.floor((session.messageCount || 0) / 2) + 1;
+    const timestamp = Date.now();
+    const messageIndex = `${baseMessageIndex}-${timestamp}`;
 
-    // Create processing state immediately
-    const processingState = await createProcessingState(
-      userId,
-      message,
-      sessionId,
-      conversationContext,
-      searchOptions
-    );
-
-    // Start async processing in background (don't await)
-    processMessageAsync({
-      processingId: processingState.id,
+    // Step 4: Enqueue the chat message for processing
+    const { enqueueChatMessage } = await import('../services/queueService');
+    const job = await enqueueChatMessage({
+      sessionId: session.id,
+      messageIndex,
       message,
       userId,
-      sessionId,
-      searchMode,
-      searchOptions,
       tenantId: req.user?.tenantId,
-    }).catch((error) => {
-      logger.error(`Background processing failed for ${processingState.id}:`, error);
-    });
+      searchOptions,
+      searchMode,
+      conversationHistory
+    }, priority);
 
-    // Return processingId immediately
+    logger.info('📥 Chat message enqueued:', {
+      jobId: job.id,
+      sessionId: session.id,
+      messageIndex,
+      baseIndex: baseMessageIndex,
+      sessionMessageCount: session.messageCount
+    });
+    
+    // Return job ID immediately for polling
     return res.json({
       success: true,
-      message: 'Processing started',
+      message: 'Chat message queued for processing',
       data: {
-        processingId: processingState.id,
-        status: processingState.status,
-        currentStep: processingState.currentStepMessage,
+        jobId: job.id,
         sessionId: session.id,
-        createdAt: processingState.createdAt,
+        status: 'queued',
+        estimatedWaitTime: 'processing...'
       }
     });
+
   } catch (error: any) {
     logger.error('AI chat error:', error);
     return res.status(500).json({ 
@@ -161,255 +128,6 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
     });
   }
 };
-
-/**
- * Get or create a chat session
- */
-async function getOrCreateSession(
-  userId: string,
-  sessionId: string | undefined,
-  message: string
-): Promise<ChatSession | null> {
-  const sessionRepo = AppDataSource.getRepository(ChatSession);
-  const userRepo = AppDataSource.getRepository('User');
-
-  if (sessionId) {
-    // Use existing session
-    const foundSession = await sessionRepo.findOne({
-      where: { 
-        id: sessionId,
-        user: { id: userId }
-      }
-    });
-
-    if (!foundSession) {
-      return null;
-    }
-    return foundSession;
-  } else {
-    // Create new session
-    const user = await userRepo.findOne({ where: { id: userId } });
-    if (!user) {
-      return null;
-    }
-
-    const session = sessionRepo.create({
-      user,
-      title: message.substring(0, 50) + (message.length > 50 ? '...' : ''),
-      status: 'active',
-      messageCount: 0
-    });
-    return await sessionRepo.save(session);
-  }
-}
-
-/**
- * Get conversation context and history
- */
-async function getConversationContext(
-  sessionId: string | undefined,
-  session: ChatSession
-): Promise<{
-  conversationContext: ConversationContext | undefined;
-  conversationHistory: Array<{ type: 'user' | 'assistant'; content: string }>;
-}> {
-  const messageRepo = AppDataSource.getRepository(ChatMessage);
-  let conversationContext: ConversationContext | undefined;
-  let conversationHistory: Array<{ type: 'user' | 'assistant'; content: string }> = [];
-  
-  if (sessionId) {
-    // Fetch recent messages (last 30 for better context)
-    const recentMessages = await messageRepo.find({
-      where: { session: { id: sessionId } },
-      order: { createdAt: 'ASC' }, // Get chronological order
-      take: 30,
-    });
-    
-    conversationHistory = recentMessages.map((msg) => ({
-      type: msg.type,
-      content: msg.content,
-    }));
-    
-    conversationContext = {
-      recentMessages: recentMessages.map((msg) => ({
-        type: msg.type,
-        content: msg.content,
-        createdAt: msg.createdAt,
-      })),
-      attachedDocuments: session.attachedDocuments || [],
-      activeDocuments: session.attachedDocuments || [],
-    };
-  } else if (session.attachedDocuments && session.attachedDocuments.length > 0) {
-    conversationContext = {
-      attachedDocuments: session.attachedDocuments,
-      activeDocuments: session.attachedDocuments,
-    };
-  }
-
-  return { conversationContext, conversationHistory };
-}
-
-/**
- * Determine document filter based on query spec and search mode
- */
-function determineDocumentFilter(
-  querySpec: any,
-  searchMode: string,
-  session: ChatSession
-): { docIdFilter: string | undefined; updatedQuerySpec: any } {
-  let docIdFilter: string | undefined;
-  const updatedQuerySpec = { ...querySpec };
-  
-  if (querySpec.doc_refs && querySpec.doc_refs.length > 0) {
-    // Use first doc_ref from QuerySpec (searchService will handle multiple doc_refs via QuerySpec)
-    docIdFilter = querySpec.doc_refs[0];
-        logger.debug(`Using doc_ref from QuerySpec:`, {
-      docId: docIdFilter,
-      totalDocRefs: querySpec.doc_refs.length,
-    });
-  } else if (searchMode === 'document' && session.attachedDocuments && session.attachedDocuments.length > 0) {
-    // For document mode, use all attached documents
-    // Pass all docIds via QuerySpec so searchService can use terms query for multiple docs
-    if (session.attachedDocuments.length === 1) {
-      docIdFilter = session.attachedDocuments[0].docId;
-          logger.debug(`Searching within attached document:`, {
-        docName: session.attachedDocuments[0].docName,
-        docId: docIdFilter
-      });
-    } else {
-      // Multiple documents - use first as docIdFilter, but add all to QuerySpec
-      docIdFilter = session.attachedDocuments[0].docId;
-      // Add all attached document IDs to QuerySpec doc_refs for multi-document search
-      if (!updatedQuerySpec.doc_refs) {
-        updatedQuerySpec.doc_refs = [];
-      }
-      session.attachedDocuments.forEach(doc => {
-        if (!updatedQuerySpec.doc_refs!.includes(doc.docId)) {
-          updatedQuerySpec.doc_refs!.push(doc.docId);
-        }
-      });
-          logger.debug(`Searching within ${session.attachedDocuments.length} attached documents:`, {
-        docIds: updatedQuerySpec.doc_refs,
-        docNames: session.attachedDocuments.map(d => d.docName)
-      });
-    }
-  } else {
-        logger.debug('Searching across all documents');
-  }
-
-  return { docIdFilter, updatedQuerySpec };
-}
-
-/**
- * Calculate search limits from options
- */
-function calculateSearchLimits(searchOptions: any): { llmLimit: number; displayLimit: number } {
-  const resolvedLlmLimit = typeof searchOptions.llmLimit === 'number' && Number.isFinite(searchOptions.llmLimit) && searchOptions.llmLimit > 0
-    ? Math.floor(searchOptions.llmLimit)
-    : 20;
-  const resolvedDisplayLimitCandidate = typeof searchOptions.displayLimit === 'number' && Number.isFinite(searchOptions.displayLimit) && searchOptions.displayLimit > 0
-    ? Math.floor(searchOptions.displayLimit)
-    : Math.max((typeof searchOptions.maxResults === 'number' && Number.isFinite(searchOptions.maxResults) && searchOptions.maxResults > 0
-        ? Math.floor(searchOptions.maxResults)
-        : 20), 5);
-  const llmLimit = Math.max(1, resolvedLlmLimit);
-  const displayLimit = Math.max(llmLimit, resolvedDisplayLimitCandidate);
-
-  return { llmLimit, displayLimit };
-}
-
-/**
- * Handle no context scenario - return simple message that nothing was found
- */
-async function handleNoContextScenario(
-  message: string,
-  functionCalled: any,
-  tenantId: string | undefined,
-  response: any
-): Promise<any> {
-  logger.warn('No RAG context found - returning no results message');
-  
-  // Generate a simple message using LLM if response is empty
-  if (!response.text || response.text.trim() === '') {
-    try {
-      const simpleResponse = await aiService.simpleChat(
-        `The user asked: "${message}". I searched the document database but found no relevant documents matching this query. Provide a helpful, polite response explaining that no documents were found matching their query.`,
-        {
-          tenantId,
-          model: 'gpt-5-chat-latest',
-          temperature: 0.7
-        }
-      );
-      response.text = simpleResponse.text;
-      response.model = simpleResponse.model;
-    } catch (error) {
-      logger.error('Failed to generate no-results message:', error);
-      // Fallback to simple static message
-      response.text = "I couldn't find any documents matching your query in the database. Please try rephrasing your question or check if the documents you're looking for have been uploaded and processed.";
-    }
-  }
-  
-  // Clear sources and documentMatches since we have no matching documents
-  response.sources = [];
-  response.documentMatches = [];
-  response.llmContextChunkIds = [];
-  response.similarFiles = [];
-  response.processingInfo = undefined;
-
-  return response;
-}
-
-/**
- * Extract key facts from text (simplified - could be enhanced with LLM)
- */
-function extractKeyFacts(text: string): string[] {
-  // Simple extraction - look for sentences with important keywords
-  const sentences = text.split(/[.!?]+/).filter(s => s.trim().length > 20);
-  const keyFacts: string[] = [];
-  
-  // Look for sentences with legal keywords
-  const legalKeywords = ['court', 'order', 'judgment', 'case', 'party', 'plaintiff', 'defendant', 'contract', 'agreement', 'clause'];
-  
-  for (const sentence of sentences.slice(0, 5)) {
-    const lowerSentence = sentence.toLowerCase();
-    if (legalKeywords.some(keyword => lowerSentence.includes(keyword))) {
-      keyFacts.push(sentence.trim().substring(0, 200));
-      if (keyFacts.length >= 5) break;
-    }
-  }
-  
-  // If no key facts found, use first few sentences
-  if (keyFacts.length === 0 && sentences.length > 0) {
-    keyFacts.push(...sentences.slice(0, 3).map(s => s.trim().substring(0, 200)));
-  }
-  
-  return keyFacts;
-}
-
-/**
- * Sanitize sources to remove null bytes and other problematic characters for PostgreSQL JSONB
- */
-function sanitizeSources(sources: any[] | undefined): any[] | undefined {
-  if (!sources) return sources;
-  return sources.map(source => ({
-    ...source,
-    text: sanitizeSourceText(source.text)
-  }));
-}
-
-/**
- * Sanitize documentMatches text as well
- */
-function sanitizeDocumentMatches(matches: any[] | undefined): any[] | undefined {
-  if (!matches) return matches;
-  return matches.map(match => ({
-    ...match,
-    topSnippets: match.topSnippets?.map((snippet: any) => ({
-      ...snippet,
-      text: sanitizeSourceText(snippet.text)
-    }))
-  }));
-}
 
 /**
  * Stream chat message with RAG
@@ -433,6 +151,7 @@ export const streamMessage = async (req: AuthenticatedRequest, res: Response): P
     res.setHeader('Connection', 'keep-alive');
 
     // Use RAG with search for context
+    const aiService = (await import('../services/aiService')).default;
     const stream = await aiService.streamWithSearch(message, {
       tenantId: req.user?.tenantId,
       maxResults: searchOptions.maxResults || 5,
@@ -500,37 +219,7 @@ export const sendAsyncMessage = async (req: AuthenticatedRequest, res: Response)
     }
 
     // Retrieve conversation context
-    const messageRepo = AppDataSource.getRepository(ChatMessage);
-    let conversationContext: ConversationContext | undefined;
-    let conversationHistory: Array<{ type: 'user' | 'assistant'; content: string }> = [];
-    
-    if (sessionId) {
-      const recentMessages = await messageRepo.find({
-        where: { session: { id: sessionId } },
-        order: { createdAt: 'ASC' },
-        take: 30,
-      });
-      
-      conversationHistory = recentMessages.map((msg) => ({
-        type: msg.type,
-        content: msg.content,
-      }));
-      
-      conversationContext = {
-        recentMessages: recentMessages.map((msg) => ({
-          type: msg.type,
-          content: msg.content,
-          createdAt: msg.createdAt,
-        })),
-        attachedDocuments: session.attachedDocuments || [],
-        activeDocuments: session.attachedDocuments || [],
-      };
-    } else if (session.attachedDocuments && session.attachedDocuments.length > 0) {
-      conversationContext = {
-        attachedDocuments: session.attachedDocuments,
-        activeDocuments: session.attachedDocuments,
-      };
-    }
+    const { conversationContext } = await getConversationContext(sessionId, session);
 
     // Determine docId filter
     let docIdFilter: string | undefined;
@@ -538,32 +227,18 @@ export const sendAsyncMessage = async (req: AuthenticatedRequest, res: Response)
       docIdFilter = session.attachedDocuments[0].docId;
     }
 
-    const { llmLimit, displayLimit } = calculateSearchLimits(searchOptions);
-
-    // For "document" mode, use text-only search (no KNN/vector search) to avoid KNN errors
-    // For "all" mode, use hybrid search (vector + text)
-    const effectiveSearchType = searchMode === 'document' 
-      ? 'text'  // Text-only search for document mode (no KNN)
-      : (searchOptions.searchType || 'hybrid');  // Hybrid search for all mode
-    
-    const effectiveSearchOptions = {
-      ...searchOptions,
-      maxResults: displayLimit,
-      displayLimit,
-      llmLimit,
-      tenantId: req.user?.tenantId,
-      docId: docIdFilter,
-      minScore: searchOptions.minScore ?? 0.7,
-      searchType: effectiveSearchType,
-      conversationHistory, // Pass conversation history for context
-    };
-
-    // Create processing state and start async processing
+    const { createAndProcessQuery } = await import('../services/queryProcessorService');
     const processing = await createAndProcessQuery(
       userId,
       message,
       conversationContext,
-      effectiveSearchOptions,
+      {
+        ...searchOptions,
+        tenantId: req.user?.tenantId,
+        docId: docIdFilter,
+        minScore: searchOptions.minScore ?? 0.7,
+        searchType: searchMode === 'document' ? 'text' : (searchOptions.searchType || 'hybrid'),
+      },
       session.id
     );
 
@@ -601,7 +276,7 @@ export const simpleChat = async (req: AuthenticatedRequest, res: Response): Prom
       });
     }
 
-    // Simple chat without search
+    const aiService = (await import('../services/aiService')).default;
     const response = await aiService.chat([
       { role: 'user', content: message }
     ]);
@@ -633,22 +308,12 @@ export const testAiService = async (req: AuthenticatedRequest, res: Response): P
     
     logger.debug('Testing AI service directly with message:', message);
     
+    const aiService = (await import('../services/aiService')).default;
     const response = await aiService.chatWithSearch(message, {
       tenantId: req.user?.tenantId,
       maxResults: 3,
       minScore: 0.7,
       searchType: 'hybrid'
-    });
-    
-    logger.debug('AI service response:', {
-      hasSources: !!response.sources,
-      sourcesLength: response.sources?.length || 0,
-      sampleSource: response.sources?.[0] ? {
-        chunk_id: response.sources[0].chunk_id,
-        s3_url: response.sources[0].s3_url,
-        s3_key: response.sources[0].s3_key,
-        original_file_name: response.sources[0].original_file_name
-      } : null
     });
     
     return res.json({
@@ -671,6 +336,7 @@ export const testAiService = async (req: AuthenticatedRequest, res: Response): P
 
 /**
  * Get processing status and result
+ * Supports both queue-based jobs and legacy QueryProcessingState
  */
 export const getProcessingStatus = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
@@ -681,6 +347,45 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
       return res.status(401).json({ success: false, message: 'User not authenticated' });
     }
 
+    // Try queue-based job first
+    const { getJobStatus } = await import('../services/queueService');
+    const jobStatus = await getJobStatus(processingId);
+    
+    if (jobStatus) {
+      // Queue-based job
+      const response: any = {
+        success: true,
+        data: {
+          id: jobStatus.id,
+          status: jobStatus.state,
+          progress: jobStatus.progress,
+          createdAt: jobStatus.createdAt,
+          processedAt: jobStatus.processedAt,
+          finishedAt: jobStatus.finishedAt
+        }
+      };
+      
+      if (jobStatus.state === 'completed' && jobStatus.result) {
+        response.data.result = jobStatus.result;
+        if (jobStatus.result.success && jobStatus.result.response) {
+          response.data.response = jobStatus.result.response.text;
+          response.data.model = jobStatus.result.response.model;
+          response.data.usage = jobStatus.result.response.usage;
+          response.data.sources = jobStatus.result.response.sources;
+          response.data.documentMatches = jobStatus.result.response.documentMatches;
+          response.data.llmContextChunkIds = jobStatus.result.response.llmContextChunkIds;
+          response.data.routingDecision = jobStatus.result.routingDecision;
+        }
+      } else if (jobStatus.state === 'failed' && jobStatus.error) {
+        response.data.error = jobStatus.error;
+      }
+      
+      return res.json(response);
+    }
+    
+    // Fallback to legacy QueryProcessingState
+    const { AppDataSource } = await import('../Database/config/database');
+    const { QueryProcessingState } = await import('../Database/models/QueryProcessingState');
     const processingRepo = AppDataSource.getRepository(QueryProcessingState);
     const processing = await processingRepo.findOne({
       where: { 
@@ -731,6 +436,7 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
 export const fixIndexMapping = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     logger.info('Admin request to validate and fix index mapping...');
+    const { validateAndFixIndexMapping } = await import('../services/searchService');
     await validateAndFixIndexMapping();
     
     return res.json({
@@ -746,4 +452,3 @@ export const fixIndexMapping = async (req: AuthenticatedRequest, res: Response):
     });
   }
 };
-

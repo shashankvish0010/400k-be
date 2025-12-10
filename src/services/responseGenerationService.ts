@@ -1,0 +1,728 @@
+/**
+ * Response Generation Service (Layer 3)
+ * 
+ * Generates responses using clean RAG context
+ * Conditionally uses master-slave for complex queries
+ */
+
+import { QuerySpec } from '../types/queryTransformation';
+import { CleanRAGContext } from './retrievalService';
+import { ChatResponse, ChatRequestOptions, ChatMessage } from './aiService';
+import { buildRagMessages } from './helpers/ragHelpers';
+import { buildSources, aggregateDocumentMatches } from './helpers/responseHelpers';
+import { selectModelByTokenCount } from '../utils/contextWindowManager';
+import { getDefaultModel } from '../utils/modelUtils';
+import {
+  getCachedLLMResponse,
+  setCachedLLMResponse,
+  generateCacheKey
+} from './ragCacheService';
+import logger from '../utils/logger';
+import aiService from './aiService';
+
+/**
+ * Response generation options
+ */
+export interface ResponseOptions {
+  tenantId?: string;
+  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
+  attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
+  model?: string;
+}
+
+/**
+ * Main entry point: Generate response
+ * Conditionally uses master-slave or direct processing
+ */
+export async function generateResponse(
+  userQuery: string,
+  ragContext: CleanRAGContext,
+  querySpec: QuerySpec,
+  options: ResponseOptions
+): Promise<ChatResponse> {
+  const startTime = Date.now();
+  
+  logger.info('💬 Starting response generation:', {
+    query: userQuery.substring(0, 100),
+    chunkCount: ragContext.chunks.length,
+    documentCount: ragContext.documents.length,
+    estimatedTokens: ragContext.metadata.estimatedTokens,
+    compressionApplied: ragContext.metadata.compressionApplied,
+    compressionTiers: ragContext.metadata.compressionTiers,
+    hasChunks: ragContext.chunks.length > 0,
+    sampleChunkIds: ragContext.chunks.slice(0, 3).map(c => c.chunk_id).filter(Boolean),
+    sampleDocIds: ragContext.documents.slice(0, 3).map(d => d.doc_id).filter(Boolean)
+  });
+  
+  // CRITICAL: If no chunks retrieved, do NOT invent an answer; return a no-evidence response.
+  if (ragContext.chunks.length === 0) {
+    logger.warn('⚠️ No chunks in RAG context; returning no-evidence response (no fabrication).', {
+      query: userQuery.substring(0, 120),
+      intent: querySpec.intent,
+      parties: querySpec.parties,
+      exactIdentifiers: querySpec.exactIdentifiers
+    });
+    return {
+      text: 'No matching documents were found for this query. Please broaden the search or provide additional documents.',
+      model: getDefaultModel(),
+      sources: [],
+      documentMatches: [],
+      llmContextChunkIds: [],
+      usage: {
+        inputTokens: undefined,
+        outputTokens: undefined,
+        totalTokens: undefined
+      },
+      processingInfo: {
+        pendingCount: 0,
+        processingCount: 0
+      }
+    };
+  }
+
+  try {
+    // Use intelligent LLM-based router to determine optimal workflow
+    const { routeToResponseWorkflowCached } = await import('./intelligentResponseRouter');
+    const routingDecision = await routeToResponseWorkflowCached(
+      userQuery,
+      ragContext,
+      querySpec
+    );
+    
+    logger.info('🧠 Intelligent routing decision:', {
+      workflow: routingDecision.workflow,
+      confidence: routingDecision.confidence,
+      reasoning: routingDecision.reasoning.substring(0, 150)
+    });
+    
+    let response: ChatResponse;
+    
+    // Route to appropriate workflow based on LLM decision
+    switch (routingDecision.workflow) {
+      case 'TEMPORAL':
+        logger.info('🕐 Routing to temporal reasoning workflow');
+        const { processTemporalQuery } = await import('./temporalReasoningService');
+        const temporalResult = await processTemporalQuery(
+          userQuery,
+          ragContext.chunks,
+          querySpec
+        );
+        
+        const sources = await buildSources(ragContext.chunks);
+        const documentMatches = aggregateDocumentMatches(ragContext.chunks);
+        
+        response = {
+          text: temporalResult.answer,
+          model: getDefaultModel(),
+          sources,
+          documentMatches,
+          llmContextChunkIds: temporalResult.events.map(e => e.sourceChunkId).filter(Boolean) as string[],
+          usage: {
+            inputTokens: undefined,
+            outputTokens: undefined,
+            totalTokens: undefined
+          }
+        };
+        break;
+        
+      case 'STRUCTURED_EXTRACTION':
+        logger.info('📊 Routing to structured extraction workflow');
+      response = await generateStructuredResponse(
+        userQuery,
+        ragContext,
+        querySpec,
+        options
+      );
+        break;
+        
+      case 'MASTER_SLAVE':
+        logger.info('🎯 Routing to master-slave architecture');
+        response = await generateMasterSlaveResponse(
+          userQuery,
+          ragContext,
+          querySpec,
+          options
+        );
+        break;
+        
+      case 'DIRECT':
+      default:
+        logger.info('📝 Routing to direct response generation');
+        response = await generateDirectResponse(
+          userQuery,
+          ragContext,
+          querySpec,
+          options
+        );
+        break;
+    }
+    
+    // ✅ NEW: Validate and enhance response quality for all response types
+    response.text = await validateAndEnhanceResponse(
+      response.text,
+      userQuery,
+      ragContext,
+      querySpec
+    );
+    
+    const generationTime = Date.now() - startTime;
+    logger.info('✅ Response generation complete:', {
+      generationTime,
+      model: response.model,
+      textLength: response.text.length,
+      sourcesCount: response.sources?.length || 0
+    });
+    
+    return response;
+  } catch (error) {
+    logger.error('❌ Response generation failed:', error);
+    throw error;
+  }
+}
+
+// Note: Master-slave decision is now handled by intelligent router
+// These functions are kept for backward compatibility but routing is LLM-based
+
+/**
+ * Generate response using master-slave architecture
+ * Note: Master-slave responses are not cached due to complexity and iterative nature
+ */
+async function generateMasterSlaveResponse(
+  userQuery: string,
+  ragContext: CleanRAGContext,
+  querySpec: QuerySpec,
+  options: ResponseOptions
+): Promise<ChatResponse> {
+  const { processWithMasterSlave } = await import('./masterSlaveRagService');
+  
+  const masterSlaveResult = await processWithMasterSlave(
+    userQuery,
+    ragContext.chunks,
+    querySpec,
+    {
+      tenantId: options.tenantId,
+      maxIterations: 7, // Increased from 3 to 7 for complex queries with large document sets
+      chunksPerSlave: 50
+    }
+  );
+  
+  // Build sources from master-slave result
+  const sources = await buildSources(ragContext.chunks);
+  const documentMatches = aggregateDocumentMatches(ragContext.chunks);
+  
+  // Extract LLM context chunk IDs from master-slave result
+  const llmContextChunkIds = masterSlaveResult.slaveContexts
+    .flatMap(slave => slave.originalChunks.map(chunk => chunk.chunk_id))
+    .filter(Boolean) as string[];
+  
+  return {
+    text: masterSlaveResult.finalResponse,
+    model: getDefaultModel(),
+    sources,
+    documentMatches,
+    llmContextChunkIds,
+    usage: {
+      // Master-slave doesn't expose token usage in result
+      inputTokens: undefined,
+      outputTokens: undefined,
+      totalTokens: undefined
+    }
+  };
+}
+
+/**
+ * Generate response using direct LLM call
+ * Uses caching for LLM responses
+ * Note: Structured extraction is now handled at the top level in generateResponse()
+ */
+async function generateDirectResponse(
+  userQuery: string,
+  ragContext: CleanRAGContext,
+  querySpec: QuerySpec,
+  options: ResponseOptions
+): Promise<ChatResponse> {
+  // Check cache for LLM response
+  // Use a hash of the context for cache key (context can be large)
+  const crypto = await import('crypto');
+  const contextHash = crypto.createHash('md5').update(ragContext.context).digest('hex').substring(0, 16);
+  
+  const cacheKey = generateCacheKey('llmresponse', {
+    query: userQuery.trim().toLowerCase(), // Normalize query
+    intent: querySpec.intent,
+    taskType: querySpec.taskType,
+    chunkCount: ragContext.chunks.length,
+    contextHash, // Use MD5 hash of full context for accurate matching
+    model: options.model || getDefaultModel()
+  });
+  
+  const cachedResponse = await getCachedLLMResponse(cacheKey);
+  if (cachedResponse) {
+    logger.info('✅ LLM response from cache');
+    // Build sources and document matches (not cached, always fresh)
+    const sources = await buildSources(ragContext.chunks);
+    const documentMatches = aggregateDocumentMatches(ragContext.chunks);
+    
+    const llmContextChunkIds = ragContext.chunks
+      .map(chunk => chunk.chunk_id)
+      .filter(Boolean) as string[];
+    
+    return {
+      text: cachedResponse,
+      model: options.model || getDefaultModel(),
+      sources,
+      documentMatches,
+      llmContextChunkIds,
+      usage: {
+        inputTokens: 0, // Cache hit, no tokens used
+        outputTokens: 0,
+        totalTokens: 0
+      }
+    };
+  }
+  
+  // Build RAG messages
+  const ragMessages = buildRagMessages(
+    userQuery,
+    {
+      retrievedContexts: ragContext.chunks.map(chunk => ({
+        id: chunk.chunk_id || '', // Map chunk_id to id for RagContext
+        chunk_id: chunk.chunk_id,
+        doc_id: chunk.doc_id,
+        original_file_name: chunk.original_file_name,
+        text: chunk.text || '',
+        score: chunk.score,
+        page_number: chunk.page_number,
+        section_title: chunk.section_title,
+        s3_url: chunk.s3_url,
+        metadata: chunk.metadata
+      })),
+      fullContext: ragContext.context
+    },
+    options.conversationHistory,
+    querySpec
+  );
+  
+  // Select model based on token count
+  const modelSelection = selectModelByTokenCount(
+    ragMessages,
+    options.model
+  );
+  
+  const selectedModel = modelSelection.switched 
+    ? modelSelection.model 
+    : (options.model || getDefaultModel());
+  
+  if (modelSelection.switched) {
+    logger.info('🔄 Model switched for large context:', {
+      reason: modelSelection.reason,
+      newModel: selectedModel
+    });
+  }
+  
+  // Generate response
+  const response = await aiService.chat(ragMessages, {
+    model: selectedModel,
+    temperature: querySpec.retrievalCharacteristics?.temperature ?? 0.7
+  });
+  
+  // Cache the response (quality validation will be applied in generateResponse)
+  await setCachedLLMResponse(cacheKey, response.text);
+  
+  // Build sources and document matches
+  const sources = await buildSources(ragContext.chunks);
+  const documentMatches = aggregateDocumentMatches(ragContext.chunks);
+  
+  // Extract LLM context chunk IDs
+  const llmContextChunkIds = ragContext.chunks
+    .map(chunk => chunk.chunk_id)
+    .filter(Boolean) as string[];
+  
+  return {
+    text: response.text,
+    model: response.model || selectedModel,
+    usage: response.usage,
+    sources,
+    documentMatches,
+    llmContextChunkIds
+  };
+}
+
+/**
+ * Generate response with structured extraction
+ * Extracts structured data (invoices, POs, line items) and formats them
+ */
+async function generateStructuredResponse(
+  userQuery: string,
+  ragContext: CleanRAGContext,
+  querySpec: QuerySpec,
+  options: ResponseOptions
+): Promise<ChatResponse> {
+  logger.info('📊 Starting structured extraction workflow');
+  
+  try {
+    // Step 1: Extract structured data from chunks
+    logger.info('📊 Starting structured extraction:', {
+      chunkCount: ragContext.chunks.length,
+      documentCount: ragContext.documents.length,
+      queryText: querySpec.query_text?.substring(0, 100)
+    });
+    
+    const { extractStructuredDataFromChunks } = await import('./structuredExtractionService');
+    const structuredData = await extractStructuredDataFromChunks(
+      ragContext.chunks,
+      querySpec
+    );
+    
+    logger.info('✅ Structured extraction complete:', {
+      lineItems: structuredData.length,
+      uniquePOs: new Set(structuredData.map(i => i.poNumber).filter(Boolean)).size,
+      uniqueInvoices: new Set(structuredData.map(i => i.invoiceNumber).filter(Boolean)).size,
+      chunkCount: ragContext.chunks.length
+    });
+    
+    // CRITICAL: If no structured data extracted but chunks exist, fall back to direct response
+    // This handles cases where extraction fails but documents were found
+    if (structuredData.length === 0 && ragContext.chunks.length > 0) {
+      logger.warn('⚠️ Structured extraction returned 0 items but chunks exist. Falling back to direct response:', {
+        chunkCount: ragContext.chunks.length,
+        documentCount: ragContext.documents.length,
+        queryText: querySpec.query_text?.substring(0, 100)
+      });
+    return await generateDirectResponse(userQuery, ragContext, querySpec, options);
+    }
+    
+    // If no chunks at all, that's a real "no data" case
+    if (structuredData.length === 0 && ragContext.chunks.length === 0) {
+    logger.warn('⚠️ No chunks retrieved and no structured data extracted; returning no-evidence response.');
+    return {
+      text: 'No matching documents were found for this query. Please broaden the search or provide additional documents.',
+      model: getDefaultModel(),
+      sources: [],
+      documentMatches: [],
+      llmContextChunkIds: [],
+      usage: {
+        inputTokens: undefined,
+        outputTokens: undefined,
+        totalTokens: undefined
+      },
+      processingInfo: {
+        pendingCount: 0,
+        processingCount: 0
+      }
+    };
+    }
+    
+    // Step 2: Format the structured data
+    // Use master-slave for large datasets (> 100 items or > 50 chunks)
+    const MASTER_SLAVE_FORMATTING_THRESHOLD = 100;
+    const MASTER_SLAVE_CHUNK_THRESHOLD = 50;
+    const shouldUseMasterSlaveForFormatting = 
+      structuredData.length > MASTER_SLAVE_FORMATTING_THRESHOLD ||
+      ragContext.chunks.length > MASTER_SLAVE_CHUNK_THRESHOLD;
+    
+    let formattedResponse: string;
+    
+    if (shouldUseMasterSlaveForFormatting) {
+      logger.info('📊 Using master-slave for large structured dataset formatting:', {
+        lineItems: structuredData.length,
+        chunks: ragContext.chunks.length
+      });
+      
+      // For large structured datasets, format using LLM with the extracted structured data
+      // Build a comprehensive prompt with all structured data
+      const formattingPrompt = buildStructuredFormattingPrompt(
+        userQuery,
+        structuredData,
+        querySpec
+      );
+      
+      // Use a single LLM call with the full structured data
+      // For very large datasets, we could split, but let's try single call first
+      const selectedModel = options.model || getDefaultModel();
+      const response = await aiService.chat([
+        { 
+          role: 'system', 
+          content: 'You are a helpful assistant that formats structured data clearly and accurately. Use STRUCTURED TEXT FORMAT ONLY - NO TABLES, NO MARKDOWN TABLES, NO ASCII TABLES. Use clear sections, bullet points, and numbered lists to organize information.' 
+        },
+        { role: 'user', content: formattingPrompt }
+      ], {
+        model: selectedModel,
+        temperature: 0.2, // Lower temperature for more consistent formatting
+        maxTokens: 8000 // Allow longer responses for large datasets
+      });
+      
+      formattedResponse = response.text;
+    } else {
+      // Single LLM call for formatting
+      logger.info('📝 Using single LLM call for formatting:', {
+        lineItems: structuredData.length,
+        chunks: ragContext.chunks.length
+      });
+      
+      // Build formatting prompt with structured data
+      const formattingPrompt = buildStructuredFormattingPrompt(
+        userQuery,
+        structuredData,
+        querySpec
+      );
+      
+      const selectedModel = options.model || getDefaultModel();
+      const response = await aiService.chat([
+        { role: 'system', content: 'You are a helpful assistant that formats structured data clearly and accurately.' },
+        { role: 'user', content: formattingPrompt }
+      ], {
+        model: selectedModel,
+        temperature: 0.2 // Lower temperature for more consistent formatting
+      });
+      
+      formattedResponse = response.text;
+    }
+    
+    // Build sources and document matches
+    const sources = await buildSources(ragContext.chunks);
+    const documentMatches = aggregateDocumentMatches(ragContext.chunks);
+    
+    const llmContextChunkIds = ragContext.chunks
+      .map(chunk => chunk.chunk_id)
+      .filter(Boolean) as string[];
+    
+    return {
+      text: formattedResponse,
+      model: options.model || getDefaultModel(),
+      sources,
+      documentMatches,
+      llmContextChunkIds,
+      usage: {
+        inputTokens: undefined,
+        outputTokens: undefined,
+        totalTokens: undefined
+      }
+    };
+  } catch (error) {
+    logger.error('❌ Structured extraction failed, falling back to direct response:', error);
+    // Fallback to direct response if structured extraction fails
+    return await generateDirectResponse(userQuery, ragContext, querySpec, options);
+  }
+}
+
+/**
+ * Build formatting prompt for structured data
+ */
+function buildStructuredFormattingPrompt(
+  userQuery: string,
+  structuredData: any[],
+  querySpec: QuerySpec
+): string {
+  if (structuredData.length === 0) {
+    return `User Query: ${userQuery}
+
+No structured data was extracted from the documents. Please inform the user that no matching data was found in the available documents.`;
+  }
+
+  // Convert structured data to readable format with all available fields
+  const dataSummary = structuredData.map((item, index) => {
+    const parts: string[] = [];
+    if (item.poNumber) parts.push(`PO Number: ${item.poNumber}`);
+    if (item.invoiceNumber) parts.push(`Invoice Number: ${item.invoiceNumber}`);
+    if (item.partNumber) parts.push(`Part Number: ${item.partNumber}`);
+    if (item.quantity !== undefined && item.quantity !== null) parts.push(`Quantity: ${item.quantity}`);
+    if (item.amount !== undefined && item.amount !== null) parts.push(`Amount: ${item.amount}`);
+    if (item.manufacturer) parts.push(`Manufacturer: ${item.manufacturer}`);
+    if (item.deliveryDate) parts.push(`Delivery Date: ${item.deliveryDate}`);
+    if (item.specCode) parts.push(`Spec Code: ${item.specCode}`);
+    if (item.sourceFileName) parts.push(`Source Document: ${item.sourceFileName}`);
+    if (item.sourceDocId) parts.push(`Document ID: ${item.sourceDocId}`);
+    return `${index + 1}. ${parts.join(', ')}`;
+  }).join('\n');
+  
+  // Build comprehensive instructions based on query
+  const queryLower = userQuery.toLowerCase();
+  const needsAllOccurrences = queryLower.includes('all') || queryLower.includes('every') || queryLower.includes('each occurrence');
+  
+  return `User Query: ${userQuery}
+
+Extracted Structured Data (${structuredData.length} items found):
+${dataSummary}
+
+CRITICAL INSTRUCTIONS:
+1. Format this data according to the user's query requirements
+2. ${needsAllOccurrences ? 'Include ALL items - do not summarize or merge. List every single occurrence individually.' : 'Include all relevant items'}
+3. ⚠️ IMPORTANT: Use STRUCTURED TEXT FORMAT ONLY - NO TABLES, NO MARKDOWN TABLES, NO ASCII TABLES
+4. Present data in a clear, well-organized structured text format with clear sections and bullet points
+5. For each item, list all fields in a structured format like:
+   - Item 1:
+     * Invoice Number: [value]
+     * PO Number: [value]
+     * Part Number: [value]
+     * Quantity: [value]
+     * Unit Price: [value]
+     * Manufacturer: [value]
+     * Source Document: [value]
+6. If the query asks for specific fields (invoice numbers, PO numbers, quantities, unit prices, manufacturers), include ALL of them for each item
+7. If a field is missing for an item, indicate "Not available" or "N/A" rather than omitting it
+8. Group related items together (e.g., by invoice number or PO number) with clear section headers
+9. Include source document information so the user can verify the data
+10. Be thorough and complete - the user expects comprehensive results
+11. Use clear formatting with bullet points, numbered lists, and section headers - but NO tables
+
+Format the response now in structured text format (NO TABLES):`;
+}
+
+/**
+ * Build RAG messages helper (wrapper for buildRagMessages)
+ * Note: This function is not currently used but kept for potential future use
+ */
+function buildRAGMessages(
+  userQuery: string,
+  ragContext: CleanRAGContext,
+  querySpec: QuerySpec,
+  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>
+): ChatMessage[] {
+  return buildRagMessages(
+    userQuery,
+    {
+      retrievedContexts: ragContext.chunks.map(chunk => ({
+        id: chunk.chunk_id || '', // Map chunk_id to id for RagContext
+        chunk_id: chunk.chunk_id,
+        doc_id: chunk.doc_id,
+        original_file_name: chunk.original_file_name,
+        text: chunk.text || '',
+        score: chunk.score,
+        page_number: chunk.page_number,
+        section_title: chunk.section_title,
+        s3_url: chunk.s3_url,
+        metadata: chunk.metadata
+      })),
+      fullContext: ragContext.context
+    },
+    conversationHistory,
+    querySpec
+  );
+}
+
+/**
+ * Select model based on context size
+ */
+function selectModelByContext(
+  estimatedTokens: number,
+  currentModel?: string
+): string {
+  const modelSelection = selectModelByTokenCount(
+    [{ content: 'x'.repeat(estimatedTokens) }], // Dummy message for token counting
+    currentModel
+  );
+  
+  return modelSelection.switched 
+    ? modelSelection.model 
+    : (currentModel || getDefaultModel());
+}
+
+/**
+ * ✅ NEW: Validate and enhance response quality
+ * Checks if response is too brief and enhances it with more context
+ */
+async function validateAndEnhanceResponse(
+  responseText: string,
+  userQuery: string,
+  ragContext: CleanRAGContext,
+  querySpec: QuerySpec
+): Promise<string> {
+  const trimmedResponse = responseText.trim();
+  
+  // Check if response is too brief for factual queries
+  const isFactualQuery = isFactualQueryType(userQuery, querySpec);
+  const isTooBrief = trimmedResponse.length < 100 && isFactualQuery;
+  
+  // Check if response lacks context (just a date, name, or single fact)
+  const lacksContext = isFactualQuery && (
+    /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(trimmedResponse) || // Just a date
+    /^[A-Z][a-z]+(\s+[A-Z][a-z]+)*$/.test(trimmedResponse) || // Just a name
+    trimmedResponse.split(/[.!?]/).filter(s => s.trim().length > 0).length < 2 // Less than 2 sentences
+  );
+  
+  if (!isTooBrief && !lacksContext) {
+    // Response quality is acceptable
+    return responseText;
+  }
+  
+  logger.info('⚠️ Response quality validation: Response is too brief, enhancing...', {
+    originalLength: trimmedResponse.length,
+    isFactualQuery,
+    isTooBrief,
+    lacksContext,
+    query: userQuery.substring(0, 100)
+  });
+  
+  // Enhance the response with more context
+  try {
+    const enhancementPrompt = `The user asked: "${userQuery}"
+
+I provided this response: "${trimmedResponse}"
+
+However, this response is too brief and lacks context. Please enhance it to be more descriptive and comprehensive while staying accurate to the source documents.
+
+Available context from documents:
+${ragContext.chunks.slice(0, 5).map((chunk, idx) => 
+  `[Document ${idx + 1}: ${chunk.original_file_name || chunk.doc_id}, Page ${chunk.page_number || 'N/A'}]\n${chunk.text?.substring(0, 300) || ''}`
+).join('\n\n---\n\n')}
+
+Instructions:
+1. Keep the core answer from the original response
+2. Add context: what happened, who was involved, where it's documented
+3. Include relevant details from the document context above
+4. Make it at least 2-3 sentences with supporting context
+5. Cite the source document when possible
+6. Do NOT make up information - only use what's in the context
+
+Enhanced response:`;
+
+    const enhancedResponse = await aiService.chat([
+      { role: 'user', content: enhancementPrompt }
+    ], {
+      maxTokens: 500,
+      temperature: 0.3 // Lower temperature for more focused enhancement
+    });
+    
+    if (enhancedResponse.text && enhancedResponse.text.trim().length > trimmedResponse.length) {
+      logger.info('✅ Response enhanced successfully:', {
+        originalLength: trimmedResponse.length,
+        enhancedLength: enhancedResponse.text.trim().length
+      });
+      return enhancedResponse.text;
+    }
+  } catch (error) {
+    logger.warn('⚠️ Failed to enhance response, returning original:', error);
+  }
+  
+  // Return original if enhancement fails
+  return responseText;
+}
+
+/**
+ * Check if query is a factual query type (when, what, who, where)
+ */
+function isFactualQueryType(query: string, querySpec: QuerySpec): boolean {
+  const queryLower = query.toLowerCase();
+  
+  // Check for factual question patterns
+  const factualPatterns = [
+    /^when\s+(did|does|will|was|is)/i,
+    /^what\s+(word|did|does|was|is|are)/i,
+    /^who\s+(did|does|was|is)/i,
+    /^where\s+(did|does|was|is)/i,
+    /^how\s+(did|does|was|is)/i
+  ];
+  
+  const hasFactualPattern = factualPatterns.some(pattern => pattern.test(query));
+  
+  // Check query spec task type for factual queries
+  // TaskType includes 'FACT' and 'COMPLEX_FACT' for factual queries
+  const isFactualTaskType = querySpec.taskType === 'FACT' || 
+    querySpec.taskType === 'COMPLEX_FACT';
+  
+  // Also check if needsStructuredOutput is false (indicates factual query)
+  const isFactualFromCharacteristics = querySpec.retrievalCharacteristics?.needsStructuredOutput === false;
+  
+  return hasFactualPattern || isFactualTaskType || isFactualFromCharacteristics;
+}
+

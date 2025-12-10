@@ -8,6 +8,8 @@ import { MultiQueryOptions, RetrievalResult } from '../types/retrievalStrategies
 import { SearchResult, searchChunksHybrid, searchChunksExhaustive } from './searchService';
 import { TaskPlan } from '../types/taskPlanning';
 import logger from '../utils/logger';
+// ✅ Import utility function
+import { isExhaustiveQuery } from '../utils/querySpecUtils';
 
 // Lazy import to avoid circular dependencies
 let aiService: any = null;
@@ -27,17 +29,26 @@ export async function multiQueryRetrieve(
 ): Promise<RetrievalResult> {
   const startTime = Date.now();
   
+  // ✅ FIX: Reduced default from 3 to 2 to avoid OpenSearch "too_many_nested_clauses" error
+  // When ACE strategy generates multiple sub-questions, each goes through multi-query retrieval
+  // 3 sub-questions × 2 variations × 2 languages = 12 queries (safe)
+  // vs 3 sub-questions × 3 variations × 2 languages = 18 queries (exceeds 1024 clause limit)
   logger.info('🔄 Starting multi-query retrieval:', {
     query: query.substring(0, 100) + (query.length > 100 ? '...' : ''),
-    numVariations: options.numVariations || 3
+    numVariations: options.numVariations || 2
   });
 
   try {
     // Check retrieval characteristics
     const characteristics = options.querySpec?.retrievalCharacteristics;
     const shouldExpand = !characteristics?.disableQueryExpansion;
-    const requiresExhaustive = characteristics?.requiresExhaustiveRetrieval === true;
-    const maxRetrievalSize = characteristics?.maxRetrievalSize || options.maxResults || 50;
+    // ✅ Use utility function instead of inline check
+    const requiresExhaustive = isExhaustiveQuery(options.querySpec);
+    // ✅ For exhaustive queries, fetch significantly more chunks (at least 2000)
+    // For non-exhaustive, use provided maxRetrievalSize or default to 100
+    const maxRetrievalSize = requiresExhaustive
+      ? Math.max(characteristics?.maxRetrievalSize || 2000, 2000)  // At least 2000 for exhaustive
+      : (characteristics?.maxRetrievalSize || options.maxResults || 100);  // Default 100 for normal queries
     const deterministicSort = characteristics?.deterministicSort === true;
 
     // Generate query variations (skip if expansion is disabled)
@@ -45,7 +56,7 @@ export async function multiQueryRetrieve(
       ? await generateQueryVariations(
           query,
           options.taskPlan,
-          options.numVariations || 3
+          options.numVariations || 2  // ✅ FIX: Reduced from 3 to 2 to avoid OpenSearch nested clause limit
         )
       : [query]; // Use original query only if expansion is disabled
 
@@ -57,8 +68,6 @@ export async function multiQueryRetrieve(
       maxRetrievalSize
     });
     
-    // Log all queries being used for OpenSearch
-    console.log(`🔍 OpenSearch Queries: ${queryVariations.map(q => `"${q}"`).join(' | ')}`);
 
     // Search with each variation in parallel
     const searchPromises = queryVariations.map(async (variation) => {
@@ -105,9 +114,21 @@ export async function multiQueryRetrieve(
     }
 
     // Limit results (only if not exhaustive)
+    // For exhaustive retrieval, use maxRetrievalSize from characteristics if available
+    const effectiveMaxSize = requiresExhaustive 
+      ? (options.querySpec?.retrievalCharacteristics?.maxRetrievalSize || 5000)  // High limit for exhaustive
+      : maxRetrievalSize;
+    
     const limitedResults = requiresExhaustive
-      ? fusedResults // Keep all results for exhaustive retrieval
+      ? fusedResults.slice(0, effectiveMaxSize) // Still respect maxRetrievalSize but use higher limit
       : fusedResults.slice(0, maxRetrievalSize);
+    
+    if (requiresExhaustive) {
+      logger.info('✅ Exhaustive retrieval enabled for multi-query - using high limit:', {
+        totalChunks: limitedResults.length,
+        maxRetrievalSize: effectiveMaxSize
+      });
+    }
 
     // Build document summary
     const documents = buildDocumentSummary(limitedResults);
@@ -140,11 +161,12 @@ export async function multiQueryRetrieve(
 /**
  * Generate multilingual query variations
  * Creates translations and semantic variations in both English and Korean
+ * ✅ FIX: Reduced default variations from 3 to 2 to avoid OpenSearch nested clause limit
  */
 async function generateMultilingualQueryVariations(
   query: string,
   taskPlan?: TaskPlan,
-  numVariations: number = 3
+  numVariations: number = 2  // ✅ Reduced from 3 to 2
 ): Promise<string[]> {
   try {
     const service = await getAIService();
@@ -246,11 +268,12 @@ Only return the JSON array, no other text.`;
 
 /**
  * Generate query variations using LLM
+ * ✅ FIX: Reduced default variations from 3 to 2 to avoid OpenSearch nested clause limit
  */
 async function generateQueryVariations(
   query: string,
   taskPlan?: TaskPlan,
-  numVariations: number = 3
+  numVariations: number = 2  // ✅ Reduced from 3 to 2
 ): Promise<string[]> {
   // Check if multilingual expansion is enabled
   const useMultilingual = process.env.ENABLE_MULTILINGUAL_QUERY_EXPANSION === 'true';

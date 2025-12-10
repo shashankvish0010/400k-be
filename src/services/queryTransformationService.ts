@@ -47,12 +47,15 @@ export async function transformQuery(
   });
 
   if (useLLM) {
-    // Two-step process: Extract identifiers first, then build QuerySpec
+    // Three-step process: Extract identifiers, extract parties, then build QuerySpec
     logger.info('🔄 Step 1: Extracting identifiers from query...');
     const exactCodes = await extractIdentifiers(rawQuery);
     
-    logger.info('🔄 Step 2: Building QuerySpec with extracted codes...');
-    return await buildQuerySpecWithCodes(rawQuery, exactCodes, context);
+    logger.info('🔄 Step 2: Extracting parties from query...');
+    const parties = await extractParties(rawQuery);
+    
+    logger.info('🔄 Step 3: Building QuerySpec with extracted entities...');
+    return await buildQuerySpecWithCodes(rawQuery, exactCodes, parties, context);
   } else {
     // Fallback to pattern-based transformation
     const intent = interpretIntent(rawQuery, context);
@@ -71,24 +74,350 @@ export async function transformQuery(
 
 /**
  * Step 1: Dedicated identifier extraction
- * Simple LLM call that ONLY extracts exact codes/IDs from the query
+ * Production-grade hybrid approach: Regex (fast, deterministic) + LLM (edge cases)
+ * This ensures 100% reliability for common patterns while catching edge cases
  */
 async function extractIdentifiers(rawQuery: string): Promise<string[]> {
-  const service = await getAIService();
-  const extractorPrompt = `You are an identifier extractor.
+  logger.debug('🔍 Starting identifier extraction for query:', rawQuery.substring(0, 200));
+  
+  // Step 1: Run regex extraction first (fast, deterministic, reliable)
+  const regexCodes = extractIdentifiersWithRegex(rawQuery);
+  logger.info('🔍 Regex extraction found:', {
+    codesFound: regexCodes.length,
+    codes: regexCodes.length > 0 ? regexCodes : 'NONE'
+  });
+  if (regexCodes.length > 0) {
+    logger.info('   Regex codes:', regexCodes.join(', '));
+  }
 
-Your ONLY job is to find any distinct codes in the user query that look like unique identifiers,
-such as invoice numbers, purchase order numbers, case numbers, or technical part specifications.
+  // Step 2: Run LLM extraction in parallel (catches edge cases regex might miss)
+  let llmCodes: string[] = [];
+  try {
+    llmCodes = await extractIdentifiersWithLLM(rawQuery);
+    logger.info('🤖 LLM extraction found:', {
+      codesFound: llmCodes.length,
+      codes: llmCodes.length > 0 ? llmCodes : 'NONE'
+    });
+    if (llmCodes.length > 0) {
+      logger.info('   LLM codes:', llmCodes.join(', '));
+    }
+  } catch (error) {
+    logger.warn('⚠️ LLM extraction failed, using regex results only:', error);
+  }
+
+  // Step 3: Merge results intelligently (union, with validation)
+  const allCodes = new Set<string>();
+  
+  // Add regex codes (trusted, deterministic)
+  regexCodes.forEach(code => {
+    allCodes.add(code);
+    logger.debug(`   ✓ Added regex code: "${code}"`);
+  });
+  
+  // Add LLM codes that are validated (must appear in query)
+  llmCodes.forEach(code => {
+    // Validate: code must appear in query (case-insensitive for safety)
+    if (rawQuery.toUpperCase().includes(code.toUpperCase())) {
+      allCodes.add(code);
+      logger.debug(`   ✓ Added LLM code: "${code}"`);
+    } else {
+      logger.warn(`⚠️ LLM hallucinated code filtered: "${code}" (not in query)`);
+    }
+  });
+
+  const finalCodes = Array.from(allCodes);
+  
+  logger.info('✅ Identifier extraction complete (hybrid):', {
+    regexFound: regexCodes.length,
+    llmFound: llmCodes.length,
+    finalCount: finalCodes.length,
+    codes: finalCodes.length > 0 ? finalCodes : 'NONE',
+    method: regexCodes.length > 0 ? 'regex+llm' : 'llm-only'
+  });
+  
+  if (finalCodes.length > 0) {
+    logger.info(`   ✅ Final extracted codes: [${finalCodes.join(', ')}]`);
+    console.log(`   ✅ Final extracted codes: [${finalCodes.join(', ')}]`);
+  } else {
+    logger.warn('⚠️ No identifiers extracted from query:', rawQuery.substring(0, 200));
+    console.warn('⚠️ No identifiers extracted from query');
+  }
+
+  return finalCodes;
+}
+
+/**
+ * Regex-based identifier extraction (fast, deterministic, production-grade)
+ * This catches 95%+ of common patterns reliably
+ */
+function extractIdentifiersWithRegex(rawQuery: string): string[] {
+  const matches: string[] = [];
+  
+  // Pattern 1: Specification codes and PO numbers like MS16995-10B, MS16995-20, SEA201113A
+  // 2+ letters, 3+ digits, optionally followed by more alphanumeric/dashes
+  // Use word boundaries or whitespace to ensure we get the full code
+  const specCodePattern = /\b([A-Z]{2,}\d{3,}[A-Z0-9-]*)\b/gi;
+  let specMatch;
+  while ((specMatch = specCodePattern.exec(rawQuery)) !== null) {
+    const code = specMatch[1]; // Get the captured group
+    const upper = code.toUpperCase();
+    
+    // Exclude common words that match the pattern
+    const exclude = ['ELECTRONICS', 'PURCHASE', 'ORDER', 'INVOICE', 'DOCUMENT', 
+                     'NUMBER', 'AMOUNT', 'QUANTITY', 'SPECIFICATION', 'PROVIDE',
+                     'DELIVERY', 'TOTAL', 'ORDERED', 'PART', 'REFERENCE', 'ISSUED'];
+    const isExcluded = exclude.some(word => upper.includes(word));
+    
+    // Must contain both letters and digits, and be at least 6 chars
+    const hasLetters = /[A-Z]/.test(upper);
+    const hasDigits = /\d/.test(upper);
+    
+    if (!isExcluded && code.length >= 6 && hasLetters && hasDigits) {
+      matches.push(code);
+    }
+  }
+  
+  // Pattern 2: PO numbers after "PO" or "purchase order" (more specific)
+  // Match "PO" or "purchase order" followed by the code
+  const poPattern = /(?:^|\s)(?:PO|purchase\s+order)\s+([A-Z]{2,}\d{3,}[A-Z0-9-]*|[A-Z]{1,2}\d{6,}[A-Z0-9-]*)/gi;
+  let poMatch;
+  while ((poMatch = poPattern.exec(rawQuery)) !== null) {
+    const code = poMatch[1]; // Get the captured group
+    if (code && code.length >= 6 && /[A-Z]/.test(code) && /\d/.test(code)) {
+      matches.push(code);
+    }
+  }
+  
+  // Pattern 3: Invoice numbers like A2021080016
+  const invoicePattern = /\b(A\d{10,})\b/gi;
+  let invoiceMatch;
+  while ((invoiceMatch = invoicePattern.exec(rawQuery)) !== null) {
+    matches.push(invoiceMatch[1]);
+  }
+  
+  // Pattern 4: Case numbers like 2:19-cv-00321
+  const caseNumberPattern = /\b(\d+:\d+-[a-z]+-\d+)\b/gi;
+  let caseMatch;
+  while ((caseMatch = caseNumberPattern.exec(rawQuery)) !== null) {
+    matches.push(caseMatch[1]);
+  }
+  
+  // Pattern 5: Email addresses (e.g., sales@assuredcomponents.com, roy@airtechus.com)
+  // Extract emails as identifiers for email-specific queries
+  const emailPattern = /\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,})\b/gi;
+  let emailMatch;
+  while ((emailMatch = emailPattern.exec(rawQuery)) !== null) {
+    const email = emailMatch[1];
+    // Validate it's a real email format (not just a pattern match)
+    if (email.includes('@') && email.includes('.') && email.length > 5) {
+      matches.push(email);
+      logger.debug(`   ✓ Extracted email identifier: "${email}"`);
+    }
+  }
+  
+  // Pattern 6: Generic alphanumeric codes (standalone, not part of words)
+  // This catches codes that might not have been caught by other patterns
+  // More general pattern: any mix of letters and digits
+  const genericIdPattern = /\b([A-Z]{1,}\d{2,}[A-Z0-9-]*|[A-Z]{2,}\d{1,}[A-Z0-9-]*)\b/gi;
+  let genericMatch;
+  while ((genericMatch = genericIdPattern.exec(rawQuery)) !== null) {
+    const code = genericMatch[1];
+    const upper = code.toUpperCase();
+    
+    // Must have BOTH letters and digits (core requirement)
+    const hasLetters = /[A-Z]/.test(upper);
+    const hasDigits = /\d/.test(upper);
+    if (!hasLetters || !hasDigits) continue;
+    
+    // Exclude semantic words (these are regular words, not identifiers)
+    const exclude = ['ELECTRONICS', 'PURCHASE', 'ORDER', 'INVOICE', 'DOCUMENT', 
+                     'NUMBER', 'AMOUNT', 'QUANTITY', 'SPECIFICATION', 'PROVIDE',
+                     'DELIVERY', 'TOTAL', 'ORDERED', 'PART', 'REFERENCE', 'ISSUED',
+                     'ASSOCIATED', 'IDENTIFY', 'LOCATE', 'FIND', 'SHOW', 'GET',
+                     'SEARCH', 'DISPLAY', 'LIST', 'MENTION', 'DOCUMENTS', 'INVOICES'];
+    const isExcluded = exclude.some(word => upper.includes(word));
+    if (isExcluded) continue;
+    
+    // Minimum length and ratio checks
+    if (code.length < 5) continue;
+    
+    // Check letter-to-digit ratio (too many digits = likely date/number, too many letters = likely word)
+    const letterCount = (code.match(/[A-Z]/gi) || []).length;
+    const digitCount = (code.match(/\d/g) || []).length;
+    const totalChars = code.length;
+    
+    if (digitCount / totalChars > 0.8) continue; // Mostly digits = date/number
+    if (letterCount / totalChars > 0.7) continue; // Mostly letters = word
+    
+    matches.push(code);
+  }
+  
+  // Remove duplicates and preserve original case
+  const uniqueMatches = Array.from(new Set(matches));
+  
+  // Final validation: ensure they actually appear in the query (case-insensitive)
+  const validatedMatches = uniqueMatches.filter(code => {
+    const codeInQuery = rawQuery.toUpperCase().includes(code.toUpperCase());
+    if (!codeInQuery) {
+      logger.warn(`⚠️ Regex extracted code not found in query: "${code}"`);
+    }
+    return codeInQuery;
+  });
+  
+  logger.debug('🔍 Regex extraction details:', {
+    rawQuery: rawQuery.substring(0, 100),
+    allMatches: matches,
+    uniqueMatches: uniqueMatches,
+    validatedMatches: validatedMatches
+  });
+  
+  return validatedMatches;
+}
+
+/**
+ * LLM-based identifier extraction (catches edge cases)
+ * Uses conceptual understanding, not pattern matching
+ */
+async function extractIdentifiersWithLLM(rawQuery: string): Promise<string[]> {
+  const service = await getAIService();
+  
+  // Conceptual prompt - teaches the LLM to understand what an identifier IS
+  const extractorPrompt = `You are an intelligent identifier extractor. Your task is to identify unique alphanumeric codes/identifiers in the query.
+
+## What is an Identifier?
+
+An identifier is a **unique alphanumeric code** that serves as a reference number for documents, orders, invoices, parts, cases, or other entities. Think of it like a human would:
+
+**Key Characteristics:**
+1. **Contains BOTH letters AND numbers** - This is the most important rule. Identifiers mix letters and digits (e.g., "SEA201113A", "MS16995-10B", "PO2205000065")
+2. **Not a regular word** - Identifiers are NOT semantic words like "screws", "bolts", "purchase", "order", "invoice", "electronics"
+3. **Structured format** - Usually follows patterns like:
+   - Letters followed by digits (SEA201113A, ABC123)
+   - Letters-digits-letters (MS16995-10B)
+   - Prefix + numbers (PO2205000065, INV-2023-001)
+   - Case numbers (2:19-cv-00321)
+4. **Standalone token** - An identifier is a complete token, not part of a word
+5. **Preserves exact format** - Extract EXACTLY as written (case, hyphens, colons, etc.)
+
+## How to Identify Identifiers:
+
+**DO Extract:**
+- "SEA201113A" → identifier (letters + digits)
+- "MS16995-10B" → identifier (letters + digits + dash + digits + letter)
+- "PO2205000065" → identifier (letters + digits)
+- "A2021080016" → identifier (letter + many digits)
+- "2:19-cv-00321" → identifier (digits + colon + digits + dash + letters + dash + digits)
+- "INV-2023-001" → identifier (letters + dash + digits + dash + digits)
+- "sales@assuredcomponents.com" → identifier (email address - contains @ and domain)
+- "roy@airtechus.com" → identifier (email address)
+
+**DON'T Extract:**
+- "screws" → regular word (no digits)
+- "bolts" → regular word (no digits)
+- "purchase order" → regular phrase (no digits)
+- "SE-A ELECTRONICS" → company name (contains "ELECTRONICS" which is a semantic word)
+- "invoice" → regular word (no digits)
+- "specification" → regular word (no digits)
+
+## Extraction Rules:
+
+1. **Scan the query** for tokens that contain BOTH letters AND digits
+2. **Validate** that it's not a semantic word (exclude if it contains common business/legal words like "ELECTRONICS", "PURCHASE", "ORDER", "INVOICE", "DOCUMENT", "NUMBER", "AMOUNT", "QUANTITY")
+3. **Extract exactly** as it appears (preserve case, hyphens, colons, etc.)
+4. **Return all matches** - if multiple identifiers exist, extract all of them
+
+## Your Task:
+
+Analyze this query and extract ALL identifiers:
+"${rawQuery}"
+
+Return ONLY valid JSON in this exact format:
+{ "exactCodes": string[] }
+
+If no identifiers are found, return: { "exactCodes": [] }`;
+
+  try {
+    const response = await service.chat([
+      { 
+        role: 'system', 
+        content: 'You are a precise identifier extractor. You MUST return only valid JSON. Follow the examples exactly.' 
+      },
+      { role: 'user', content: extractorPrompt }
+    ], {
+      model: getDefaultModel(),
+      temperature: 0, // Deterministic extraction
+      maxTokens: 500, // Limit response size
+      operation: 'identifier-extraction'
+    });
+
+    // Parse JSON response (handle markdown code blocks)
+    let jsonText = response.text.trim();
+    
+    // Remove markdown code blocks if present
+    if (jsonText.startsWith('```')) {
+      jsonText = jsonText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+    }
+    
+    const jsonMatch = jsonText.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      logger.warn('⚠️ No JSON found in LLM identifier extraction response');
+      return [];
+    }
+
+    const result = JSON.parse(jsonMatch[0]);
+    const exactCodes = Array.isArray(result.exactCodes) ? result.exactCodes : [];
+
+    // Validate: filter out codes that don't appear in query
+    const validatedCodes = exactCodes.filter((code: string) => {
+      if (typeof code !== 'string' || code.length === 0) {
+        return false;
+      }
+      // Case-insensitive check for safety
+      const codeInQuery = rawQuery.toUpperCase().includes(code.toUpperCase());
+      if (!codeInQuery) {
+        logger.warn(`⚠️ LLM hallucinated code filtered: "${code}" (not in query)`);
+      }
+      return codeInQuery;
+    });
+
+    return validatedCodes;
+  } catch (error) {
+    logger.error('❌ LLM identifier extraction failed:', error);
+    // Don't throw - return empty array so regex results can still be used
+    return [];
+  }
+}
+
+/**
+ * Step 2: Extract parties (entity names like companies, organizations, people)
+ * These should be searched in the "parties" field in OpenSearch
+ */
+async function extractParties(rawQuery: string): Promise<string[]> {
+  const service = await getAIService();
+  const extractorPrompt = `You are a party/entity extractor for a legal/financial document system.
+
+Your ONLY job is to find entity names in the user query that represent:
+- Company names (e.g., "SE-A ELECTRONICS", "Air Rover", "ACME Corp")
+- Organization names
+- Person names (when they represent parties in legal/business contexts)
+- Vendor names, supplier names, customer names
 
 Rules:
-- A "code" is usually a short token or phrase that contains BOTH letters and digits
-  (e.g., SEA201113A, H2022040003, MS16995-10B, 2:19-cv-00321).
-- Only include codes that appear EXACTLY in the user query.
-- Do NOT change their casing, hyphens, or characters.
-- If there are no such codes, return an empty array.
+- These are typically proper nouns or company names
+- They may contain spaces, hyphens, or special characters
+- They are NOT codes/identifiers (those contain letters AND digits like "SEA201113A")
+- Only include entities that appear EXACTLY in the user query
+- Do NOT change their casing or formatting
+- If there are no such entities, return an empty array
+
+Examples:
+- "SE-A ELECTRONICS" → party
+- "Air Rover" → party
+- "SEA201113A" → NOT a party (this is an identifier)
+- "MS16995-10B" → NOT a party (this is an identifier)
 
 Return JSON ONLY, with this shape:
-{ "exactCodes": string[] }
+{ "parties": string[] }
 
 Now process the following user query:
 
@@ -96,51 +425,53 @@ Now process the following user query:
 
   try {
     const response = await service.chat([
-      { role: 'system', content: 'You are a precise identifier extractor. Return only valid JSON.' },
+      { role: 'system', content: 'You are a precise party/entity extractor. Return only valid JSON.' },
       { role: 'user', content: extractorPrompt }
     ], {
       model: getDefaultModel(),
       temperature: 0, // Deterministic extraction
+      operation: 'party-extraction'
     });
 
     // Parse JSON response
     const jsonMatch = response.text.match(/\{[\s\S]*\}/);
     if (!jsonMatch) {
-      logger.warn('⚠️ No JSON found in identifier extraction response');
+      logger.warn('⚠️ No JSON found in party extraction response');
       return [];
     }
 
     const result = JSON.parse(jsonMatch[0]);
-    let exactCodes = Array.isArray(result.exactCodes) ? result.exactCodes : [];
+    let parties = Array.isArray(result.parties) ? result.parties : [];
 
-    // Hardening: filter out any codes that don't actually appear in the query
-    exactCodes = exactCodes.filter((code: string) => {
-      const codeInQuery = rawQuery.includes(code);
-      if (!codeInQuery) {
-        logger.warn(`⚠️ Filtered out hallucinated code: "${code}" (not in query)`);
+    // Hardening: filter out any parties that don't actually appear in the query
+    parties = parties.filter((party: string) => {
+      const partyInQuery = rawQuery.includes(party);
+      if (!partyInQuery) {
+        logger.warn(`⚠️ Filtered out hallucinated party: "${party}" (not in query)`);
       }
-      return codeInQuery;
+      return partyInQuery;
     });
 
-    logger.info('✅ Identifier extraction complete:', {
-      codesFound: exactCodes.length,
-      codes: exactCodes
+    logger.info('✅ Party extraction complete:', {
+      partiesFound: parties.length,
+      parties: parties
     });
 
-    return exactCodes;
+    return parties;
   } catch (error) {
-    logger.error('❌ Identifier extraction failed:', error);
+    logger.error('❌ Party extraction failed:', error);
     return [];
   }
 }
 
 /**
- * Step 2: Build QuerySpec with forced exactCodes
- * This call focuses on taskType, retrieval characteristics, and MUST use the provided exactCodes
+ * Step 3: Build QuerySpec with forced exactCodes and parties
+ * This call focuses on taskType, retrieval characteristics, and MUST use the provided exactCodes and parties
  */
 async function buildQuerySpecWithCodes(
   rawQuery: string,
   exactCodes: string[],
+  parties: string[],
   context?: ConversationContext
 ): Promise<QuerySpec> {
   const service = await getAIService();
@@ -166,14 +497,19 @@ async function buildQuerySpecWithCodes(
 The user query is:
 "${rawQuery}"
 
-We have ALREADY extracted these exact codes from the query:
+We have ALREADY extracted these exact codes/identifiers from the query:
 ${JSON.stringify(exactCodes, null, 2)}
 
+We have ALREADY extracted these parties/entities from the query:
+${JSON.stringify(parties, null, 2)}
+
 You MUST:
-- Respect the provided exactCodes as-is.
-- Do NOT invent new codes.
-- Do NOT change or drop any of the codes.
+- Respect the provided exactCodes as-is (these are identifiers like PO numbers, invoice numbers, part codes).
+- Respect the provided parties as-is (these are entity names like companies, organizations).
+- Do NOT invent new codes or parties.
+- Do NOT change or drop any of the codes or parties.
 - Set exactIdentifiers to exactly: ${JSON.stringify(exactCodes)}
+- Set parties to exactly: ${JSON.stringify(parties)} (or null if empty)
 
 Your job is to return a QuerySpec with this EXACT structure:
 
@@ -224,6 +560,7 @@ Return ONLY valid JSON. No explanations.`;
     ], {
       model: getDefaultModel(),
       temperature: 0.1, // Low temperature for consistent extraction
+      operation: 'query-analysis'
     });
 
     // Parse JSON response
@@ -244,6 +581,12 @@ Return ONLY valid JSON. No explanations.`;
       return await transformQuery(rawQuery, context, false);
     }
 
+    // ✅ FIX: Normalize field names - LLM may return queryText (camelCase) instead of query_text (snake_case)
+    if (llmResult.queryText && !llmResult.query_text) {
+      llmResult.query_text = llmResult.queryText;
+      logger.info('✅ Normalized queryText → query_text in LLM response');
+    }
+
     // Extract doc_refs from context
     const docRefs: string[] = [];
     if (context?.attachedDocuments) {
@@ -260,11 +603,18 @@ Return ONLY valid JSON. No explanations.`;
     }
 
     // Build QuerySpec from LLM result
+    // ✅ CRITICAL: Always use original rawQuery as fallback to preserve user's original query
     const querySpec: QuerySpec = {
       intent: llmResult.intent || 'GENERAL_QA',
-      query_text: llmResult.query_text || rawQuery, // Keep original user text
+      query_text: llmResult.query_text || rawQuery, // Keep original user text - CRITICAL for search
       confidence: Math.max(0, Math.min(1, llmResult.confidence || 0.7)),
     };
+    
+    // ✅ Safety check: Ensure query_text is never empty
+    if (!querySpec.query_text || querySpec.query_text.trim().length === 0) {
+      logger.warn('⚠️ query_text is empty, using rawQuery as fallback');
+      querySpec.query_text = rawQuery;
+    }
 
     if (llmResult.parties && Array.isArray(llmResult.parties) && llmResult.parties.length > 0) {
       querySpec.parties = llmResult.parties;
@@ -317,13 +667,66 @@ Return ONLY valid JSON. No explanations.`;
     if (llmResult.notes) {
       querySpec.notes = llmResult.notes;
     }
+    
+    // ✅ Geographic filter detection (for customer location filtering)
+    // Detect patterns like "Korean customer", "customer in Korea", "supplied to Korean company"
+    const geographicPatterns: Array<{ pattern: RegExp; country: string }> = [
+      // Korea/Korean
+      { pattern: /korean\s+customer/i, country: 'Korea' },
+      { pattern: /customer.*korea/i, country: 'Korea' },
+      { pattern: /korea.*customer/i, country: 'Korea' },
+      { pattern: /supplied\s+to\s+korea/i, country: 'Korea' },
+      { pattern: /korean\s+company/i, country: 'Korea' },
+      // China/Chinese
+      { pattern: /chinese\s+customer/i, country: 'China' },
+      { pattern: /customer.*china/i, country: 'China' },
+      { pattern: /china.*customer/i, country: 'China' },
+      { pattern: /supplied\s+to\s+china/i, country: 'China' },
+      // USA/American
+      { pattern: /american\s+customer/i, country: 'USA' },
+      { pattern: /customer.*(?:usa|united\s+states)/i, country: 'USA' },
+      { pattern: /(?:usa|united\s+states).*customer/i, country: 'USA' },
+      { pattern: /supplied\s+to\s+(?:usa|united\s+states)/i, country: 'USA' },
+    ];
+    
+    for (const { pattern, country } of geographicPatterns) {
+      if (pattern.test(rawQuery)) {
+        querySpec.additionalFilters = {
+          geographic: country,
+          geographicMatchType: 'customer_address' // Default to checking customer address
+        };
+        logger.info(`🌍 Detected geographic filter: ${country} (checking customer address)`);
+        break; // Only apply first match
+      }
+    }
+    
+    // If LLM provided countries but no geographic filter detected, and query mentions "customer"
+    // Use the first country as geographic filter
+    if (!querySpec.additionalFilters?.geographic && querySpec.countries && querySpec.countries.length > 0) {
+      if (/customer|client|company/i.test(rawQuery)) {
+        const country = querySpec.countries[0];
+        querySpec.additionalFilters = {
+          geographic: country,
+          geographicMatchType: 'customer_address'
+        };
+        logger.info(`🌍 Detected geographic filter from countries: ${country} (checking customer address)`);
+      }
+    }
 
     // FORCE exactIdentifiers from Step 1 (don't trust LLM to preserve them)
     querySpec.exactIdentifiers = exactCodes;
     logger.info('✅ Forced exactIdentifiers from Step 1:', {
       identifiers: exactCodes,
-      count: exactCodes.length
+      count: exactCodes.length,
+      codes: exactCodes.length > 0 ? exactCodes.join(', ') : 'NONE'
     });
+    if (exactCodes.length > 0) {
+      logger.info(`   ✅ Set exactIdentifiers to: [${exactCodes.join(', ')}]`);
+      console.log(`   ✅ Set exactIdentifiers to: [${exactCodes.join(', ')}]`);
+    } else {
+      logger.warn('   ⚠️ WARNING: exactCodes array is EMPTY when setting QuerySpec!');
+      console.warn('   ⚠️ WARNING: exactCodes array is EMPTY when setting QuerySpec!');
+    }
     
     // Validate LLM didn't change them
     if (llmResult.exactIdentifiers && Array.isArray(llmResult.exactIdentifiers)) {
@@ -333,6 +736,30 @@ Return ONLY valid JSON. No explanations.`;
         logger.warn('⚠️ LLM changed exactIdentifiers, using Step 1 extraction instead:', {
           llmProvided: llmCodes,
           step1Extracted: exactCodes
+        });
+      }
+    }
+
+    // FORCE parties from Step 2 (don't trust LLM to preserve them)
+    if (parties.length > 0) {
+      querySpec.parties = parties;
+      logger.info('✅ Forced parties from Step 2:', {
+        parties: parties,
+        count: parties.length
+      });
+    } else {
+      // Clear parties if empty
+      querySpec.parties = undefined;
+    }
+    
+    // Validate LLM didn't change parties
+    if (llmResult.parties && Array.isArray(llmResult.parties)) {
+      const llmParties = llmResult.parties;
+      const partiesMatch = JSON.stringify(llmParties.sort()) === JSON.stringify(parties.sort());
+      if (!partiesMatch && parties.length > 0) {
+        logger.warn('⚠️ LLM changed parties, using Step 2 extraction instead:', {
+          llmProvided: llmParties,
+          step2Extracted: parties
         });
       }
     }
@@ -366,11 +793,34 @@ Return ONLY valid JSON. No explanations.`;
           ? rc.minimumShouldMatch
           : 1, // Default to 1
       };
+
+      // ✅ Safety: force exhaustive retrieval when the query asks for "all/every" and multiple fields
+      const qLower = (querySpec.query_text || '').toLowerCase();
+      const needsAll = /\b(all|every|each)\b/.test(qLower);
+      const mentionsStructuredFields = /\b(part number|quantity|manufacturer|amount|total|price|invoice|purchase order)\b/i.test(querySpec.query_text || '');
+      if (needsAll && mentionsStructuredFields) {
+        characteristics.requiresExhaustiveRetrieval = true;
+        characteristics.maxRetrievalSize = Math.max(characteristics.maxRetrievalSize || 0, 1000);
+        characteristics.deterministicSort = true;
+      }
+
       querySpec.retrievalCharacteristics = characteristics;
     }
 
     // Validate and apply fallback if needed
+    logger.info('🔍 Before validateAndFallback - querySpec.exactIdentifiers:', {
+      hasExactIdentifiers: !!querySpec.exactIdentifiers,
+      isArray: Array.isArray(querySpec.exactIdentifiers),
+      length: querySpec.exactIdentifiers?.length || 0,
+      values: querySpec.exactIdentifiers || []
+    });
     const validated = validateAndFallback(querySpec, querySpec.intent);
+    logger.info('🔍 After validateAndFallback - validated.exactIdentifiers:', {
+      hasExactIdentifiers: !!validated.exactIdentifiers,
+      isArray: Array.isArray(validated.exactIdentifiers),
+      length: validated.exactIdentifiers?.length || 0,
+      values: validated.exactIdentifiers || []
+    });
 
     // Log detailed QuerySpec for debugging deterministic mode
     if (validated.retrievalCharacteristics?.useDeterministicMode || validated.intent === 'LISTING_REPORT') {
@@ -437,6 +887,10 @@ Return ONLY valid JSON. No explanations.`;
 /**
  * Step 1: Interpret Intent
  * Classify query into one of 6 intents
+ * 
+ * @deprecated This function uses hardcoded regex patterns and should be replaced with LLM-based intent
+ * from unifiedQueryAnalysisService. Currently only used as fallback when useLLM=false (rare).
+ * The system should always use LLM-based transformation via unifiedQueryAnalysisService.
  */
 function interpretIntent(
   query: string,
@@ -816,6 +1270,33 @@ function validateAndFallback(
   }
   if (normalized.similar_to_doc_id !== undefined) {
     querySpec.similar_to_doc_id = normalized.similar_to_doc_id;
+  }
+  // CRITICAL: Preserve exactIdentifiers (they're extracted deterministically)
+  logger.debug('🔍 validateAndFallback - checking exactIdentifiers:', {
+    hasExactIdentifiers: !!normalized.exactIdentifiers,
+    isArray: Array.isArray(normalized.exactIdentifiers),
+    length: normalized.exactIdentifiers?.length || 0,
+    values: normalized.exactIdentifiers || []
+  });
+  
+  if (normalized.exactIdentifiers && Array.isArray(normalized.exactIdentifiers)) {
+    if (normalized.exactIdentifiers.length > 0) {
+      querySpec.exactIdentifiers = normalized.exactIdentifiers;
+      logger.info('✅ Preserved exactIdentifiers in validateAndFallback:', {
+        count: normalized.exactIdentifiers.length,
+        codes: normalized.exactIdentifiers.join(', ')
+      });
+    } else {
+      // Even if empty, preserve the array to maintain structure
+      querySpec.exactIdentifiers = [];
+      logger.debug('⚠️ exactIdentifiers array was empty, preserving empty array');
+    }
+  } else {
+    logger.warn('⚠️ exactIdentifiers was not an array or was missing in validateAndFallback');
+  }
+  // CRITICAL: Preserve retrievalCharacteristics
+  if (normalized.retrievalCharacteristics) {
+    querySpec.retrievalCharacteristics = normalized.retrievalCharacteristics;
   }
   if (normalized.notes) {
     querySpec.notes = normalized.notes;

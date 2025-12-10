@@ -3,6 +3,8 @@
  * 
  * Maintains persistent chat memory/context for intelligent query routing
  * and context-aware responses.
+ * 
+ * Uses Redis as primary storage for fast access, with DB as persistence layer.
  */
 
 import { AppDataSource } from '../Database/config/database';
@@ -10,28 +12,33 @@ import { ChatMemory } from '../Database/models/ChatMemory';
 import { ChatSession } from '../Database/models/ChatSession';
 import { MemoryContext } from '../types/ragTypes';
 import logger from '../utils/logger';
+import * as redisMemoryService from './redisMemoryService';
 
 /**
  * Get or create memory for a chat session
+ * Uses Redis as primary, falls back to DB
  */
 export async function getOrCreateMemory(sessionId: string): Promise<ChatMemory> {
+  // Use Redis memory service if available
+  if (redisMemoryService.redisAvailable) {
+    return await redisMemoryService.getOrCreateMemory(sessionId);
+  }
+  
+  // Fallback to DB
   const memoryRepo = AppDataSource.getRepository(ChatMemory);
   const sessionRepo = AppDataSource.getRepository(ChatSession);
 
-  // Check if memory exists
   let memory = await memoryRepo.findOne({
     where: { sessionId },
     relations: ['session']
   });
 
   if (!memory) {
-    // Verify session exists
     const session = await sessionRepo.findOne({ where: { id: sessionId } });
     if (!session) {
       throw new Error(`Session ${sessionId} not found`);
     }
 
-    // Create new memory
     memory = memoryRepo.create({
       session,
       sessionId,
@@ -48,6 +55,7 @@ export async function getOrCreateMemory(sessionId: string): Promise<ChatMemory> 
 
 /**
  * Add document to memory
+ * Uses Redis as primary
  */
 export async function addDocumentToMemory(
   sessionId: string,
@@ -58,10 +66,23 @@ export async function addDocumentToMemory(
   queryContext: string,
   metadata?: Record<string, any>
 ): Promise<void> {
+  // Use Redis memory service if available
+  if (redisMemoryService.redisAvailable) {
+    return await redisMemoryService.addDocumentToMemory(
+      sessionId,
+      docId,
+      docName,
+      summary,
+      keyFacts,
+      queryContext,
+      metadata
+    );
+  }
+  
+  // Fallback to DB
   const memoryRepo = AppDataSource.getRepository(ChatMemory);
   const memory = await getOrCreateMemory(sessionId);
 
-  // Check if document already exists
   const existingDocIndex = memory.documents?.findIndex(doc => doc.docId === docId) ?? -1;
 
   const documentEntry = {
@@ -75,10 +96,8 @@ export async function addDocumentToMemory(
   };
 
   if (existingDocIndex >= 0 && memory.documents) {
-    // Update existing document
     memory.documents[existingDocIndex] = documentEntry;
   } else {
-    // Add new document
     if (!memory.documents) {
       memory.documents = [];
     }
@@ -121,7 +140,12 @@ export async function getRelevantMemory(
     }
   }
 
-  // Basic retrieval (no scoring)
+  // Use Redis memory service if available
+  if (redisMemoryService.redisAvailable) {
+    return await redisMemoryService.getRelevantMemory(sessionId, query);
+  }
+  
+  // Fallback to DB - Basic retrieval (no scoring)
   const memory = await getOrCreateMemory(sessionId);
 
   if (!memory.documents || memory.documents.length === 0) {
@@ -145,11 +169,18 @@ export async function getRelevantMemory(
 
 /**
  * Update conversation summary
+ * Uses Redis as primary
  */
 export async function updateConversationSummary(
   sessionId: string,
   summary: string
 ): Promise<void> {
+  // Use Redis memory service if available
+  if (redisMemoryService.redisAvailable) {
+    return await redisMemoryService.updateConversationSummary(sessionId, summary);
+  }
+  
+  // Fallback to DB
   const memoryRepo = AppDataSource.getRepository(ChatMemory);
   const memory = await getOrCreateMemory(sessionId);
 
@@ -161,6 +192,7 @@ export async function updateConversationSummary(
 
 /**
  * Add query-response pair to history
+ * Uses Redis as primary
  */
 export async function addToQueryHistory(
   sessionId: string,
@@ -182,6 +214,20 @@ export async function addToQueryHistory(
     page_number?: number;
   }>
 ): Promise<void> {
+  // Use Redis memory service if available
+  if (redisMemoryService.redisAvailable) {
+    return await redisMemoryService.addToQueryHistory(
+      sessionId,
+      query,
+      response,
+      usedRAG,
+      documentIds,
+      documentsUsed,
+      sources
+    );
+  }
+  
+  // Fallback to DB
   const memoryRepo = AppDataSource.getRepository(ChatMemory);
   const memory = await getOrCreateMemory(sessionId);
 
@@ -189,7 +235,6 @@ export async function addToQueryHistory(
     memory.queryHistory = [];
   }
 
-  // Keep only last 50 queries
   if (memory.queryHistory.length >= 50) {
     memory.queryHistory = memory.queryHistory.slice(-49);
   }
@@ -216,6 +261,7 @@ export async function addToQueryHistory(
 
 /**
  * Get documents from memory by IDs
+ * Uses Redis as primary
  */
 export async function getDocumentsFromMemory(
   sessionId: string,
@@ -229,6 +275,12 @@ export async function getDocumentsFromMemory(
   queryContext: string;
   metadata?: Record<string, any>;
 }>> {
+  // Use Redis memory service if available
+  if (redisMemoryService.redisAvailable) {
+    return await redisMemoryService.getDocumentsFromMemory(sessionId, docIds);
+  }
+  
+  // Fallback to DB
   const memory = await getOrCreateMemory(sessionId);
 
   if (!memory.documents) {

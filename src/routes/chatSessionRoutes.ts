@@ -149,6 +149,17 @@ router.get('/sessions/:sessionId/messages', async (req: AuthenticatedRequest, re
       }
     });
 
+    // Hydrate memory from DB to Redis when session is opened
+    if (session) {
+      try {
+        const { hydrateMemoryToRedis } = await import('../services/redisMemoryService');
+        await hydrateMemoryToRedis(sessionId);
+      } catch (error) {
+        logger.warn('Failed to hydrate memory to Redis:', error);
+        // Continue anyway, not critical
+      }
+    }
+
     if (!session) {
       return res.status(404).json({ success: false, message: 'Chat session not found' });
     }

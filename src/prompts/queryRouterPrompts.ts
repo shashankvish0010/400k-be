@@ -39,11 +39,11 @@ Analyze the user query semantically and determine:
 - User is refining or modifying a previous query
 
 ### Needs Web Search if:
-- User is asking for general legal knowledge not in documents
-- User is asking for current events, news, or external information
-- User is asking for definitions or explanations of legal/business concepts without document context
-- User is asking "what is X?" or "explain Y" as general knowledge questions
-- User needs information that requires external sources
+- ⚠️ CRITICAL: Web search is DISABLED for automatic routing
+- Web search will ONLY be used if explicitly requested via API parameter (searchMode='web')
+- DO NOT set needsWebSearch: true in routing decisions
+- All queries should route to RAG (document search) or memory instead
+- Even general knowledge questions should attempt RAG first
 
 ### Can Answer from Memory if:
 - User is referencing previous conversation (understand contextually)

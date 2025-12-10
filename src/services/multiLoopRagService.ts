@@ -384,9 +384,17 @@ async function performLoop2RelatedSearch(
   // Use Loop 1 metadata to find related documents
   if (loop1Metadata) {
     if (loop1Metadata.parties && loop1Metadata.parties.length > 0) {
+      // Limit parties to prevent clause overflow (terms query has limits too)
+      const maxParties = Math.min(loop1Metadata.parties.length, 1000);
+      const parties = loop1Metadata.parties.slice(0, maxParties);
+      
+      if (loop1Metadata.parties.length > maxParties) {
+        logger.warn(`⚠️ Too many parties from Loop 1 (${loop1Metadata.parties.length}), limiting to ${maxParties} to prevent clause overflow`);
+      }
+      
       // Find documents with same parties (related documents)
       filters.push({
-        terms: { parties: loop1Metadata.parties }
+        terms: { parties: parties }
       });
     }
     if (loop1Metadata.jurisdictions && loop1Metadata.jurisdictions.length > 0) {
@@ -395,12 +403,21 @@ async function performLoop2RelatedSearch(
       });
     }
     if (loop1Metadata.topics && loop1Metadata.topics.length > 0) {
+      // Limit topics to prevent clause overflow
+      const maxTopics = Math.min(loop1Metadata.topics.length, 500);
+      const topics = loop1Metadata.topics.slice(0, maxTopics);
+      
+      if (loop1Metadata.topics.length > maxTopics) {
+        logger.warn(`⚠️ Too many topics (${loop1Metadata.topics.length}), limiting to ${maxTopics} to prevent clause overflow`);
+      }
+      
       // Use should clause for topics (less strict - find documents with any of these topics)
       filters.push({
         bool: {
-          should: loop1Metadata.topics.map(topic => ({
+          should: topics.map(topic => ({
             match: { topics: topic }
-          }))
+          })),
+          minimum_should_match: 1
         }
       });
     }
@@ -410,12 +427,21 @@ async function performLoop2RelatedSearch(
     // For related matches, we can relax some filters
     // Still filter by topics if specified
     if (options.querySpec.topics && options.querySpec.topics.length > 0 && !loop1Metadata?.topics) {
+      // Limit topics to prevent clause overflow
+      const maxTopics = Math.min(options.querySpec.topics.length, 500);
+      const topics = options.querySpec.topics.slice(0, maxTopics);
+      
+      if (options.querySpec.topics.length > maxTopics) {
+        logger.warn(`⚠️ Too many topics (${options.querySpec.topics.length}), limiting to ${maxTopics} to prevent clause overflow`);
+      }
+      
       // Use should clause for topics (less strict)
       filters.push({
         bool: {
-          should: options.querySpec.topics.map(topic => ({
+          should: topics.map(topic => ({
             match: { topics: topic }
-          }))
+          })),
+          minimum_should_match: 1
         }
       });
     }

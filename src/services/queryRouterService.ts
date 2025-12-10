@@ -177,6 +177,14 @@ export async function routeQuery(
       };
     }
 
+    // ✅ FIX: Safety override - web search is disabled for automatic routing
+    if (routingDecision.needsWebSearch) {
+      logger.warn('⚠️ LLM incorrectly returned needsWebSearch: true. Web search is disabled for automatic routing. Overriding to false.');
+      routingDecision.needsWebSearch = false;
+      routingDecision.needsExternalRAG = true; // Route to RAG instead
+      routingDecision.reasoning = `Web search disabled. ${routingDecision.reasoning}`;
+    }
+    
     // ✅ FIX: Safety override - if memory is empty, force useMemory to false
     if (!hasValidMemory(memoryContext) && routingDecision.useMemory) {
       logger.warn('⚠️ LLM incorrectly returned useMemory: true when memory is empty. Overriding to false.');

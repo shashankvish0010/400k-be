@@ -9,26 +9,31 @@ import { AIClientType } from '../types/aiClient';
 import { AIProviderAdapter } from '../services/aiService';
 import { createGPTAdapter } from './adapters/gptAdapter';
 import { createGeminiAdapter } from './adapters/geminiAdapter';
+import { createClaudeAdapter } from './adapters/claudeAdapter';
 import logger from '../utils/logger';
+import { resetKeyPool } from '../utils/geminiKeyPool';
 
 // Singleton instances for performance optimization
 let gptClientInstance: AIProviderAdapter | null = null;
 let geminiClientInstance: AIProviderAdapter | null = null;
+let claudeClientInstance: AIProviderAdapter | null = null;
 
 /**
  * Get the AI client type from environment variable
- * Defaults to 'gpt' if not set for backward compatibility
+ * Defaults to 'claude' if not set (Claude 4.5 Sonnet is the default)
  */
 function getClientType(): AIClientType {
-  const aiType = (process.env.AI_TYPE || 'gpt').toLowerCase();
+  const aiType = (process.env.AI_TYPE || 'claude').toLowerCase();
   
-  if (aiType === 'gemini') {
+  if (aiType === 'claude') {
+    return 'claude';
+  } else if (aiType === 'gemini') {
     return 'gemini';
   } else if (aiType === 'gpt') {
     return 'gpt';
   } else {
-    logger.warn(`⚠️ Invalid AI_TYPE "${aiType}", defaulting to "gpt"`);
-    return 'gpt';
+    logger.warn(`⚠️ Invalid AI_TYPE "${aiType}", defaulting to "claude"`);
+    return 'claude';
   }
 }
 
@@ -37,15 +42,23 @@ function getClientType(): AIClientType {
  * Uses singleton pattern for performance optimization
  * 
  * @param type - Optional client type to force. If provided, uses this type instead of AI_TYPE env var.
- *               If not provided, uses AI_TYPE env var (defaults to 'gpt').
- * @returns AIProviderAdapter instance (GPT or Gemini)
+ *               If not provided, uses AI_TYPE env var (defaults to 'claude').
+ * @returns AIProviderAdapter instance (GPT, Gemini, or Claude)
  */
 export function getAiClient(type?: AIClientType): AIProviderAdapter {
   // If type is provided, use it; otherwise use environment variable
   const clientType = type || getClientType();
   
   try {
-    if (clientType === 'gemini') {
+    if (clientType === 'claude') {
+      // Return singleton Claude client instance
+      if (!claudeClientInstance) {
+        logger.info('🔧 Initializing Claude client...');
+        claudeClientInstance = createClaudeAdapter();
+        logger.info('✅ Claude client initialized');
+      }
+      return claudeClientInstance;
+    } else if (clientType === 'gemini') {
       // Return singleton Gemini client instance
       if (!geminiClientInstance) {
         logger.info('🔧 Initializing Gemini client...');
@@ -54,7 +67,7 @@ export function getAiClient(type?: AIClientType): AIProviderAdapter {
       }
       return geminiClientInstance;
     } else {
-      // Return singleton GPT client instance (default)
+      // Return singleton GPT client instance
       if (!gptClientInstance) {
         logger.info('🔧 Initializing GPT client...');
         gptClientInstance = createGPTAdapter();
@@ -64,8 +77,14 @@ export function getAiClient(type?: AIClientType): AIProviderAdapter {
     }
   } catch (error: any) {
     logger.error(`❌ Failed to initialize ${clientType} client:`, error);
-    // Fallback to GPT if Gemini fails
-    if (clientType === 'gemini') {
+    // Fallback chain: Claude → GPT → error
+    if (clientType === 'claude') {
+      logger.warn('⚠️ Falling back to GPT client due to Claude initialization failure');
+      if (!gptClientInstance) {
+        gptClientInstance = createGPTAdapter();
+      }
+      return gptClientInstance;
+    } else if (clientType === 'gemini') {
       logger.warn('⚠️ Falling back to GPT client due to Gemini initialization failure');
       if (!gptClientInstance) {
         gptClientInstance = createGPTAdapter();
@@ -82,6 +101,8 @@ export function getAiClient(type?: AIClientType): AIProviderAdapter {
 export function resetClients(): void {
   gptClientInstance = null;
   geminiClientInstance = null;
+  claudeClientInstance = null;
+  resetKeyPool(); // Also reset Gemini key pool
   logger.info('🔄 AI client instances reset');
 }
 

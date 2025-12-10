@@ -13,7 +13,21 @@ import logger from '../utils/logger';
  */
 export interface MergeOptions {
   preserveStrategyMetadata?: boolean; // Keep track of which strategy found each chunk
-  deduplicationKey?: 'chunk_id' | 'doc_id' | 'both'; // How to deduplicate
+  deduplicationKey?: 'chunk_id' | 'doc_id' | 'both' | '_id'; // How to deduplicate
+  mandatory?: boolean; // Always merge, even for single result (default: true in clean architecture)
+}
+
+/**
+ * Deduplicate by document ID (document-level deduplication)
+ * Keeps the best chunk per document
+ */
+export function deduplicateByDocumentId(
+  chunks: SearchResult[]
+): {
+  uniqueChunks: SearchResult[];
+  duplicatesRemoved: number;
+} {
+  return deduplicateChunks(chunks, 'doc_id');
 }
 
 /**
@@ -24,7 +38,8 @@ export function mergeRetrievalResults(
   options: MergeOptions = {}
 ): MergedRetrievalResult {
   const startTime = Date.now();
-  const { preserveStrategyMetadata = true, deduplicationKey = 'chunk_id' } = options;
+  const { preserveStrategyMetadata = true } = options;
+  // Note: deduplicationKey option is no longer used - Set-based merge uses _id priority automatically
 
   logger.info('🔄 Starting context merge:', {
     resultCount: results.length,
@@ -50,8 +65,50 @@ export function mergeRetrievalResults(
     allChunks.push(...result.chunks);
   }
 
-  // Deduplicate chunks
-  const { uniqueChunks, duplicatesRemoved } = deduplicateChunks(allChunks, deduplicationKey);
+  // Simple Set-based merge: Automatically handle duplicates using unique keys
+  // Uses Set to track seen keys - if key exists, chunk is duplicate and skipped
+  // Unique key priority: _id (OpenSearch doc ID) > chunk_id > composite(doc_id + text snippet)
+  const seenKeys = new Set<string>();
+  const uniqueChunks: SearchResult[] = [];
+  let duplicatesRemoved = 0;
+  
+  // ✅ Track duplicates by key type for detailed logging
+  let duplicatesById = 0;
+  let duplicatesByChunkId = 0;
+  let duplicatesByComposite = 0;
+
+  for (const chunk of allChunks) {
+    // Generate unique key for this chunk
+    // Priority: _id (most reliable) > chunk_id > composite key
+    let keyType: '_id' | 'chunk_id' | 'composite' = 'composite';
+    let uniqueKey: string;
+    
+    if (chunk._id) {
+      uniqueKey = chunk._id;
+      keyType = '_id';
+    } else if (chunk.chunk_id) {
+      uniqueKey = chunk.chunk_id;
+      keyType = 'chunk_id';
+    } else {
+      uniqueKey = `${chunk.doc_id || 'unknown'}_${chunk.text?.substring(0, 50) || 'empty'}`;
+      keyType = 'composite';
+    }
+    
+    // Set automatically prevents duplicates - if key exists, skip
+    if (!seenKeys.has(uniqueKey)) {
+      seenKeys.add(uniqueKey);
+      uniqueChunks.push(chunk);
+    } else {
+      duplicatesRemoved++;
+      // Track which key type was used for this duplicate
+      if (keyType === '_id') duplicatesById++;
+      else if (keyType === 'chunk_id') duplicatesByChunkId++;
+      else duplicatesByComposite++;
+    }
+  }
+
+  // OLD DEDUPLICATION LOGIC (COMMENTED OUT)
+  // const { uniqueChunks, duplicatesRemoved } = deduplicateChunks(allChunks, deduplicationKey);
 
   // Build document summary from merged chunks
   const documents = buildDocumentSummary(uniqueChunks);
@@ -65,8 +122,14 @@ export function mergeRetrievalResults(
     chunksBefore: allChunks.length,
     chunksAfter: uniqueChunks.length,
     duplicatesRemoved,
+    duplicatesByKeyType: {
+      byId: duplicatesById,
+      byChunkId: duplicatesByChunkId,
+      byComposite: duplicatesByComposite
+    },
     uniqueDocuments: documents.length,
-    mergeTime
+    mergeTime,
+    deduplicationMethod: 'Set-based (priority: _id > chunk_id > composite)'
   });
 
   // Use the first result as base (usually primary strategy)
@@ -99,7 +162,7 @@ export function mergeRetrievalResults(
  */
 export function deduplicateChunks(
   chunks: SearchResult[],
-  key: 'chunk_id' | 'doc_id' | 'both' = 'chunk_id'
+  key: 'chunk_id' | 'doc_id' | 'both' | '_id' = 'chunk_id'
 ): {
   uniqueChunks: SearchResult[];
   duplicatesRemoved: number;
@@ -114,6 +177,9 @@ export function deduplicateChunks(
       mapKey = chunk.chunk_id || '';
     } else if (key === 'doc_id') {
       mapKey = chunk.doc_id || '';
+    } else if (key === '_id') {
+      // Use OpenSearch document ID (_id) as primary key; fallback to chunk_id if missing
+      mapKey = chunk._id || chunk.chunk_id || '';
     } else {
       // 'both' - use combination of chunk_id and doc_id
       mapKey = `${chunk.chunk_id || ''}_${chunk.doc_id || ''}`;

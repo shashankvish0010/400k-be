@@ -88,14 +88,32 @@ export function createGPTAdapter(): AIProviderAdapter {
       });
       
       const choice = json.choices?.[0];
-      const responseText = choice?.message?.content ?? '';
+      let responseText = choice?.message?.content ?? '';
       
-      if (!responseText) {
+      if (!responseText || responseText.trim().length === 0) {
         logger.warn('⚠️ Empty response from OpenAI API:', {
           model: json.model,
           choice: choice,
+          hasChoices: json.choices?.length > 0,
+          finishReason: choice?.finish_reason,
+          usage: json.usage,
+          messageCount: messages.length,
+          lastMessagePreview: messages[messages.length - 1]?.content?.substring(0, 200),
           fullResponse: json
         });
+        
+        // Log potential causes
+        if (choice?.finish_reason === 'length') {
+          logger.warn('⚠️ Response truncated due to max_tokens limit');
+        } else if (choice?.finish_reason === 'content_filter') {
+          logger.warn('⚠️ Response filtered by content filter');
+        } else if (choice?.finish_reason === 'stop') {
+          logger.warn('⚠️ Response stopped early (unusual for empty response)');
+        }
+        
+        // Return a minimal response to prevent downstream errors
+        // The caller should handle retries if needed
+        responseText = '[Empty response from API]';
       }
       
       return {

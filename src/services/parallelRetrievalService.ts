@@ -8,6 +8,12 @@
 import { RetrievalResult, ParallelRetrievalResult } from '../types/retrievalStrategies';
 import { QuerySpec } from '../types/queryTransformation';
 import { TaskPlan } from '../types/taskPlanning';
+import { FEATURE_FLAGS } from '../config/featureFlags';
+import { extractDirectQuestion, generateSubQuestions, extractDirectQuestionAndSubQuestions, aceRetrieve } from './aceStrategyService';
+import { contextualRetrieve } from './contextualRetrievalService';
+import { multiQueryRetrieve } from './multiQueryRagService';
+import { recursiveRetrieve } from './recursiveRagService';
+import { isRelationshipQuery } from '../utils/queryTypeDetection';
 import logger from '../utils/logger';
 
 /**
@@ -34,6 +40,15 @@ export async function executeParallelRetrieval(
   const startTime = Date.now();
   const { query, primaryStrategy, skipACE = false } = options;
 
+  // ✅ SAFETY CHECK: Ensure query is not empty
+  if (!query || query.trim().length === 0) {
+    logger.error('❌ CRITICAL: query parameter is empty in executeParallelRetrieval!', {
+      query: query,
+      querySpecQueryText: options.querySpec?.query_text?.substring(0, 100) || 'MISSING'
+    });
+    throw new Error('Query parameter is required for parallel retrieval');
+  }
+
   logger.info('🔄 Starting parallel retrieval:', {
     query: query.substring(0, 100) + (query.length > 100 ? '...' : ''),
     primaryStrategy,
@@ -47,9 +62,23 @@ export async function executeParallelRetrieval(
 
   if (!skipACE) {
     try {
-      const { extractDirectQuestion, generateSubQuestions } = await import('./aceStrategyService');
-      aceDirectQuestion = await extractDirectQuestion(query);
-      aceSubQuestions = await generateSubQuestions(query, aceDirectQuestion.directQuestion);
+      // Use combined extraction if feature flag enabled
+      if (FEATURE_FLAGS.ENABLE_COMBINED_ACE_EXTRACTION) {
+        try {
+          const combined = await extractDirectQuestionAndSubQuestions(query);
+          aceDirectQuestion = { directQuestion: combined.directQuestion };
+          aceSubQuestions = { subQuestions: combined.subQuestions };
+        } catch (error) {
+          logger.warn('⚠️ Combined ACE extraction failed, falling back to separate calls:', error);
+          // Fallback to separate calls
+          aceDirectQuestion = await extractDirectQuestion(query);
+          aceSubQuestions = await generateSubQuestions(query, aceDirectQuestion.directQuestion);
+        }
+      } else {
+        // Use separate calls (existing behavior)
+        aceDirectQuestion = await extractDirectQuestion(query);
+        aceSubQuestions = await generateSubQuestions(query, aceDirectQuestion.directQuestion);
+      }
     } catch (error) {
       logger.warn('⚠️ Failed to prepare ACE strategy, will skip:', error);
     }
@@ -138,9 +167,7 @@ async function executePrimaryStrategy(
 
   switch (primaryStrategy) {
     case 'contextual': {
-      const { contextualRetrieve } = await import('./contextualRetrievalService');
-      const { isRelationshipQuery: isRelationshipQueryForRetrieval } = await import('../utils/queryTypeDetection');
-      const isRelationship = querySpec ? isRelationshipQueryForRetrieval(query, querySpec) : false;
+      const isRelationship = querySpec ? isRelationshipQuery(query, querySpec) : false;
       
       return await contextualRetrieve({
         query,
@@ -160,21 +187,51 @@ async function executePrimaryStrategy(
     }
 
     case 'multi-query': {
-      const { multiQueryRetrieve } = await import('./multiQueryRagService');
+      // ✅ FIX: Skip multi-query for queries with many filters to avoid "too_many_nested_clauses"
+      // If query already has party + date range + doc types, multi-query variations are redundant
+      // and create exponentially more clauses
+      const hasParties = querySpec?.parties && querySpec.parties.length > 0;
+      const hasDateRange = querySpec?.date_range !== null && querySpec?.date_range !== undefined;
+      const hasDocTypes = querySpec?.filters?.doc_types && querySpec.filters.doc_types.length > 0;
+      const hasMultipleFilters = [hasParties, hasDateRange, hasDocTypes].filter(Boolean).length >= 2;
+
+      if (hasMultipleFilters) {
+        logger.warn('⚠️ Skipping multi-query retrieval due to complex filters (avoiding OpenSearch nested clause limit)', {
+          hasParties,
+          hasDateRange,
+          hasDocTypes,
+          filterCount: [hasParties, hasDateRange, hasDocTypes].filter(Boolean).length
+        });
+        logger.info('🔄 Falling back to contextual retrieval for complex query');
+        
+        // Fallback to contextual retrieval (simpler, no query variations)
+        return await contextualRetrieve({
+          query,
+          querySpec,
+          taskPlan,
+          strategy: 'contextual',
+          maxResults: Math.max(maxResults || 50, 100),
+          rerank: true,
+          tenantId,
+          docId,
+          minScore
+        });
+      }
+
       return await multiQueryRetrieve(query, {
         query,
         taskPlan,
-        numVariations: 3,
+        numVariations: 2,  // ✅ FIX: Reduced from 3 to 2 to avoid OpenSearch nested clause limit
         maxResults: Math.max(maxResults || 50, 100),
         tenantId,
         docId,
-        minScore
+        minScore,
+        querySpec  // Pass querySpec for additional context
       });
     }
 
     case 'recursive': {
       if (taskPlan) {
-        const { recursiveRetrieve } = await import('./recursiveRagService');
         return await recursiveRetrieve(taskPlan, {
           querySpec,
           taskPlan,
@@ -185,7 +242,6 @@ async function executePrimaryStrategy(
         });
       } else {
         // Fallback to contextual
-        const { contextualRetrieve } = await import('./contextualRetrievalService');
         return await contextualRetrieve({
           query,
           querySpec,
@@ -201,7 +257,6 @@ async function executePrimaryStrategy(
     case 'hybrid':
     default: {
       // Fallback to contextual
-      const { contextualRetrieve } = await import('./contextualRetrievalService');
       return await contextualRetrieve({
         query,
         querySpec,
@@ -225,7 +280,6 @@ async function executeACEStrategy(
   subQuestions: string[],
   options: ParallelRetrievalOptions
 ): Promise<RetrievalResult> {
-  const { aceRetrieve } = await import('./aceStrategyService');
   const aceResult = await aceRetrieve(
     query,
     directQuestion,
@@ -235,7 +289,8 @@ async function executeACEStrategy(
       docId: options.docId,
       maxResults: Math.max(options.maxResults || 50, 50),
       minScore: options.minScore || 0.5,
-      searchType: 'hybrid'
+      searchType: 'hybrid',
+      querySpec: options.querySpec
     }
   );
 

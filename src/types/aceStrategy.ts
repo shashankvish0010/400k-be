@@ -64,6 +64,7 @@ export interface AceRetrievalResult {
     directQuestion: string;
     subQuestions: string[];
     retrievalCounts: Record<string, number>; // Query -> chunk count
+    exhaustiveRetrieval?: boolean; // Optional flag for exhaustive retrieval
   };
 }
 

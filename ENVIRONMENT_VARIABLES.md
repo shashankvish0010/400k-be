@@ -49,24 +49,56 @@ SQS_REGION=us-east-1
 
 ### AI Service Configuration
 ```env
-# AI Provider Type (gpt or gemini) - determines which client to use for chat/response generation
-AI_TYPE=gpt
+# AI Provider Type (gpt, gemini, or claude) - determines which client to use for chat/response generation
+# Default: claude (Claude 4.5 Sonnet)
+AI_TYPE=claude
 
 # OpenAI Configuration
 OPENAI_API_KEY=your_openai_api_key
 OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_MODEL=gpt-4o-mini
+OPENAI_MODEL=gpt-5.1
 OPENAI_EMBEDDING_MODEL=text-embedding-3-small
+# Note: Embeddings always use GPT regardless of AI_TYPE setting
 
-# Anthropic Configuration
-ANTHROPIC_API_KEY=your_anthropic_api_key
-ANTHROPIC_BASE_URL=https://api.anthropic.com/v1
-ANTHROPIC_MODEL=claude-3-haiku-20240307
+# Claude (Anthropic) Configuration
+# Single key (backward compatible):
+CLAUDE_API_KEY=your_claude_api_key
+
+# Multiple keys (for rate limit handling across different organizations):
+# IMPORTANT: Claude rate limits are per ORGANIZATION, not per API key.
+# Multiple keys from the same organization share the same rate limit.
+# To increase throughput, use keys from DIFFERENT organizations.
+# Format: comma-separated list
+CLAUDE_API_KEYS=key1_from_org1,key2_from_org2,key3_from_org3
+
+# Note: If CLAUDE_API_KEYS is set, it takes precedence over CLAUDE_API_KEY
+# If neither is set, the adapter will fail to initialize
+
+CLAUDE_MODEL=claude-sonnet-4-5
+CLAUDE_REQUEST_TIMEOUT=150000  # Request timeout in milliseconds (default: 150000 = 2.5 minutes)
 
 # Gemini Configuration
 GEMINI_API_KEY=your_gemini_api_key
-GEMINI_MODEL=gemini-3-pro-preview
+# For load balancing and higher rate limits, provide multiple comma-separated keys:
+# GEMINI_API_KEY=key1,key2,key3  # Keys will be rotated with intelligent rate limiting
+# Example: 3 keys = 45 req/min effective limit for gemini-2.5-pro (15 req/min per key)
+# System automatically waits if all keys hit rate limit (no 429 errors!)
+GEMINI_MODEL=gemini-2.5-flash  # Default: gemini-2.5-flash (fast, 1M context, 65k output)
+# Use gemini-2.5-pro for complex multi-step reasoning or high-stakes queries
 GEMINI_REQUEST_TIMEOUT=150000  # Request timeout in milliseconds (default: 150000 = 2.5 minutes)
+GEMINI_RATE_LIMIT_WINDOW=60000  # Rate limit window in milliseconds (default: 60000 = 1 minute)
+GEMINI_MAX_REQUESTS_PER_MINUTE=15  # Max requests per key per window (default: 15 for Pro, 1500 for Flash)
+
+# Hybrid Model Architecture (OpenAI + Gemini)
+# Layer 1-2 (OpenAI): Classification, extraction, entity extraction, translation, query analysis
+# Layer 3 (Gemini): Master-slave aggregation/synthesis (large context, 1M tokens)
+ENABLE_HYBRID_MODEL_ROUTING=true  # Enable hybrid OpenAI (Layer 1-2) + Gemini (Layer 3) architecture (default: true)
+DISABLE_COMPRESSION_FOR_GEMINI_MASTERSLAVE=true  # Skip compression when using Gemini for master-slave (trust 1M context window) (default: true)
+OPENAI_RETRY_COUNT=3  # Number of retries for OpenAI Layer 1-2 operations before falling back to Gemini (default: 3)
+
+# Layer 1-2 Model Overrides (always use OpenAI for structured tasks)
+CLASSIFICATION_MODEL=gpt-4o-mini  # Model for task classification (default: gpt-4o-mini)
+OPENAI_TRANSLATION_MODEL=gpt-4o-mini  # Model for query translation (default: gpt-4o-mini)
 
 # ACE Strategy Configuration
 # ACE Strategy is automatically used as fallback when task-based RAG finds no context or low quality results
@@ -76,6 +108,13 @@ GEMINI_REQUEST_TIMEOUT=150000  # Request timeout in milliseconds (default: 15000
 # Enable automatic translation of English queries to Korean in ACE strategy
 # When enabled, English queries are translated to Korean before searching for better matching with Korean documents
 ENABLE_ACE_QUERY_TRANSLATION=true
+
+# RAG Context Preparation
+# Optimizes chunks before sending to LLM by extracting relevant snippets around keywords
+# This reduces token usage while preserving critical context
+RAG_CHUNK_TOKEN_THRESHOLD=250  # Chunks above this token count will be processed (default: 250)
+RAG_CONTEXT_WINDOW_SIZE=400    # Characters before/after keyword to extract (default: 400)
+RAG_WINDOW_MERGE_THRESHOLD=50  # Merge windows within this distance in characters (default: 50)
 ```
 
 ### OpenSearch Configuration
@@ -159,17 +198,24 @@ NEXT_PUBLIC_API_URL=http://localhost:5000
 | `MAX_CONSECUTIVE_EMPTY_POLLS` | Consecutive empty polls before backoff | No | 10 |
 | `MAX_BACKOFF_WAIT_MS` | Max wait time during backoff (ms) | No | 30000 |
 | `RESET_POLL_COUNT` | Poll count before reset to prevent memory issues | No | 10000 |
-| `AI_TYPE` | AI client type for chat/response generation (gpt/gemini) | No | gpt |
+| `AI_TYPE` | AI client type for chat/response generation (gpt/gemini/claude) | No | claude |
 | `OPENAI_API_KEY` | OpenAI API key | Yes* | - |
 | `OPENAI_BASE_URL` | OpenAI API base URL | No | https://api.openai.com/v1 |
-| `OPENAI_MODEL` | OpenAI model | No | gpt-4o-mini |
-| `OPENAI_EMBEDDING_MODEL` | OpenAI embedding model | No | text-embedding-3-small |
-| `ANTHROPIC_API_KEY` | Anthropic API key | Yes* | - |
-| `ANTHROPIC_BASE_URL` | Anthropic API base URL | No | https://api.anthropic.com/v1 |
-| `ANTHROPIC_MODEL` | Anthropic model | No | claude-3-haiku-20240307 |
-| `GEMINI_API_KEY` | Google Gemini API key | Yes* | - |
-| `GEMINI_MODEL` | Gemini model name | No | gemini-3-pro-preview |
+| `OPENAI_MODEL` | OpenAI model | No | gpt-5.1 |
+| `OPENAI_EMBEDDING_MODEL` | OpenAI embedding model (always used for embeddings) | No | text-embedding-3-small |
+| `CLAUDE_API_KEY` | Anthropic Claude API key | Yes* | - |
+| `CLAUDE_MODEL` | Claude model name | No | claude-sonnet-4-5 |
+| `CLAUDE_REQUEST_TIMEOUT` | Claude API request timeout in milliseconds | No | 150000 |
+| `GEMINI_API_KEY` | Google Gemini API key (comma-separated for load balancing: key1,key2,key3) | Yes* | - |
+| `GEMINI_MODEL` | Gemini model name | No | gemini-2.5-flash |
 | `GEMINI_REQUEST_TIMEOUT` | Gemini API request timeout in milliseconds | No | 150000 |
+| `GEMINI_RATE_LIMIT_WINDOW` | Rate limit sliding window in milliseconds (60000 = 1 minute) | No | 60000 |
+| `GEMINI_MAX_REQUESTS_PER_MINUTE` | Max requests per key per window (15 for Pro, 1500 for Flash) | No | 15 |
+| `ENABLE_HYBRID_MODEL_ROUTING` | Enable hybrid OpenAI (Layer 1-2) + Gemini (Layer 3) architecture | No | true |
+| `DISABLE_COMPRESSION_FOR_GEMINI_MASTERSLAVE` | Skip compression when using Gemini for master-slave (trust 1M context window) | No | true |
+| `OPENAI_RETRY_COUNT` | Number of retries for OpenAI Layer 1-2 operations before falling back to Gemini | No | 3 |
+| `CLASSIFICATION_MODEL` | Model for task classification (always OpenAI) | No | gpt-4o-mini |
+| `OPENAI_TRANSLATION_MODEL` | Model for query translation (always OpenAI) | No | gpt-4o-mini |
 | `OPENSEARCH_URL` | OpenSearch cluster URL | Yes | - |
 | `OPENSEARCH_USERNAME` | OpenSearch username | No | - |
 | `OPENSEARCH_PASSWORD` | OpenSearch password | No | - |
@@ -189,7 +235,39 @@ NEXT_PUBLIC_API_URL=http://localhost:5000
 | `NEXT_PUBLIC_API_URL` | Frontend API URL | No | http://localhost:5000 |
 | `ENABLE_ACE_QUERY_TRANSLATION` | Enable automatic translation of English queries to Korean in ACE strategy | No | false |
 
-*At least one AI provider API key is required (OpenAI or Anthropic)
+### Cache Configuration (Optional)
+```env
+# Redis Cache (Optional - for multi-instance deployments)
+# If not set, uses in-memory cache (single instance)
+REDIS_URL=redis://localhost:6379
+# Or for Redis with authentication:
+# REDIS_URL=redis://username:password@localhost:6379
+# Or for Redis Cloud/ElastiCache:
+# REDIS_URL=rediss://your-redis-endpoint:6380
+```
+
+| Variable | Description | Required | Default |
+|----------|-------------|----------|---------|
+| `REDIS_URL` | Redis connection URL for shared cache across instances | No | Uses in-memory cache |
+| `REDIS_POOL_SIZE` | Redis connection pool size (for high concurrency) | No | 5 |
+| `REDIS_MAX_RETRIES` | Max retry attempts for Redis reconnection | No | 3 |
+| `REDIS_PERSISTENCE_CHECK_INTERVAL_MINUTES` | Interval for checking Redis persistence status (minutes) | No | 60 |
+| `LOG_HTTP_AGENT_STATS` | Enable HTTP agent connection pool stats logging | No | false |
+
+**Cache Benefits:**
+- **In-memory cache**: Fast, suitable for single-instance deployments
+- **Redis cache**: Shared cache across multiple instances, 30-50% performance improvement for multi-instance deployments
+- Automatic fallback: If Redis is unavailable, falls back to in-memory cache
+
+**⚠️ IMPORTANT: Redis Persistence**
+- **Redis persistence (AOF/RDB) is CRITICAL** for queue-based architecture
+- Without persistence, queued jobs and memory data will be lost on Redis restart
+- See `REDIS_PERSISTENCE.md` for configuration instructions
+- Use health endpoint `/health/redis-persistence` to verify persistence is enabled
+- Run `scripts/configure-redis-persistence.sh` to configure persistence
+
+*At least one AI provider API key is required (OpenAI, Claude/Anthropic, or Gemini)
+*Embeddings always use OpenAI regardless of AI_TYPE setting
 *OCR API configuration is required for PDF and image text extraction
 
 ## Production Notes

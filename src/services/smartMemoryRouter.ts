@@ -101,6 +101,41 @@ export async function shouldUseMemory(
     };
   }
 
+  // ✅ NEW: Check for exact query match in memory history
+  // If the exact same question was asked before, we can use memory
+  if (memoryContext && memoryContext.queryHistory && memoryContext.queryHistory.length > 0) {
+    const normalizedQuery = query.toLowerCase().trim();
+    const exactMatch = memoryContext.queryHistory.find(q => 
+      q.query.toLowerCase().trim() === normalizedQuery
+    );
+    
+    if (exactMatch) {
+      logger.info('✅ Exact query match found in memory history - using memory:', {
+        query: query.substring(0, 100),
+        previousResponse: exactMatch.response.substring(0, 100)
+      });
+      return {
+        useMemory: true,
+        confidence: 0.95,
+        reasoning: 'Exact query match found in memory history - using previous response'
+      };
+    }
+  }
+
+  // ✅ NEW: Detect if query is asking for NEW information not in memory
+  // This helps distinguish between "clarification" (use memory) vs "new search" (use RAG)
+  if (memoryContext && detectNewInformationRequest(query, memoryContext)) {
+    logger.info('⚠️ Query appears to request NEW information not in memory - performing fresh RAG:', {
+      query: query.substring(0, 100),
+      memoryDocs: memoryContext.documents.length
+    });
+    return {
+      useMemory: false,
+      confidence: 0.9,
+      reasoning: 'Query requests new information not available in memory - performing fresh RAG'
+    };
+  }
+
   // Check for event type shift BEFORE heuristic check
   // This detects when query asks about different event type than memory
   if (memoryContext && detectEventTypeShift(query, memoryContext)) {
@@ -134,13 +169,16 @@ export async function shouldUseMemory(
   // At this point, memoryContext is guaranteed to be valid due to the check above
   const relevance = await checkMemoryRelevance(query, memoryContext!);
   
-  // Only use memory if relevance > 0.7
-  const threshold = 0.7;
+  // ✅ ENHANCED: More conservative threshold for follow-up questions
+  // For follow-up questions (when conversation history exists), require higher relevance
+  const isFollowUp = conversationHistory && conversationHistory.length > 0;
+  const threshold = isFollowUp ? 0.8 : 0.7; // Higher threshold for follow-ups
+  
   if (relevance.score > threshold) {
     return {
       useMemory: true,
       confidence: relevance.score,
-      reasoning: `Query is ${(relevance.score * 100).toFixed(0)}% relevant to memory context`,
+      reasoning: `Query is ${(relevance.score * 100).toFixed(0)}% relevant to memory context (threshold: ${(threshold * 100).toFixed(0)}%)`,
       memoryRelevance: relevance.score
     };
   }
@@ -149,7 +187,7 @@ export async function shouldUseMemory(
   return {
     useMemory: false,
     confidence: 1 - relevance.score,
-    reasoning: `Query is not sufficiently related to memory (${(relevance.score * 100).toFixed(0)}% relevance). Performing new RAG search.`,
+    reasoning: `Query is not sufficiently related to memory (${(relevance.score * 100).toFixed(0)}% relevance, threshold: ${(threshold * 100).toFixed(0)}%). Performing new RAG search.`,
     memoryRelevance: relevance.score
   };
 }
@@ -252,6 +290,77 @@ export function heuristicMemoryCheck(
     confidence: 0.5,
     reasoning: 'Heuristic check inconclusive, performing semantic check'
   };
+}
+
+/**
+ * Detect if query is asking for NEW information not in memory
+ * Distinguishes between "clarification" (use memory) vs "new search" (use RAG)
+ */
+function detectNewInformationRequest(query: string, memoryContext: MemoryContext): boolean {
+  const queryLower = query.toLowerCase();
+  
+  // Keywords that indicate a NEW search request (not a clarification)
+  const newSearchKeywords = [
+    'what word did',
+    'what did',
+    'when did',
+    'where did',
+    'who did',
+    'how did',
+    'find',
+    'search for',
+    'look for',
+    'show me',
+    'get me',
+    'retrieve',
+    'locate'
+  ];
+  
+  // Check if query contains new search keywords
+  const hasNewSearchKeyword = newSearchKeywords.some(kw => queryLower.includes(kw));
+  
+  if (!hasNewSearchKeyword) {
+    return false; // Not clearly a new search request
+  }
+  
+  // Extract key entities from query (names, dates, specific terms)
+  const entityPatterns = [
+    /\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\b/g, // Names (capitalized words)
+    /\b\d{1,2}\/\d{1,2}\/\d{4}\b/g, // Dates
+    /\b\d{4}\b/g, // Years
+    /@[\w.]+/g, // Email addresses
+    /\b[A-Z]{2,}\b/g // Acronyms
+  ];
+  
+  const queryEntities: string[] = [];
+  entityPatterns.forEach(pattern => {
+    const matches = query.match(pattern);
+    if (matches) {
+      queryEntities.push(...matches.map(m => m.toLowerCase()));
+    }
+  });
+  
+  // Check if these entities are mentioned in memory
+  const memoryText = [
+    ...memoryContext.documents.map(d => `${d.summary} ${d.keyFacts.join(' ')}`),
+    ...(memoryContext.queryHistory || []).map(q => `${q.query} ${q.response}`)
+  ].join(' ').toLowerCase();
+  
+  // If query has entities that are NOT in memory, it's likely a new information request
+  const entitiesNotInMemory = queryEntities.filter(entity => 
+    entity.length > 2 && !memoryText.includes(entity)
+  );
+  
+  if (entitiesNotInMemory.length > 0 && hasNewSearchKeyword) {
+    logger.info('🔍 New information request detected:', {
+      query: query.substring(0, 100),
+      entitiesNotInMemory: entitiesNotInMemory.slice(0, 5),
+      hasNewSearchKeyword
+    });
+    return true;
+  }
+  
+  return false;
 }
 
 /**

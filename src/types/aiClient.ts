@@ -7,7 +7,7 @@
 /**
  * Supported AI client types
  */
-export type AIClientType = 'gpt' | 'gemini';
+export type AIClientType = 'gpt' | 'gemini' | 'claude';
 
 /**
  * AI Client Configuration
@@ -34,6 +34,15 @@ export interface GPTClientConfig {
 export interface GeminiClientConfig {
   apiKey: string;
   model?: string;
+}
+
+/**
+ * Claude Client Configuration
+ */
+export interface ClaudeClientConfig {
+  apiKey: string;
+  model?: string;
+  timeout?: number;
 }
 
 /**

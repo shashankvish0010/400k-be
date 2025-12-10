@@ -10,12 +10,12 @@ import { getTaskPlanningPrompt, getTaskClassificationPrompt } from '../prompts/t
 import { callWithRetry } from '../utils/llmClient';
 import { ChatResponse } from './aiService';
 import logger from '../utils/logger';
-
 // Lazy import to avoid circular dependencies
 let aiService: any = null;
 async function getAIService() {
   if (!aiService) {
-    aiService = (await import('./aiService')).default;
+    const aiServiceModule = await import('./aiService');
+    aiService = aiServiceModule.default || aiServiceModule;
   }
   return aiService;
 }
@@ -66,6 +66,21 @@ export async function planTask(
       querySpec.mustHaveEntities = relationship.entities;
     }
     
+    // Check for temporal queries (now async LLM-based)
+    const { detectTemporalQuery } = await import('./temporalReasoningService');
+    const temporalDetection = await detectTemporalQuery(query, querySpec);
+    if (temporalDetection.isTemporal && temporalDetection.temporalQuery) {
+      logger.info('🕐 Detected temporal query', { 
+        type: temporalDetection.temporalQuery.type,
+        anchorEvent: temporalDetection.temporalQuery.anchorEvent
+      });
+      // Store temporal query info in querySpec for later use
+      // Use notes field to store temporal query info (since temporalQuery doesn't exist on QuerySpec type)
+      if (temporalDetection.temporalQuery) {
+        querySpec.notes = JSON.stringify({ temporalQuery: temporalDetection.temporalQuery });
+      }
+    }
+    
     // Use LLM to create task plan
     const taskType = querySpec.taskType || await classifyTaskType(query, querySpec, context);
     const retrievalStrategy = mapTaskTypeToStrategy(taskType, querySpec);
@@ -73,6 +88,19 @@ export async function planTask(
     // Create sub-tasks based on task type
     let subTasks: SubTask[] = [];
     if (taskType === 'STRUCTURED_LISTING') {
+      // Ensure needsStructuredOutput is set for structured listing queries
+      if (!querySpec.retrievalCharacteristics) {
+        querySpec.retrievalCharacteristics = {
+          requiresExhaustiveRetrieval: true,
+          needsStructuredOutput: true,
+          deterministicSort: false,
+          disableQueryExpansion: false
+        };
+      } else {
+        querySpec.retrievalCharacteristics.needsStructuredOutput = true;
+        querySpec.retrievalCharacteristics.requiresExhaustiveRetrieval = true;
+      }
+      
       // Generate sequential sub-tasks for structured listing queries
       subTasks = await generateStructuredListingSubTasks(query, querySpec);
     } else if (retrievalStrategy === RetrievalStrategy.ACE_COMPLEX) {
@@ -169,8 +197,11 @@ async function classifyTaskType(
     const service = await getAIService();
     const prompt = getTaskClassificationPrompt(query);
     
-    // Use cheaper model for classification
-    const classificationModel = process.env.CLASSIFICATION_MODEL || 'gpt-3.5-turbo';
+    // Use OpenAI classification model explicitly (never rely on AI_TYPE default)
+    const classificationModel =
+      process.env.CLASSIFICATION_MODEL ||
+      process.env.OPENAI_MODEL ||
+      'gpt-4o-mini';
     
     const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
     const initialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '1000', 10);
@@ -181,7 +212,8 @@ async function classifyTaskType(
       ], {
         model: classificationModel,
         maxTokens: 200,
-        temperature: 0.1
+        temperature: 0.1,
+        operation: 'classification'
       }),
       'task classification',
       {
@@ -708,9 +740,20 @@ function validateTaskPlan(plan: TaskPlan): boolean {
 
   // Validate sub-tasks
   for (const subTask of plan.subTasks) {
-    if (!subTask.step || !subTask.description || !subTask.searchQuery) {
+    if (!subTask.step || !subTask.description) {
       return false;
     }
+    
+    // searchQuery is only required for independent sub-tasks (no dependencies)
+    // Dependent sub-tasks (with dependsOn) may have empty searchQuery as they use results from previous steps
+    if (!subTask.dependsOn || subTask.dependsOn.length === 0) {
+      // Independent sub-task must have a searchQuery
+      if (!subTask.searchQuery) {
+        logger.warn(`Sub-task ${subTask.step} is independent but has no searchQuery`);
+        return false;
+      }
+    }
+    // Dependent sub-tasks can have empty searchQuery - they'll use results from dependsOn steps
     
     // Validate dependencies
     if (subTask.dependsOn) {
@@ -757,4 +800,5 @@ function createFallbackPlan(query: string, querySpec: QuerySpec): TaskPlan {
     reasoning: 'Fallback plan: single-step general query'
   };
 }
+
 

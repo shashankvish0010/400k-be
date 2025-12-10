@@ -107,20 +107,31 @@ export function logQueryPerformance(query: string, metrics: RAGMetrics): void {
 
 /**
  * Calculate cost estimate based on tokens and model
+ * Updated pricing as of December 2024
  */
 export function calculateCostEstimate(tokens: number, model: string): number {
-  // Pricing per 1K tokens (as of 2024, update as needed)
+  // Pricing per 1K tokens (updated December 2024)
   const pricing: Record<string, { input: number; output: number }> = {
-    'gpt-5.1': { input: 0.0025, output: 0.01 },
-    'gpt-5-latest': { input: 0.0025, output: 0.01 },
+    // GPT-5.1: Updated pricing - 50% cheaper input ($1.25/1M tokens = $0.00125/1K)
+    'gpt-5.1': { input: 0.00125, output: 0.01 },
+    'gpt-5-latest': { input: 0.00125, output: 0.01 },
     'gpt-4o': { input: 0.0025, output: 0.01 },
     'gpt-4o-mini': { input: 0.00015, output: 0.0006 },
     'gpt-4-turbo': { input: 0.01, output: 0.03 },
     'gpt-3.5-turbo': { input: 0.0005, output: 0.0015 },
+    // Claude models
     'claude-3-opus': { input: 0.015, output: 0.075 },
     'claude-3-sonnet': { input: 0.003, output: 0.015 },
     'claude-3-haiku': { input: 0.00025, output: 0.00125 },
-    'claude-3-5-sonnet': { input: 0.003, output: 0.015 }
+    'claude-3-5-sonnet': { input: 0.003, output: 0.015 },
+    'claude-sonnet-4-5': { input: 0.003, output: 0.015 }, // Claude 4.5 Sonnet
+    // Gemini models
+    'gemini-2.5-pro': { input: 0.00125, output: 0.01 }, // Gemini 2.5 Pro - deep reasoning (1M context, 65k output)
+    'gemini-2.5-flash': { input: 0.0005, output: 0.002 }, // Gemini 2.5 Flash - fast, cheaper (1M context, 65k output)
+    'gemini-2.0-flash-exp': { input: 0.0005, output: 0.002 }, // Gemini 2.0 Flash experimental (1M context)
+    'gemini-3-pro-preview': { input: 0.00125, output: 0.01 }, // Estimated
+    'gemini-1.5-pro': { input: 0.00125, output: 0.01 },
+    'gemini-1.5-flash': { input: 0.0005, output: 0.002 }
   };
 
   // Default to gpt-5.1 pricing if model not found
@@ -134,6 +145,96 @@ export function calculateCostEstimate(tokens: number, model: string): number {
   const outputCost = (outputTokens / 1000) * modelPricing.output;
   
   return inputCost + outputCost;
+}
+
+/**
+ * Calculate cost estimate with explicit input/output token counts
+ * More accurate than estimate-based calculation
+ */
+export function calculateCostEstimateDetailed(
+  inputTokens: number,
+  outputTokens: number,
+  model: string
+): number {
+  const pricing: Record<string, { input: number; output: number }> = {
+    'gpt-5.1': { input: 0.00125, output: 0.01 },
+    'gpt-5-latest': { input: 0.00125, output: 0.01 },
+    'gpt-4o': { input: 0.0025, output: 0.01 },
+    'gpt-4o-mini': { input: 0.00015, output: 0.0006 },
+    'gpt-4-turbo': { input: 0.01, output: 0.03 },
+    'gpt-3.5-turbo': { input: 0.0005, output: 0.0015 },
+    'claude-3-opus': { input: 0.015, output: 0.075 },
+    'claude-3-sonnet': { input: 0.003, output: 0.015 },
+    'claude-3-haiku': { input: 0.00025, output: 0.00125 },
+    'claude-3-5-sonnet': { input: 0.003, output: 0.015 },
+    'claude-sonnet-4-5': { input: 0.003, output: 0.015 },
+    'gemini-2.5-pro': { input: 0.00125, output: 0.01 }, // Gemini 2.5 Pro - deep reasoning (1M context, 65k output)
+    'gemini-2.5-flash': { input: 0.0005, output: 0.002 }, // Gemini 2.5 Flash - fast, cheaper (1M context, 65k output)
+    'gemini-2.0-flash-exp': { input: 0.0005, output: 0.002 }, // Gemini 2.0 Flash experimental (1M context)
+    'gemini-2.0-flash': { input: 0.0005, output: 0.002 }, // Gemini 2.0 Flash stable (1M context)
+    'gemini-3-pro-preview': { input: 0.00125, output: 0.01 },
+    'gemini-1.5-pro': { input: 0.00125, output: 0.01 },
+    'gemini-1.5-flash': { input: 0.0005, output: 0.002 }
+  };
+
+  const modelPricing = pricing[model] || pricing['gpt-5.1'];
+  
+  const inputCost = (inputTokens / 1000) * modelPricing.input;
+  const outputCost = (outputTokens / 1000) * modelPricing.output;
+  
+  return inputCost + outputCost;
+}
+
+/**
+ * Estimate cost before making LLM call
+ * Returns estimated cost and whether it exceeds budget
+ */
+export function estimateCostBeforeCall(
+  estimatedInputTokens: number,
+  estimatedOutputTokens: number,
+  model: string,
+  maxCost?: number
+): {
+  estimatedCost: number;
+  exceedsBudget: boolean;
+  inputCost: number;
+  outputCost: number;
+} {
+  const pricing: Record<string, { input: number; output: number }> = {
+    'gpt-5.1': { input: 0.00125, output: 0.01 },
+    'gpt-5-latest': { input: 0.00125, output: 0.01 },
+    'gpt-4o': { input: 0.0025, output: 0.01 },
+    'gpt-4o-mini': { input: 0.00015, output: 0.0006 },
+    'gpt-4-turbo': { input: 0.01, output: 0.03 },
+    'gpt-3.5-turbo': { input: 0.0005, output: 0.0015 },
+    'claude-3-opus': { input: 0.015, output: 0.075 },
+    'claude-3-sonnet': { input: 0.003, output: 0.015 },
+    'claude-3-haiku': { input: 0.00025, output: 0.00125 },
+    'claude-3-5-sonnet': { input: 0.003, output: 0.015 },
+    'claude-sonnet-4-5': { input: 0.003, output: 0.015 },
+    'gemini-2.5-pro': { input: 0.00125, output: 0.01 }, // Gemini 2.5 Pro - deep reasoning (1M context, 65k output)
+    'gemini-2.5-flash': { input: 0.0005, output: 0.002 }, // Gemini 2.5 Flash - fast, cheaper (1M context, 65k output)
+    'gemini-2.0-flash-exp': { input: 0.0005, output: 0.002 }, // Gemini 2.0 Flash experimental (1M context)
+    'gemini-2.0-flash': { input: 0.0005, output: 0.002 }, // Gemini 2.0 Flash stable (1M context)
+    'gemini-3-pro-preview': { input: 0.00125, output: 0.01 },
+    'gemini-1.5-pro': { input: 0.00125, output: 0.01 },
+    'gemini-1.5-flash': { input: 0.0005, output: 0.002 }
+  };
+
+  const modelPricing = pricing[model] || pricing['gpt-5.1'];
+  
+  const inputCost = (estimatedInputTokens / 1000) * modelPricing.input;
+  const outputCost = (estimatedOutputTokens / 1000) * modelPricing.output;
+  const estimatedCost = inputCost + outputCost;
+  
+  const exceedsBudget = maxCost !== undefined && estimatedCost > maxCost;
+  
+  return {
+    estimatedCost,
+    exceedsBudget,
+    inputCost,
+    outputCost
+  };
 }
 
 /**
@@ -287,5 +388,189 @@ export function clearErrorMetrics(): void {
   errorMetrics.length = 0;
   retryStats.clear();
   logger.info('🧹 Error metrics cleared');
+}
+
+/**
+ * Feature usage tracking
+ */
+interface FeatureUsage {
+  featureName: string;
+  success: boolean;
+  timestamp: Date;
+  metadata?: Record<string, any>;
+}
+
+const featureUsage: FeatureUsage[] = [];
+const MAX_FEATURE_USAGE = 10000; // Keep last 10k feature usages
+
+/**
+ * Feature statistics
+ */
+export interface FeatureStats {
+  featureName: string;
+  totalUses: number;
+  successfulUses: number;
+  failedUses: number;
+  successRate: number;
+  failureRate: number;
+  lastUsed?: Date;
+}
+
+/**
+ * Track feature usage
+ */
+export function trackFeatureUsage(
+  featureName: string,
+  success: boolean,
+  metadata?: Record<string, any>
+): void {
+  try {
+    featureUsage.push({
+      featureName,
+      success,
+      timestamp: new Date(),
+      metadata
+    });
+    
+    // Keep only last N usages
+    if (featureUsage.length > MAX_FEATURE_USAGE) {
+      featureUsage.shift();
+    }
+    
+    // Alert on high failure rates (>10%)
+    const recentUsage = featureUsage.filter(
+      f => f.featureName === featureName && 
+      f.timestamp >= new Date(Date.now() - 60 * 60 * 1000) // Last hour
+    );
+    
+    if (recentUsage.length >= 10) {
+      const failureRate = recentUsage.filter(f => !f.success).length / recentUsage.length;
+      if (failureRate > 0.1) {
+        logger.warn(`⚠️ High failure rate for feature ${featureName}: ${(failureRate * 100).toFixed(1)}%`);
+      }
+    }
+  } catch (error) {
+    logger.error('Failed to track feature usage:', error);
+  }
+}
+
+/**
+ * Get feature usage statistics
+ */
+export function getFeatureUsageStats(featureName: string): FeatureStats {
+  const usages = featureUsage.filter(f => f.featureName === featureName);
+  const successful = usages.filter(f => f.success);
+  const failed = usages.filter(f => !f.success);
+  const total = usages.length;
+  
+  const lastUsed = usages.length > 0 
+    ? usages[usages.length - 1].timestamp 
+    : undefined;
+  
+  return {
+    featureName,
+    totalUses: total,
+    successfulUses: successful.length,
+    failedUses: failed.length,
+    successRate: total > 0 ? successful.length / total : 0,
+    failureRate: total > 0 ? failed.length / total : 0,
+    lastUsed
+  };
+}
+
+/**
+ * Performance metrics tracking
+ */
+interface PerformanceMetrics {
+  operation: string;
+  latency: number;
+  tokensUsed?: number;
+  llmCalls?: number;
+  cacheHits?: number;
+  cacheMisses?: number;
+  timestamp: Date;
+  metadata?: Record<string, any>;
+}
+
+const performanceMetrics: PerformanceMetrics[] = [];
+const MAX_PERFORMANCE_METRICS = 5000;
+
+/**
+ * Track performance metrics
+ */
+export function trackPerformanceMetrics(metrics: PerformanceMetrics): void {
+  try {
+    performanceMetrics.push({
+      ...metrics,
+      timestamp: new Date()
+    });
+    
+    // Keep only last N metrics
+    if (performanceMetrics.length > MAX_PERFORMANCE_METRICS) {
+      performanceMetrics.shift();
+    }
+    
+    // Log performance
+    logger.debug(`📊 Performance tracked: ${metrics.operation}`, {
+      latency: `${metrics.latency}ms`,
+      tokensUsed: metrics.tokensUsed || 'N/A',
+      llmCalls: metrics.llmCalls || 'N/A',
+      cacheHitRate: metrics.cacheHits && metrics.cacheMisses
+        ? `${((metrics.cacheHits / (metrics.cacheHits + metrics.cacheMisses)) * 100).toFixed(1)}%`
+        : 'N/A'
+    });
+  } catch (error) {
+    logger.error('Failed to track performance metrics:', error);
+  }
+}
+
+/**
+ * Get performance statistics for an operation
+ */
+export function getPerformanceStats(operation: string, timeWindowMinutes: number = 60): {
+  averageLatency: number;
+  p50Latency: number;
+  p95Latency: number;
+  p99Latency: number;
+  averageTokens: number;
+  averageLLMCalls: number;
+  cacheHitRate: number;
+  totalOperations: number;
+} {
+  const cutoffTime = new Date(Date.now() - timeWindowMinutes * 60 * 1000);
+  const recentMetrics = performanceMetrics.filter(
+    m => m.operation === operation && m.timestamp >= cutoffTime
+  );
+  
+  if (recentMetrics.length === 0) {
+    return {
+      averageLatency: 0,
+      p50Latency: 0,
+      p95Latency: 0,
+      p99Latency: 0,
+      averageTokens: 0,
+      averageLLMCalls: 0,
+      cacheHitRate: 0,
+      totalOperations: 0
+    };
+  }
+  
+  const latencies = recentMetrics.map(m => m.latency).sort((a, b) => a - b);
+  const tokens = recentMetrics.filter(m => m.tokensUsed).map(m => m.tokensUsed!);
+  const llmCalls = recentMetrics.filter(m => m.llmCalls).map(m => m.llmCalls!);
+  
+  const cacheHits = recentMetrics.filter(m => m.cacheHits).reduce((sum, m) => sum + (m.cacheHits || 0), 0);
+  const cacheMisses = recentMetrics.filter(m => m.cacheMisses).reduce((sum, m) => sum + (m.cacheMisses || 0), 0);
+  
+  return {
+    averageLatency: latencies.reduce((a, b) => a + b, 0) / latencies.length,
+    p50Latency: latencies[Math.floor(latencies.length * 0.5)],
+    p95Latency: latencies[Math.floor(latencies.length * 0.95)],
+    p99Latency: latencies[Math.floor(latencies.length * 0.99)],
+    averageTokens: tokens.length > 0 ? tokens.reduce((a, b) => a + b, 0) / tokens.length : 0,
+    averageLLMCalls: llmCalls.length > 0 ? llmCalls.reduce((a, b) => a + b, 0) / llmCalls.length : 0,
+    cacheHitRate: (cacheHits + cacheMisses) > 0 ? cacheHits / (cacheHits + cacheMisses) : 0,
+    totalOperations: recentMetrics.length
+  };
 }
 

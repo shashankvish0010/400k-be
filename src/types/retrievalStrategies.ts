@@ -18,7 +18,7 @@ export type RetrievalStrategy =
   | 'adaptive'          // Adaptive RAG
   | 'hybrid'            // Hybrid search (vector + BM25)
   | 'hybrid-exact'      // Hybrid search with exact match boosting
-  | 'exhaustive-exact'; // Exhaustive search with exact match boosting
+  | 'exhaustive-exact';  // Exhaustive search with exact match
 
 /**
  * Options for contextual retrieval
@@ -61,6 +61,17 @@ export interface RetrievalResult {
     exhaustiveRetrieval?: boolean;
     structuredEntities?: any[];
   };
+  // Optional merge metadata when results have been merged/deduplicated
+  mergeMetadata?: {
+    originalChunkCounts: {
+      primary: number;
+      ace: number;
+    };
+    mergedChunkCount: number;
+    uniqueDocuments: number;
+    duplicatesRemoved: number;
+    strategiesUsed: string[];
+  };
 }
 
 /**
@@ -83,7 +94,7 @@ export interface MultiQueryOptions {
   query: string;
   querySpec?: QuerySpec;
   taskPlan?: TaskPlan;
-  numVariations?: number; // Default: 3-5
+  numVariations?: number; // Default: 2 (reduced from 3 to avoid OpenSearch nested clause limit)
   tenantId?: string;
   docId?: string;
   maxResults?: number;

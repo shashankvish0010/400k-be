@@ -17,6 +17,7 @@ import {
 import logger from '../../utils/logger';
 import { countTokens } from '../../utils/contextWindowManager';
 import { selectOptimalHistory } from '../../utils/geminiHistoryManager';
+import { getKeyPool } from '../../utils/geminiKeyPool';
 
 /**
  * Convert ChatMessage format to Gemini format
@@ -57,20 +58,17 @@ function extractSystemPrompt(messages: ChatMessage[]): string | undefined {
 /**
  * Create Gemini Adapter
  * Implements AIProviderAdapter for Google Gemini API
+ * Uses key pool for load balancing across multiple API keys
  */
 export function createGeminiAdapter(): AIProviderAdapter {
-  const apiKey = process.env.GEMINI_API_KEY || '';
   const defaultModel = process.env.GEMINI_MODEL || 'gemini-3-pro-preview';
   
   // Configurable timeout - long enough for complex RAG, but catches network issues
   // Default: 150 seconds (2.5 min) - well under typical network/proxy timeouts
   const requestTimeout = parseInt(process.env.GEMINI_REQUEST_TIMEOUT || '150000');
   
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is required but not set in environment variables');
-  }
-  
-  const genAI = new GoogleGenerativeAI(apiKey);
+  // Initialize key pool (validates that at least one key exists)
+  const keyPool = getKeyPool();
 
   return {
     async chat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
@@ -82,11 +80,17 @@ export function createGeminiAdapter(): AIProviderAdapter {
       }
       
       try {
+        // Get next available API key (will wait if all keys are at rate limit)
+        const apiKey = await keyPool.getKeyWithWait();
+        const genAI = new GoogleGenerativeAI(apiKey);
+
         logger.info('🔍 Gemini API Request Debug:', {
           model,
           messageCount: messages.length,
+          keyPoolSize: keyPool.getKeyCount(),
           firstMessage: messages[0],
-          lastMessage: messages[messages.length - 1]
+          lastMessage: messages[messages.length - 1],
+          responseMimeType: options?.response_mime_type  // ✅ Log if JSON mode requested
         });
 
         const genModel = genAI.getGenerativeModel({ 
@@ -106,6 +110,13 @@ export function createGeminiAdapter(): AIProviderAdapter {
         if (options?.maxTokens !== undefined) {
           generationConfig.maxOutputTokens = options.maxTokens;
         }
+        // ✅ Force JSON output if requested (Gemini-specific)
+        if (options?.response_mime_type) {
+          generationConfig.responseMimeType = options.response_mime_type;
+          logger.info(`🔧 Gemini: responseMimeType SET to "${options.response_mime_type}"`);
+        }
+        
+        logger.info('🔧 Gemini final generation config:', JSON.stringify(generationConfig));
 
         // Smart history selection based on tokens
         const lastMessage = geminiMessages[geminiMessages.length - 1];
@@ -158,12 +169,25 @@ export function createGeminiAdapter(): AIProviderAdapter {
 
         const responseText = response.response.text();
         
+        // ✅ Check if response was truncated
+        const candidates = (response.response as any).candidates;
+        const finishReason = candidates?.[0]?.finishReason;
+        
         logger.info('🔍 Gemini API Response Debug:', {
           model: model,
           hasContent: !!responseText,
           contentLength: responseText.length,
-          contentPreview: responseText.substring(0, 100) || 'NO CONTENT'
+          contentPreview: responseText.substring(0, 100) || 'NO CONTENT',
+          finishReason: finishReason,  // ✅ STOP, MAX_TOKENS, SAFETY, etc.
+          wasTruncated: finishReason === 'MAX_TOKENS' || finishReason === 'max_tokens'
         });
+        
+        if (finishReason === 'MAX_TOKENS' || finishReason === 'max_tokens') {
+          logger.warn('⚠️ Gemini response TRUNCATED due to MAX_TOKENS!', {
+            responseLength: responseText.length,
+            maxTokens: generationConfig.maxOutputTokens
+          });
+        }
 
         // Extract usage information if available
         const usageMetadata = (response.response as any).usageMetadata;
@@ -206,6 +230,10 @@ export function createGeminiAdapter(): AIProviderAdapter {
       }
       
       try {
+        // Get next available API key (will wait if all keys are at rate limit)
+        const apiKey = await keyPool.getKeyWithWait();
+        const genAI = new GoogleGenerativeAI(apiKey);
+
         const genModel = genAI.getGenerativeModel({ 
           model: model,
           systemInstruction: extractSystemPrompt(messages)
@@ -223,6 +251,13 @@ export function createGeminiAdapter(): AIProviderAdapter {
         if (options?.maxTokens !== undefined) {
           generationConfig.maxOutputTokens = options.maxTokens;
         }
+        // ✅ Force JSON output if requested (Gemini-specific)
+        if (options?.response_mime_type) {
+          generationConfig.responseMimeType = options.response_mime_type;
+          logger.info(`🔧 Gemini (stream): responseMimeType SET to "${options.response_mime_type}"`);
+        }
+        
+        logger.info('🔧 Gemini final generation config (stream):', JSON.stringify(generationConfig));
 
         // Smart history selection based on tokens
         const lastMessage = geminiMessages[geminiMessages.length - 1];

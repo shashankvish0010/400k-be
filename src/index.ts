@@ -6,6 +6,7 @@ import dotenv from 'dotenv';
 import { AppDataSource } from './Database/config/database';
 import versionRouter from './routes/versionRouter';
 import logger from './utils/logger';
+import { closeAgents } from './utils/httpAgent';
 
 
 // Load environment variables
@@ -59,6 +60,24 @@ AppDataSource.initialize()
       await s3DiscoveryWorker.start();
       logger.info('S3 Discovery Worker started');
     }
+    
+    // Start chat queue workers
+    try {
+      const { startChatWorkers } = await import('./workers/chatQueueWorker');
+      await startChatWorkers();
+      logger.info('✅ Chat queue workers started');
+    } catch (error) {
+      logger.error('❌ Failed to start chat queue workers:', error);
+    }
+    
+    // Start memory flush cron job
+    try {
+      const { startMemoryFlushCron } = await import('./services/memoryFlushCron');
+      startMemoryFlushCron();
+      logger.info('✅ Memory flush cron job started');
+    } catch (error) {
+      logger.error('❌ Failed to start memory flush cron:', error);
+    }
   })
   .catch((error: any) => {
     logger.error('Error during database connection:', error);
@@ -93,6 +112,40 @@ app.get('/health', (req: Request, res: Response) => {
     environment: process.env.NODE_ENV || 'development',
     version: process.env.API_VERSION || 'v1'
   });
+});
+
+// Redis persistence health check endpoint
+app.get('/health/redis-persistence', async (req: Request, res: Response) => {
+  try {
+    const redisMemoryService = await import('./services/redisMemoryService');
+    const { getPersistenceHealth } = await import('./services/redisPersistenceService');
+    
+    // Access redisClient from the module (it's exported)
+    const redisClient = (redisMemoryService as any).redisClient;
+    
+    if (!redisClient) {
+      return res.status(503).json({
+        status: 'unavailable',
+        message: 'Redis client not initialized',
+        timestamp: new Date().toISOString()
+      });
+    }
+    
+    const health = await getPersistenceHealth(redisClient);
+    const statusCode = health.healthy ? 200 : 503;
+    
+    return res.status(statusCode).json({
+      status: health.healthy ? 'healthy' : 'unhealthy',
+      ...health
+    });
+  } catch (error: any) {
+    return res.status(500).json({
+      status: 'error',
+      message: 'Failed to check Redis persistence',
+      error: error?.message,
+      timestamp: new Date().toISOString()
+    });
+  }
 });
 
 // Memory monitoring endpoint
@@ -149,7 +202,7 @@ app.use((err: Error, req: Request, res: Response, next: any) => {
 });
 
 // Start server
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   logger.info('======================================');
   logger.info('LawFirm AI Backend Server Started');
   logger.info('======================================');
@@ -158,6 +211,102 @@ app.listen(PORT, () => {
   logger.info(`Health check: http://localhost:${PORT}/health`);
   logger.info(`API Base: http://localhost:${PORT}/api/v1`);
   logger.info('======================================');
+});
+
+// Graceful shutdown handler
+const gracefulShutdown = async (signal: string) => {
+  logger.info(`\n🛑 Received ${signal}, starting graceful shutdown...`);
+  
+  // Stop accepting new requests
+  server.close(() => {
+    logger.info('✅ HTTP server closed');
+  });
+  
+  // Close HTTP agents (OpenSearch connections)
+  closeAgents();
+  
+  // Close database connections
+  if (AppDataSource.isInitialized) {
+    try {
+      await AppDataSource.destroy();
+      logger.info('✅ Database connections closed');
+    } catch (error) {
+      logger.error('❌ Error closing database connections:', error);
+    }
+  }
+  
+  // Close Redis connection if available
+  try {
+    const { disconnectRedis } = await import('./services/ragCacheService');
+    await disconnectRedis();
+    logger.info('✅ Redis cache connection closed');
+  } catch (error) {
+    // Redis may not be configured, ignore
+  }
+  
+  // Close chat queue workers
+  try {
+    const { stopChatWorkers } = await import('./workers/chatQueueWorker');
+    await stopChatWorkers();
+    logger.info('✅ Chat queue workers stopped');
+  } catch (error) {
+    logger.warn('⚠️ Error stopping chat queue workers:', error);
+  }
+  
+  // Stop memory flush cron
+  try {
+    const { stopMemoryFlushCron } = await import('./services/memoryFlushCron');
+    stopMemoryFlushCron();
+    logger.info('✅ Memory flush cron stopped');
+  } catch (error) {
+    logger.warn('⚠️ Error stopping memory flush cron:', error);
+  }
+  
+  // Stop Redis persistence monitoring
+  try {
+    const { stopPersistenceMonitoring } = await import('./services/redisPersistenceService');
+    stopPersistenceMonitoring();
+    logger.info('✅ Redis persistence monitoring stopped');
+  } catch (error) {
+    // Ignore - monitoring may not be running
+  }
+  
+  // Close Redis memory service
+  try {
+    // Flush Redis memory to DB before closing Redis
+    const { closeRedisMemory } = await import('./services/redisMemoryService');
+    await closeRedisMemory();
+    logger.info('✅ Redis memory service closed');
+  } catch (error) {
+    logger.warn('⚠️ Error closing Redis memory service:', error);
+  }
+  
+  // Close queue connections
+  try {
+    const { closeQueues } = await import('./services/queueService');
+    await closeQueues();
+    logger.info('✅ Queue connections closed');
+  } catch (error) {
+    logger.warn('⚠️ Error closing queues:', error);
+  }
+  
+  logger.info('✅ Graceful shutdown complete');
+  process.exit(0);
+};
+
+// Handle shutdown signals
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
+// Handle uncaught errors
+process.on('uncaughtException', (error) => {
+  logger.error('❌ Uncaught Exception:', error);
+  gracefulShutdown('uncaughtException');
+});
+
+process.on('unhandledRejection', (reason, promise) => {
+  logger.error('❌ Unhandled Rejection at:', promise, 'reason:', reason);
+  // Don't exit on unhandled rejection, just log it
 });
 
 export default app; 
