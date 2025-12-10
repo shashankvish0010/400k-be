@@ -23,10 +23,11 @@ async function getAIService() {
 
 /**
  * Maximum context tokens for different models
+ * Updated December 2024: GPT-5.1 now supports 400k context window
  */
 const MAX_CONTEXT_TOKENS: Record<string, number> = {
-  'gpt-5.1': 128000,
-  'gpt-5-latest': 128000,
+  'gpt-5.1': 400000,  // Updated: 400k context window (was 128k)
+  'gpt-5-latest': 400000,  // Updated: 400k context window
   'gpt-4o': 128000,
   'gpt-4o-mini': 128000,
   'gpt-4-turbo': 128000,
@@ -36,9 +37,14 @@ const MAX_CONTEXT_TOKENS: Record<string, number> = {
   'claude-3-sonnet': 200000,
   'claude-3-haiku': 200000,
   'claude-3-5-sonnet': 200000,
-  // Gemini models
+  'claude-3-5-sonnet-20241022': 200000,
+  'claude-sonnet-4-5': 200000, // Claude 4.5 Sonnet (200k tokens)
+  // Gemini models (official specs from Google Cloud docs)
   'gemini-3-pro-preview': 2000000,  // 2M tokens (Gemini 3 Pro)
-  'gemini-2.0-flash-exp': 1000000,  // 1M tokens
+  'gemini-2.5-pro': 1048576,         // 1,048,576 tokens (1M) - Official: Maximum input tokens per Google Cloud docs
+  'gemini-2.5-flash': 1048576,       // 1,048,576 tokens (1M) - Official: Maximum input tokens per Google Cloud docs
+  'gemini-2.0-flash-exp': 1000000,   // 1M tokens (Gemini 2.0 Flash experimental)
+  'gemini-2.0-flash': 1000000,      // 1M tokens (Gemini 2.0 Flash stable)
   'gemini-1.5-pro': 2000000,         // 2M tokens
   'gemini-1.5-flash': 1000000,       // 1M tokens
 };
@@ -69,6 +75,107 @@ export function calculateAvailableTokens(model: string): number {
 export function getGeminiReservedTokens(): number {
   // Gemini reserves: system instruction, response buffer, safety margin
   return 5000; // Conservative estimate for Gemini overhead
+}
+
+/**
+ * Select appropriate model based on token count
+ * Updated December 2024: GPT-5.1 now supports 400k context, so we use it up to 350k (safety margin)
+ * - If tokens <= 350k → use GPT-5.1 (400k context, cheaper input pricing)
+ * - If tokens > 350k → use Claude 4.5 Sonnet or Gemini (for mega-context)
+ * This works regardless of the current AI_TYPE setting
+ * 
+ * @param messages - Chat messages to count tokens from
+ * @param currentModel - Current model being used
+ * @returns Model selection with adapter type, model name, and switch status
+ */
+export function selectModelByTokenCount(
+  messages: Array<{ content: string }>,
+  currentModel?: string
+): { 
+  adapterType: 'gpt' | 'claude' | 'current';
+  model: string; 
+  tokenCount: number; 
+  switched: boolean;
+  reason?: string;
+} {
+  // Count total tokens in messages
+  let totalTokens = 0;
+  for (const msg of messages) {
+    if (msg.content) {
+      totalTokens += countTokens(msg.content);
+    }
+  }
+
+  // Updated thresholds (December 2024)
+  // GPT-5.1 now has 400k context, so we use it up to 350k (safety margin)
+  const GPT_51_MAX_SAFE = 350000;  // 350k tokens (safety margin for 400k context)
+  const CLAUDE_THRESHOLD = 350000;  // 350k tokens - switch to Claude/Gemini beyond this
+  
+  // Model names
+  const GPT_51_MODEL = 'gpt-5.1';
+  const CLAUDE_45_SONNET_MODEL = 'claude-sonnet-4-5';
+  
+  // Check current model type
+  const isCurrentlyGPT = currentModel?.includes('gpt-') || currentModel === GPT_51_MODEL;
+  const isCurrentlyClaude = currentModel?.includes('claude-') || currentModel?.includes('claude-sonnet-4-5');
+  
+  // Decision logic
+  if (totalTokens > CLAUDE_THRESHOLD) {
+    // Tokens > 350k → use Claude 4.5 Sonnet (200k context) or consider Gemini for mega-context
+    // Note: For truly massive contexts (>400k), consider Gemini 2.5 Pro (1M context)
+    if (!isCurrentlyClaude) {
+      logger.info('🔄 Input tokens exceed 350k, switching to Claude 4.5 Sonnet (200k context window):', {
+        inputTokenCount: totalTokens,
+        currentModel,
+        newModel: CLAUDE_45_SONNET_MODEL,
+        threshold: CLAUDE_THRESHOLD,
+        note: 'For contexts >400k, consider Gemini 2.5 Pro (1M context)'
+      });
+      
+      return {
+        adapterType: 'claude',
+        model: CLAUDE_45_SONNET_MODEL,
+        tokenCount: totalTokens,
+        switched: true,
+        reason: `Tokens (${totalTokens}) exceed 350k threshold, using Claude 4.5 Sonnet (200k context). For >400k, consider Gemini 2.5 Pro.`
+      };
+    } else {
+      // Already using Claude, no switch needed
+      return {
+        adapterType: 'current',
+        model: currentModel || CLAUDE_45_SONNET_MODEL,
+        tokenCount: totalTokens,
+        switched: false
+      };
+    }
+  } else {
+    // Tokens <= 350k → use GPT-5.1 (400k context, cheaper input pricing)
+    if (!isCurrentlyGPT) {
+      logger.info('🔄 Switching to GPT-5.1 (400k context window, optimized pricing):', {
+        inputTokenCount: totalTokens,
+        currentModel,
+        newModel: GPT_51_MODEL,
+        maxSafeTokens: GPT_51_MAX_SAFE,
+        reason: 'GPT-5.1 has 400k context and 50% cheaper input pricing than previous estimates'
+      });
+      
+      return {
+        adapterType: 'gpt',
+        model: GPT_51_MODEL,
+        tokenCount: totalTokens,
+        switched: true,
+        reason: `Tokens (${totalTokens}) within GPT-5.1 400k context limit, using GPT-5.1 for cost optimization`
+      };
+    } else {
+      // Already using GPT, no switch needed
+      return {
+        adapterType: 'current',
+        model: currentModel || GPT_51_MODEL,
+        tokenCount: totalTokens,
+        switched: false
+      };
+    }
+  }
 }
 
 /**

@@ -1,0 +1,522 @@
+/**
+ * Queue Service
+ * 
+ * Manages BullMQ queues for async chat processing
+ * Uses Redis for queue storage and job management
+ */
+
+import { Queue, QueueOptions, Job, ConnectionOptions } from 'bullmq';
+import logger from '../utils/logger';
+
+// Redis connection configuration
+// BullMQ requires connection options (ioredis style). Always return an object.
+function getRedisConnection(): { host: string; port: number; password?: string; username?: string; tls?: Record<string, unknown> } {
+  const redisUrl = process.env.REDIS_URL;
+  const useTlsFlag = (process.env.REDIS_TLS || '').toLowerCase() === 'true';
+
+  // Parse URL into connection options so we control TLS explicitly
+  const buildConnectionFromUrl = (urlStr: string) => {
+    const url = new URL(urlStr);
+    const isRediss = url.protocol === 'rediss:';
+    const useTls = useTlsFlag || isRediss;
+    return {
+      host: url.hostname,
+      port: url.port ? parseInt(url.port, 10) : 6379,
+      username: url.username || undefined,
+      password: url.password || undefined,
+      tls: useTls ? {} : undefined
+    };
+  };
+
+  if (redisUrl) {
+    try {
+      const conn = buildConnectionFromUrl(redisUrl);
+      logger.debug('Using REDIS_URL for BullMQ connection', {
+        host: conn.host,
+        port: conn.port,
+        tls: !!conn.tls
+      });
+      return conn;
+    } catch (err) {
+      logger.warn('⚠️ Failed to parse REDIS_URL; falling back to env host/port', err);
+    }
+  }
+  
+  logger.warn('⚠️ REDIS_URL not set, falling back to REDIS_HOST/REDIS_PORT');
+  const connection: { host: string; port: number; password?: string; username?: string; tls?: Record<string, unknown> } = {
+    host: process.env.REDIS_HOST || 'localhost',
+    port: parseInt(process.env.REDIS_PORT || '6379', 10)
+  };
+  
+  if (process.env.REDIS_PASSWORD) {
+    connection.password = process.env.REDIS_PASSWORD;
+  }
+  if (process.env.REDIS_USERNAME) {
+    connection.username = process.env.REDIS_USERNAME;
+  }
+  if (useTlsFlag) {
+    connection.tls = {};
+  }
+  
+  return connection;
+}
+
+// Lazy initialization - get connection when needed
+let redisConnection: string | { host: string; port: number; password?: string } | null = null;
+
+function getRedisConnectionLazy() {
+  if (!redisConnection) {
+    redisConnection = getRedisConnection();
+    logger.info('🔌 BullMQ Redis connection configured', {
+      hasUrl: !!process.env.REDIS_URL,
+      hasHost: !!process.env.REDIS_HOST
+    });
+  }
+  return redisConnection;
+}
+
+// Queue options - use lazy initialization
+const getQueueOptions = (): QueueOptions => {
+  const connection = getRedisConnectionLazy();
+  return {
+    connection: connection as ConnectionOptions,
+    defaultJobOptions: {
+      attempts: 3,
+      backoff: {
+        type: 'exponential',
+        delay: 2000
+      },
+      removeOnComplete: {
+        age: 24 * 3600, // Keep completed jobs for 24 hours
+        count: 1000 // Keep last 1000 completed jobs
+      },
+      removeOnFail: {
+        age: 7 * 24 * 3600 // Keep failed jobs for 7 days
+      }
+    }
+  };
+};
+
+// Chat processing queue - lazy initialization
+let _chatQueue: Queue<ChatJobData, ChatJobResult> | null = null;
+let _priorityChatQueue: Queue<ChatJobData, ChatJobResult> | null = null;
+
+export function getChatQueue(): Queue<ChatJobData, ChatJobResult> {
+  if (!_chatQueue) {
+    _chatQueue = new Queue('chat-processing', getQueueOptions());
+    logger.info('✅ Chat queue initialized');
+  }
+  return _chatQueue;
+}
+
+export function getPriorityChatQueue(): Queue<ChatJobData, ChatJobResult> {
+  if (!_priorityChatQueue) {
+    _priorityChatQueue = new Queue('chat-processing-priority', {
+      ...getQueueOptions(),
+      defaultJobOptions: {
+        ...getQueueOptions().defaultJobOptions,
+        priority: 10 // Higher priority
+      }
+    });
+    logger.info('✅ Priority chat queue initialized');
+  }
+  return _priorityChatQueue;
+}
+
+// Export for backward compatibility (lazy getters)
+export const chatQueue = getChatQueue();
+export const priorityChatQueue = getPriorityChatQueue();
+
+/**
+ * Job data interface for chat processing
+ */
+export interface ChatJobData {
+  sessionId: string;
+  messageIndex: string | number; // Message index with timestamp for uniqueness (e.g., "1-1234567890" or 1)
+  message: string;
+  userId: string;
+  tenantId?: string;
+  searchOptions?: {
+    tenantId?: string;
+    docId?: string;
+    maxResults?: number;
+    minScore?: number;
+    searchType?: 'vector' | 'text' | 'hybrid';
+    displayLimit?: number;
+    llmLimit?: number;
+    model?: string;
+  };
+  searchMode?: 'all' | 'document' | 'web';
+  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
+}
+
+/**
+ * Job result interface
+ */
+export interface ChatJobResult {
+  success: boolean;
+  response?: {
+    text: string;
+    model: string;
+    usage?: {
+      inputTokens?: number;
+      outputTokens?: number;
+      totalTokens?: number;
+    };
+    sources?: any[];
+    documentMatches?: any[];
+    llmContextChunkIds?: string[];
+    similarFiles?: any[];
+    processingInfo?: any;
+    multiLoopResults?: any;
+  };
+  error?: string;
+  routingDecision?: string | {
+    needsRAG?: boolean;
+    needsWeb?: boolean;
+    useMemory?: boolean;
+    confidence?: number;
+    reasoning?: string;
+  };
+}
+
+/**
+ * Enqueue a chat message for processing
+ * 
+ * Job ID format: sessionId-messageIndex
+ * - messageIndex can be a number (1, 2, 3...) or string with timestamp ("1-1234567890")
+ * - Timestamp component ensures uniqueness and prevents race conditions
+ */
+export async function enqueueChatMessage(
+  data: ChatJobData,
+  priority: boolean = false
+): Promise<Job<ChatJobData, ChatJobResult>> {
+  const queue = priority ? getPriorityChatQueue() : getChatQueue();
+  
+  // Create unique job ID: sessionId-messageIndex
+  // If messageIndex is a string with timestamp, use it as-is
+  // If it's a number, convert to string
+  const messageIndexStr = typeof data.messageIndex === 'string' 
+    ? data.messageIndex 
+    : String(data.messageIndex);
+  const jobId = `${data.sessionId}-${messageIndexStr}`;
+  
+  const job = await queue.add(
+    'process-chat',
+    data,
+    {
+      jobId, // Use sessionId-messageIndex as unique job ID
+      priority: priority ? 10 : 1,
+      // Remove duplicate jobs if same jobId already exists (prevent duplicates)
+      removeOnComplete: {
+        age: 24 * 3600,
+        count: 1000
+      }
+    }
+  );
+  
+  logger.info('📥 Chat message enqueued:', {
+    jobId: job.id,
+    sessionId: data.sessionId,
+    messageIndex: data.messageIndex,
+    priority,
+    queue: priority ? 'priority' : 'standard'
+  });
+  
+  return job;
+}
+
+/**
+ * Get job status with enhanced error handling and stall detection
+ */
+export async function getJobStatus(jobId: string): Promise<{
+  id: string;
+  state: string;
+  progress?: number;
+  result?: ChatJobResult;
+  error?: string;
+  createdAt?: Date;
+  processedAt?: Date;
+  finishedAt?: Date;
+  delayed?: boolean;
+  stalled?: boolean;
+  waitTime?: number;
+  estimatedCompletion?: Date;
+} | null> {
+  // Check both queues
+  let job = await getChatQueue().getJob(jobId);
+  let queue = getChatQueue();
+  if (!job) {
+    job = await getPriorityChatQueue().getJob(jobId);
+    queue = getPriorityChatQueue();
+  }
+  
+  if (!job) {
+    return null;
+  }
+  
+  const state = await job.getState();
+  const progress = job.progress as number;
+  const result = job.returnvalue as ChatJobResult | undefined;
+  const failedReason = job.failedReason;
+  
+  // Check if job is stalled (active but hasn't updated in a while)
+  let stalled: boolean | undefined = undefined;
+  let waitTime: number | undefined;
+  let estimatedCompletion: Date | undefined;
+  
+  if (state === 'active' && job.processedOn) {
+    const timeSinceProcessed = Date.now() - job.processedOn;
+    const STALL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+    stalled = timeSinceProcessed > STALL_THRESHOLD_MS;
+    
+    if (stalled) {
+      logger.warn('Job appears stalled:', {
+        jobId,
+        timeSinceProcessed: Math.round(timeSinceProcessed / 1000),
+        progress
+      });
+    }
+  }
+  
+  if (state === 'waiting' || state === 'delayed') {
+    waitTime = Date.now() - job.timestamp;
+    
+    // Estimate completion based on average processing time (if we have metrics)
+    // Default estimate: 2 minutes for waiting jobs
+    const estimatedProcessingTime = 2 * 60 * 1000;
+    estimatedCompletion = new Date(Date.now() + estimatedProcessingTime);
+  }
+  
+  // Check if job is delayed (scheduled for future)
+  const delayed: boolean = state === 'delayed' || (!!job.opts?.delay && job.opts.delay > 0);
+  
+  return {
+    id: job.id!,
+    state,
+    progress,
+    result,
+    error: failedReason,
+    createdAt: new Date(job.timestamp),
+    processedAt: job.processedOn ? new Date(job.processedOn) : undefined,
+    finishedAt: job.finishedOn ? new Date(job.finishedOn) : undefined,
+    delayed,
+    stalled,
+    waitTime,
+    estimatedCompletion
+  };
+}
+
+/**
+ * Clean up old jobs
+ */
+export async function cleanupOldJobs(): Promise<void> {
+  try {
+    await getChatQueue().clean(24 * 3600 * 1000, 1000, 'completed');
+    await getChatQueue().clean(7 * 24 * 3600 * 1000, 100, 'failed');
+    await getPriorityChatQueue().clean(24 * 3600 * 1000, 1000, 'completed');
+    await getPriorityChatQueue().clean(7 * 24 * 3600 * 1000, 100, 'failed');
+    logger.info('✅ Cleaned up old queue jobs');
+  } catch (error) {
+    logger.error('❌ Failed to cleanup old jobs:', error);
+  }
+}
+
+/**
+ * Get queue metrics
+ */
+export async function getQueueMetrics(): Promise<{
+  waiting: number;
+  active: number;
+  completed: number;
+  failed: number;
+  delayed: number;
+  stalled?: number;
+}> {
+  const [waiting, active, completed, failed, delayed] = await Promise.all([
+    await getChatQueue().getWaitingCount(),
+    await getChatQueue().getActiveCount(),
+    await getChatQueue().getCompletedCount(),
+    await getChatQueue().getFailedCount(),
+    await getChatQueue().getDelayedCount()
+  ]);
+  
+  const [priorityWaiting, priorityActive, priorityCompleted, priorityFailed, priorityDelayed] = await Promise.all([
+    await getPriorityChatQueue().getWaitingCount(),
+    await getPriorityChatQueue().getActiveCount(),
+    await getPriorityChatQueue().getCompletedCount(),
+    await getPriorityChatQueue().getFailedCount(),
+    await getPriorityChatQueue().getDelayedCount()
+  ]);
+  
+  // Get stalled jobs count (jobs that are active but haven't updated in a while)
+  let stalled = 0;
+  try {
+    const standardJobs = await getChatQueue().getJobs(['active'], 0, 100);
+    const priorityJobs = await getPriorityChatQueue().getJobs(['active'], 0, 100);
+    const allActiveJobs = [...standardJobs, ...priorityJobs];
+    
+    const now = Date.now();
+    const STALL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+    
+    stalled = allActiveJobs.filter(job => {
+      const processedOn = job.processedOn;
+      if (!processedOn) return false;
+      const timeSinceProcessed = now - processedOn;
+      return timeSinceProcessed > STALL_THRESHOLD_MS;
+    }).length;
+  } catch (error) {
+    logger.warn('Failed to get stalled jobs count:', error);
+  }
+  
+  return {
+    waiting: waiting + priorityWaiting,
+    active: active + priorityActive,
+    completed: completed + priorityCompleted,
+    failed: failed + priorityFailed,
+    delayed: delayed + priorityDelayed,
+    ...(stalled > 0 ? { stalled } : {})
+  };
+}
+
+/**
+ * Check queue and worker health
+ * Returns health status including worker availability
+ */
+export async function getQueueHealth(): Promise<{
+  healthy: boolean;
+  queues: {
+    standard: { connected: boolean; hasWorkers: boolean };
+    priority: { connected: boolean; hasWorkers: boolean };
+  };
+  metrics: {
+    waiting: number;
+    active: number;
+    delayed: number;
+    stalled: number;
+    failed: number;
+  };
+  lastProcessed?: Date;
+  issues: string[];
+}> {
+  const issues: string[] = [];
+  let lastProcessed: Date | undefined;
+  
+  try {
+    const metrics = await getQueueMetrics();
+    
+    // Check if workers are processing jobs
+    // Workers are considered healthy if they've processed a job in the last 10 minutes
+    try {
+      const recentCompleted = await getChatQueue().getJobs(['completed'], 0, 1);
+      const priorityCompleted = await getPriorityChatQueue().getJobs(['completed'], 0, 1);
+      const allRecent = [...recentCompleted, ...priorityCompleted];
+      
+      if (allRecent.length > 0) {
+        const mostRecent = allRecent.sort((a, b) => 
+          (b.finishedOn || 0) - (a.finishedOn || 0)
+        )[0];
+        if (mostRecent.finishedOn) {
+          lastProcessed = new Date(mostRecent.finishedOn);
+          const timeSinceLastProcessed = Date.now() - mostRecent.finishedOn;
+          const WORKER_IDLE_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes
+          
+          if (timeSinceLastProcessed > WORKER_IDLE_THRESHOLD_MS && metrics.waiting > 0) {
+            issues.push(`Workers appear idle - last job processed ${Math.round(timeSinceLastProcessed / 1000 / 60)} minutes ago`);
+          }
+        }
+      } else if (metrics.waiting > 0) {
+        issues.push('No completed jobs found but jobs are waiting - workers may not be running');
+      }
+    } catch (error) {
+      logger.warn('Failed to check last processed time:', error);
+    }
+    
+    // Check for stalled jobs
+    if (metrics.stalled && metrics.stalled > 0) {
+      issues.push(`${metrics.stalled} job(s) appear stalled (active > 5 minutes)`);
+    }
+    
+    // Check for excessive failed jobs
+    if (metrics.failed > 100) {
+      issues.push(`High number of failed jobs: ${metrics.failed}`);
+    }
+    
+    // Check for excessive delayed jobs
+    if (metrics.delayed > 50) {
+      issues.push(`High number of delayed jobs: ${metrics.delayed}`);
+    }
+    
+    // Check queue connectivity
+    let standardConnected = false;
+    let priorityConnected = false;
+    try {
+      await getChatQueue().getWaitingCount();
+      standardConnected = true;
+    } catch (error) {
+      issues.push('Standard queue connection issue');
+    }
+    
+    try {
+      await getPriorityChatQueue().getWaitingCount();
+      priorityConnected = true;
+    } catch (error) {
+      issues.push('Priority queue connection issue');
+    }
+    
+    // Workers are considered available if jobs are being processed or no jobs waiting
+    const hasWorkers = lastProcessed !== undefined || metrics.waiting === 0;
+    
+    return {
+      healthy: issues.length === 0 && standardConnected && priorityConnected,
+      queues: {
+        standard: { connected: standardConnected, hasWorkers },
+        priority: { connected: priorityConnected, hasWorkers }
+      },
+      metrics: {
+        waiting: metrics.waiting,
+        active: metrics.active,
+        delayed: metrics.delayed || 0,
+        stalled: metrics.stalled || 0,
+        failed: metrics.failed
+      },
+      lastProcessed,
+      issues
+    };
+  } catch (error: any) {
+    logger.error('Failed to get queue health:', error);
+    return {
+      healthy: false,
+      queues: {
+        standard: { connected: false, hasWorkers: false },
+        priority: { connected: false, hasWorkers: false }
+      },
+      metrics: {
+        waiting: 0,
+        active: 0,
+        delayed: 0,
+        stalled: 0,
+        failed: 0
+      },
+      issues: [`Health check failed: ${error.message}`]
+    };
+  }
+}
+
+/**
+ * Gracefully close queues
+ */
+export async function closeQueues(): Promise<void> {
+  try {
+    if (_chatQueue) {
+      await _chatQueue.close();
+    }
+    if (_priorityChatQueue) {
+      await _priorityChatQueue.close();
+    }
+    logger.info('✅ Queues closed');
+  } catch (error) {
+    logger.error('❌ Error closing queues:', error);
+  }
+}
+

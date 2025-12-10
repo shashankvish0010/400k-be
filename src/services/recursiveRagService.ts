@@ -6,12 +6,13 @@
 
 import { RecursiveRetrievalOptions, RetrievalResult } from '../types/retrievalStrategies';
 import { TaskPlan, SubTask } from '../types/taskPlanning';
-import { SearchResult, searchChunksHybrid } from './searchService';
+import { SearchResult, searchChunksHybrid, searchChunksExhaustive } from './searchService';
 import { contextualRetrieve } from './contextualRetrievalService';
 import { multiQueryRetrieve } from './multiQueryRagService';
-import { extractDirectQuestion, generateSubQuestions, aceRetrieve } from './aceStrategyService';
+import { extractDirectQuestion, generateSubQuestions, extractDirectQuestionAndSubQuestions, aceRetrieve } from './aceStrategyService';
 import { extractStructuredEntities, StructuredEntity } from './structuredExtractionService';
 import { filterEntities, FilterCriteria } from './filteringService';
+import { FEATURE_FLAGS } from '../config/featureFlags';
 import logger from '../utils/logger';
 
 // Lazy import to avoid circular dependencies
@@ -147,9 +148,22 @@ export async function recursiveRetrieve(
     // Limit results (only if not exhaustive)
     const characteristics = options.querySpec?.retrievalCharacteristics;
     const requiresExhaustive = characteristics?.requiresExhaustiveRetrieval === true;
+    
+    // For exhaustive retrieval, use maxRetrievalSize from characteristics if available
+    const effectiveMaxSize = requiresExhaustive 
+      ? (characteristics?.maxRetrievalSize || 5000)  // High limit for exhaustive
+      : (options.maxResults || 100);  // Increased default from 50 to 100
+    
     const limitedResults = requiresExhaustive
-      ? finalChunks
-      : finalChunks.slice(0, options.maxResults || 50);
+      ? finalChunks.slice(0, effectiveMaxSize) // Still respect maxRetrievalSize but use higher limit
+      : finalChunks.slice(0, effectiveMaxSize);
+    
+    if (requiresExhaustive) {
+      logger.info('✅ Exhaustive retrieval enabled for recursive - using high limit:', {
+        totalChunks: limitedResults.length,
+        maxRetrievalSize: effectiveMaxSize
+      });
+    }
 
     // Build document summary
     const documents = buildDocumentSummary(limitedResults);
@@ -200,15 +214,37 @@ export async function executeSubTask(
     const contextualQuery = buildContextualQuery(subTask, previousResults);
     
     // Log the query being used for OpenSearch
-    console.log(`🔍 OpenSearch Query: "${contextualQuery}"`);
 
     // Execute search based on strategy
     switch (subTask.searchStrategy) {
       case 'ace':
         // ACE Strategy: Extract direct question, generate sub-questions, and perform parallel retrieval
         logger.info(`🎯 Executing ACE strategy for sub-task ${subTask.step}`);
-        const { directQuestion } = await extractDirectQuestion(contextualQuery);
-        const { subQuestions } = await generateSubQuestions(contextualQuery, directQuestion);
+        
+        // Use combined extraction if feature flag enabled
+        let directQuestion: string;
+        let subQuestions: string[];
+        
+        if (FEATURE_FLAGS.ENABLE_COMBINED_ACE_EXTRACTION) {
+          try {
+            const combined = await extractDirectQuestionAndSubQuestions(contextualQuery);
+            directQuestion = combined.directQuestion;
+            subQuestions = combined.subQuestions;
+          } catch (error) {
+            logger.warn('⚠️ Combined ACE extraction failed, falling back to separate calls:', error);
+            // Fallback to separate calls
+            const directQuestionResult = await extractDirectQuestion(contextualQuery);
+            directQuestion = directQuestionResult.directQuestion;
+            const subQuestionsResult = await generateSubQuestions(contextualQuery, directQuestion);
+            subQuestions = subQuestionsResult.subQuestions;
+          }
+        } else {
+          // Use separate calls (existing behavior)
+          const directQuestionResult = await extractDirectQuestion(contextualQuery);
+          directQuestion = directQuestionResult.directQuestion;
+          const subQuestionsResult = await generateSubQuestions(contextualQuery, directQuestion);
+          subQuestions = subQuestionsResult.subQuestions;
+        }
         
         // Check for exhaustive retrieval
         const characteristics = options.querySpec?.retrievalCharacteristics;
@@ -244,7 +280,7 @@ export async function executeSubTask(
       case 'multi-query':
         const multiQueryResult = await multiQueryRetrieve(contextualQuery, {
           query: contextualQuery,
-          numVariations: 3,
+          numVariations: 2,  // ✅ FIX: Reduced from 3 to 2 to avoid OpenSearch nested clause limit
           maxResults: options.maxResults || 50,
           tenantId: options.tenantId,
           docId: options.docId,
@@ -279,7 +315,6 @@ export async function executeSubTask(
         const requiresExhaustive = char?.requiresExhaustiveRetrieval === true;
         
         if (requiresExhaustive) {
-          const { searchChunksExhaustive } = await import('./searchService');
           return await searchChunksExhaustive(vector, contextualQuery, {
             size: maxSize,
             tenantId: options.tenantId,

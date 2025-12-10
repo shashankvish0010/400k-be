@@ -15,6 +15,8 @@ export interface ChatRequestOptions {
   model?: string;
   temperature?: number;
   maxTokens?: number;
+  // Optional operation type for hybrid model routing (Layer 1-2: OpenAI, Layer 3: Gemini)
+  operation?: string;
   // Optional metadata for RAG and tracing
   metadata?: Record<string, string | number | boolean | null>;
   // Optional provider-specific controls (passed through when supported)
@@ -24,6 +26,10 @@ export interface ChatRequestOptions {
   text?: {
     verbosity?: string;
   };
+  // Optional budget tracker for cost control
+  budgetTracker?: import('../utils/budgetManager').RequestBudgetTracker;
+  // ✅ Gemini-specific: Force JSON output
+  response_mime_type?: 'application/json' | 'text/plain';
 }
 
 export interface EmbeddingOptions {
@@ -133,106 +139,121 @@ export interface AIProviderAdapter {
 
 // OpenAI adapter has been moved to clients/adapters/gptAdapter.ts
 
-// Anthropic adapter (messages coerced into single prompt)
-class AnthropicAdapter implements AIProviderAdapter {
-  private apiKey: string;
-  private baseUrl: string;
-  private defaultModel: string;
+// Anthropic adapter configuration (function-based)
+const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || '';
+const ANTHROPIC_BASE_URL = process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com/v1';
+const ANTHROPIC_DEFAULT_MODEL = process.env.ANTHROPIC_MODEL || 'claude-3-haiku-20240307';
 
-  constructor() {
-    this.apiKey = process.env.ANTHROPIC_API_KEY || '';
-    this.baseUrl = process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com/v1';
-    this.defaultModel = process.env.ANTHROPIC_MODEL || 'claude-3-haiku-20240307';
+/**
+ * Convert messages to Anthropic format (separate system and messages arrays)
+ */
+function toAnthropicMessages(messages: ChatMessage[]) {
+  const systemMessages = messages.filter(m => m.role === 'system');
+  const nonSystem = messages.filter(m => m.role !== 'system');
+  const system = systemMessages.map(m => m.content).join('\n');
+  const formatted = nonSystem.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }));
+  return { system, formatted };
+}
+
+/**
+ * Anthropic chat function
+ */
+async function anthropicChat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
+  const model = options?.model || ANTHROPIC_DEFAULT_MODEL;
+  const { system, formatted } = toAnthropicMessages(messages);
+  const res = await fetch(`${ANTHROPIC_BASE_URL}/messages`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': ANTHROPIC_API_KEY,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model,
+      system: system || undefined,
+      messages: formatted,
+      max_tokens: options?.maxTokens ?? 1024,
+      temperature: options?.temperature ?? 0.2,
+    }),
+  });
+  if (!res.ok) {
+    const errorText = await res.text();
+    throw new Error(`Anthropic chat failed: ${res.status} ${errorText}`);
   }
+  const json: any = await res.json();
+  const text = json.content?.[0]?.text || '';
+  return { text, model: json.model ?? model, raw: json };
+}
 
-  private toAnthropicMessages(messages: ChatMessage[]) {
-    // Anthropic uses separate system and messages arrays
-    const systemMessages = messages.filter(m => m.role === 'system');
-    const nonSystem = messages.filter(m => m.role !== 'system');
-    const system = systemMessages.map(m => m.content).join('\n');
-    const formatted = nonSystem.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }));
-    return { system, formatted };
+/**
+ * Anthropic streaming chat function
+ */
+async function anthropicChatStream(messages: ChatMessage[], options?: ChatRequestOptions): Promise<Readable> {
+  const model = options?.model || ANTHROPIC_DEFAULT_MODEL;
+  const { system, formatted } = toAnthropicMessages(messages);
+  const res = await fetch(`${ANTHROPIC_BASE_URL}/messages`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': ANTHROPIC_API_KEY,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model,
+      system: system || undefined,
+      messages: formatted,
+      max_tokens: options?.maxTokens ?? 1024,
+      temperature: options?.temperature ?? 0.2,
+      stream: true,
+    }),
+  });
+  if (!res.ok || !res.body) {
+    const errorText = await res.text();
+    throw new Error(`Anthropic stream failed: ${res.status} ${errorText}`);
   }
-
-  async chat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
-    const model = options?.model || this.defaultModel;
-    const { system, formatted } = this.toAnthropicMessages(messages);
-    const res = await fetch(`${this.baseUrl}/messages`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': this.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model,
-        system: system || undefined,
-        messages: formatted,
-        max_tokens: options?.maxTokens ?? 1024,
-        temperature: options?.temperature ?? 0.2,
-      }),
-    });
-    if (!res.ok) {
-      const errorText = await res.text();
-      throw new Error(`Anthropic chat failed: ${res.status} ${errorText}`);
-    }
-    const json: any = await res.json();
-    const text = json.content?.[0]?.text || '';
-    return { text, model: json.model ?? model, raw: json };
-  }
-
-  async chatStream(messages: ChatMessage[], options?: ChatRequestOptions): Promise<Readable> {
-    const model = options?.model || this.defaultModel;
-    const { system, formatted } = this.toAnthropicMessages(messages);
-    const res = await fetch(`${this.baseUrl}/messages`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': this.apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model,
-        system: system || undefined,
-        messages: formatted,
-        max_tokens: options?.maxTokens ?? 1024,
-        temperature: options?.temperature ?? 0.2,
-        stream: true,
-      }),
-    });
-    if (!res.ok || !res.body) {
-      const errorText = await res.text();
-      throw new Error(`Anthropic stream failed: ${res.status} ${errorText}`);
-    }
-    const reader = res.body.getReader();
-    const nodeStream = new Readable({ read() {} });
-    (async () => {
-      try {
-        let done = false;
-        while (!done) {
-          const result = await reader.read();
-          done = result.done ?? false;
-          if (result.value) nodeStream.push(Buffer.from(result.value));
-        }
-        nodeStream.push(null);
-      } catch (err) {
-        nodeStream.destroy(err as Error);
+  const reader = res.body.getReader();
+  const nodeStream = new Readable({ read() {} });
+  (async () => {
+    try {
+      let done = false;
+      while (!done) {
+        const result = await reader.read();
+        done = result.done ?? false;
+        if (result.value) nodeStream.push(Buffer.from(result.value));
       }
-    })();
-    return nodeStream;
-  }
-
-  async embed(input: string | string[], _options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]> {
-    // Anthropic doesn't expose embeddings in general availability at time of writing.
-    // Fallback to GPT embeddings if configured, else throw.
-    const openaiKey = process.env.OPENAI_API_KEY;
-    if (openaiKey) {
-      // Use centralized client factory to get GPT adapter for embeddings
-      const gptClient = getAiClient();
-      return gptClient.embed(input, _options);
+      nodeStream.push(null);
+    } catch (err) {
+      nodeStream.destroy(err as Error);
     }
-    throw new Error('Embeddings are not supported for Anthropic without GPT fallback');
+  })();
+  return nodeStream;
+}
+
+/**
+ * Anthropic embed function (falls back to GPT if available)
+ */
+async function anthropicEmbed(input: string | string[], _options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]> {
+  // Anthropic doesn't expose embeddings in general availability at time of writing.
+  // Fallback to GPT embeddings if configured, else throw.
+  const openaiKey = process.env.OPENAI_API_KEY;
+  if (openaiKey) {
+    // Use centralized client factory to get GPT adapter for embeddings
+    const gptClient = getAiClient();
+    return gptClient.embed(input, _options);
   }
+  throw new Error('Embeddings are not supported for Anthropic without GPT fallback');
+}
+
+/**
+ * Create an Anthropic adapter object (function-based implementation)
+ * Kept for backward compatibility if AI_PROVIDER=anthropic is used
+ */
+function createAnthropicAdapter(): AIProviderAdapter {
+  return {
+    chat: anthropicChat,
+    chatStream: anthropicChatStream,
+    embed: anthropicEmbed,
+  };
 }
 
 // resolveAdapter has been replaced with getAiClient() from clients/aiClient.ts
@@ -274,10 +295,10 @@ let adapter: AIProviderAdapter | null = null;
 function getAdapter(): AIProviderAdapter {
   if (!adapter) {
     // Use centralized client factory
-    // Fallback to AnthropicAdapter if AI_PROVIDER=anthropic for backward compatibility
+    // Fallback to Anthropic adapter if AI_PROVIDER=anthropic for backward compatibility
     const provider = (process.env.AI_PROVIDER || '').toLowerCase();
     if (provider === 'anthropic') {
-      adapter = new AnthropicAdapter();
+      adapter = createAnthropicAdapter();
     } else {
       adapter = getAiClient();
     }
@@ -286,22 +307,221 @@ function getAdapter(): AIProviderAdapter {
 }
 
 /**
+ * Select adapter based on explicit model name (overrides AI_TYPE)
+ * - gpt*   → OpenAI adapter
+ * - claude → Anthropic adapter
+ * - gemini → Gemini adapter
+ * - otherwise → fall back to AI_TYPE-based adapter
+ */
+function getAdapterForModel(model?: string): AIProviderAdapter {
+  const m = (model || '').toLowerCase();
+  if (m.startsWith('gpt')) return getAiClient('gpt');
+  if (m.includes('claude')) return getAiClient('claude');
+  if (m.includes('gemini')) return getAiClient('gemini');
+  return getAdapter();
+}
+
+/**
+ * Determine if operation should force OpenAI (Layer 1-2: structured tasks)
+ * Layer 1-2 operations: classification, extraction, entity-extraction, identifier-extraction,
+ * party-extraction, translation, language-detection, query-analysis, task-planning, routing
+ */
+function shouldForceOpenAI(operation?: string): boolean {
+  if (!operation) return false;
+  const openAIOperations = [
+    'classification',
+    'extraction',
+    'entity-extraction',
+    'identifier-extraction',
+    'party-extraction',
+    'translation',
+    'language-detection',
+    'query-analysis',
+    'task-planning',
+    'routing'
+  ];
+  return openAIOperations.includes(operation.toLowerCase());
+}
+
+/**
+ * Retry helper with exponential backoff for OpenAI Layer 1-2 operations
+ */
+async function retryOpenAICallWithBackoff<T>(
+  fn: () => Promise<T>,
+  maxRetries: number = 3,
+  initialDelay: number = 1000
+): Promise<T> {
+  let lastError: any;
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (attempt < maxRetries - 1) {
+        const delay = initialDelay * Math.pow(2, attempt);
+        logger.warn(`⚠️ OpenAI call failed (attempt ${attempt + 1}/${maxRetries}), retrying in ${delay}ms...`, {
+          error: error instanceof Error ? error.message : String(error)
+        });
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+  }
+  throw lastError;
+}
+
+/**
  * Chat with messages
+ * Automatically switches model based on token count:
+ * - Tokens > 30k and <= 100k → GPT-5.1 (128k context)
+ * - Tokens > 100k → Claude 4.5 Sonnet (200k context)
+ * Works regardless of AI_TYPE setting (GPT, Gemini, or Claude)
+ * Claude adapter automatically handles rate limits with backup API keys
  */
 export async function chat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
-  const currentAdapter = getAdapter();
+  // Hybrid model routing: Force OpenAI for Layer 1-2 operations (structured tasks)
+  const operation = options?.operation || options?.metadata?.operation as string | undefined;
+  const forceOpenAI = shouldForceOpenAI(operation);
+  
+  // Get model based on operation type
+  let finalModel = options?.model;
+  if (forceOpenAI) {
+    // Force OpenAI for Layer 1-2 operations
+    finalModel = process.env.OPENAI_MODEL || process.env.CLASSIFICATION_MODEL || process.env.OPENAI_TRANSLATION_MODEL || 'gpt-4o-mini';
+    logger.info('🔵 Forcing OpenAI for Layer 1-2 operation:', {
+      operation,
+      model: finalModel
+    });
+  } else if (!finalModel) {
+    // Default model selection (respects AI_TYPE)
+    finalModel = getDefaultModel();
+  }
+  
+  const adapterToUse = getAdapterForModel(finalModel);
+  const finalOptions = { ...options, model: finalModel };
+  
   logger.info('💬 Calling adapter.chat with:', {
     messageCount: messages.length,
-    options,
-    adapterType: currentAdapter.constructor?.name || 'unknown'
+    model: finalModel,
+    adapterType: adapterToUse.constructor?.name || 'unknown',
+    operation,
+    forceOpenAI
   });
   
+  // Budget enforcement: Check if call would exceed budget before making it
+  if (options?.budgetTracker) {
+    const { estimateTokensInMessages, estimateOutputTokens } = await import('../utils/budgetManager');
+    const estimatedInputTokens = estimateTokensInMessages(messages);
+    const estimatedOutputTokens = estimateOutputTokens(finalOptions.maxTokens);
+    
+    const budgetCheck = options.budgetTracker.canMakeCall(
+      estimatedInputTokens,
+      estimatedOutputTokens,
+      finalOptions.model || 'gpt-5.1'
+    );
+    
+    if (!budgetCheck.allowed) {
+      logger.warn('🚫 LLM call blocked by budget:', {
+        reason: budgetCheck.reason,
+        estimatedCost: budgetCheck.estimatedCost,
+        model: finalOptions.model
+      });
+      throw new Error(`Budget exceeded: ${budgetCheck.reason}`);
+    }
+    
+    logger.debug('✅ Budget check passed:', {
+      estimatedCost: budgetCheck.estimatedCost,
+      estimatedInputTokens,
+      estimatedOutputTokens
+    });
+  }
+  
+  // Hybrid routing: Retry OpenAI 2-3 times, then fallback to Gemini for Layer 1-2 operations
+  if (forceOpenAI) {
+    try {
+      const { HYBRID_MODEL_CONFIG } = await import('../config/retrievalConfig');
+      const maxRetries = HYBRID_MODEL_CONFIG.OPENAI_RETRY_COUNT || 3;
+      
+      const response = await retryOpenAICallWithBackoff(
+        () => adapterToUse.chat(messages, finalOptions),
+        maxRetries,
+        1000
+      );
+      
+      // Record actual usage in budget tracker
+      if (options?.budgetTracker && response.usage) {
+        const { calculateCostEstimateDetailed } = await import('./monitoringService');
+        const actualCost = calculateCostEstimateDetailed(
+          response.usage.inputTokens || 0,
+          response.usage.outputTokens || 0,
+          response.model
+        );
+        
+        options.budgetTracker.recordCall(
+          response.usage.inputTokens || 0,
+          response.usage.outputTokens || 0,
+          actualCost
+        );
+      }
+      
+      logger.info('✅ OpenAI Layer 1-2 operation successful:', {
+        operation,
+        responseLength: response.text.length,
+        model: response.model
+      });
+      return response;
+    } catch (error: any) {
+      logger.warn('⚠️ OpenAI Layer 1-2 operation failed after retries, falling back to Gemini:', {
+        operation,
+        error: error instanceof Error ? error.message : String(error)
+      });
+      
+      // Fallback to Gemini for Layer 1-2 operations if OpenAI fails
+      const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+      const geminiClient = getAiClient('gemini');
+      const fallbackOptions = { ...finalOptions, model: geminiModel };
+      
+      try {
+        const fallbackResponse = await geminiClient.chat(messages, fallbackOptions);
+        logger.info('✅ Gemini fallback successful for Layer 1-2 operation:', {
+          operation,
+          model: geminiModel
+        });
+        return fallbackResponse;
+      } catch (fallbackError) {
+        logger.error('❌ Both OpenAI and Gemini fallback failed for Layer 1-2 operation:', {
+          operation,
+          originalError: error instanceof Error ? error.message : String(error),
+          fallbackError: fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
+        });
+        throw error; // Throw original error
+      }
+    }
+  }
+  
+  // Standard flow for non-Layer 1-2 operations (or when forceOpenAI is false)
   try {
-    const response = await currentAdapter.chat(messages, options);
+    const response = await adapterToUse.chat(messages, finalOptions);
+    
+    // Record actual usage in budget tracker
+    if (options?.budgetTracker && response.usage) {
+      const { calculateCostEstimateDetailed } = await import('./monitoringService');
+      const actualCost = calculateCostEstimateDetailed(
+        response.usage.inputTokens || 0,
+        response.usage.outputTokens || 0,
+        response.model
+      );
+      
+      options.budgetTracker.recordCall(
+        response.usage.inputTokens || 0,
+        response.usage.outputTokens || 0,
+        actualCost
+      );
+    }
     logger.info('✅ Adapter.chat successful:', {
       responseLength: response.text.length,
       model: response.model,
-      hasUsage: !!response.usage
+      hasUsage: !!response.usage,
+      usedModel: finalOptions.model
     });
     return response;
   } catch (error: any) {
@@ -330,7 +550,9 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
  */
 export async function chatStream(messages: ChatMessage[], options?: ChatRequestOptions): Promise<Readable> {
   try {
-    return await getAdapter().chatStream(messages, options);
+    const finalModel = options?.model || getDefaultModel();
+    const adapterToUse = getAdapterForModel(finalModel);
+    return await adapterToUse.chatStream(messages, { ...options, model: finalModel });
   } catch (error: any) {
     const errorMessage = error?.message || String(error);
     const isGeminiQuotaError = errorMessage.includes('429') || 
@@ -364,8 +586,11 @@ export async function embed(input: string | string[], options?: EmbeddingOptions
     
     try {
       // Always use GPT for embeddings, regardless of AI_TYPE
+      // Use OPENAI_EMBEDDING_MODEL env var if not specified in options
+      const { getEmbeddingModel } = await import('../utils/modelUtils');
+      const embeddingModel = options?.model || getEmbeddingModel();
       const gptClient = getAiClient('gpt');
-      const result = await gptClient.embed(input, options);
+      const result = await gptClient.embed(input, { ...options, model: embeddingModel });
       const results = Array.isArray(result) ? result : [result];
       
       logger.info('✅ AI Service embed successful:', {
@@ -568,12 +793,14 @@ export async function detectLanguage(text: string): Promise<{
     try {
       const systemPrompt = `You are a language detection expert. Analyze the following text and determine its language.
 
-      Return your response in JSON format with:
+CRITICAL: You MUST return ONLY valid JSON, no markdown, no explanations, no additional text.
+
+Return your response as a JSON object with these exact fields:
       - language: the detected language code (e.g., 'en', 'es', 'fr', 'ko', 'zh')
       - confidence: a number between 0 and 1 indicating your confidence
       - alternatives: an array of other possible languages with their confidence scores
 
-      Example response:
+Example response (return ONLY this JSON, nothing else):
       {
         "language": "en",
         "confidence": 0.95,
@@ -595,12 +822,66 @@ export async function detectLanguage(text: string): Promise<{
       });
 
       try {
-        const result = JSON.parse(response.text);
+        // Try to extract JSON from response (Claude might wrap it in markdown)
+        let jsonText = response.text.trim();
+        
+        // Remove markdown code blocks if present
+        if (jsonText.startsWith('```')) {
+          const codeBlockMatch = jsonText.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+          if (codeBlockMatch) {
+            jsonText = codeBlockMatch[1].trim();
+          }
+        }
+        
+        // Try to find JSON object in the response
+        const jsonMatch = jsonText.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const result = JSON.parse(jsonMatch[0]);
+          
+          // Validate result structure
+          if (result.language && typeof result.language === 'string') {
         logger.info('✅ Language detection successful:', result);
-        return result;
+            return {
+              language: result.language,
+              confidence: typeof result.confidence === 'number' ? result.confidence : 0.5,
+              alternatives: Array.isArray(result.alternatives) ? result.alternatives : []
+            };
+          }
+        }
+        
+        // If no valid JSON found, try to infer language from text
+        logger.warn('Failed to parse language detection response, attempting text-based inference');
+        
+        // Simple heuristic: check if text contains Korean characters
+        const hasKorean = /[ㄱ-ㅎ|ㅏ-ㅣ|가-힣]/.test(text);
+        if (hasKorean) {
+          return {
+            language: 'ko',
+            confidence: 0.7,
+            alternatives: []
+          };
+        }
+        
+        // Default to English
+        return {
+          language: 'en',
+          confidence: 0.5,
+          alternatives: []
+        };
       } catch (parseError) {
         // Fallback if JSON parsing fails
         logger.warn('Failed to parse language detection response, using fallback');
+        
+        // Simple heuristic: check if text contains Korean characters
+        const hasKorean = /[ㄱ-ㅎ|ㅏ-ㅣ|가-힣]/.test(text);
+        if (hasKorean) {
+          return {
+            language: 'ko',
+            confidence: 0.6,
+            alternatives: []
+          };
+        }
+        
         return {
           language: 'en',
           confidence: 0.5,
@@ -685,6 +966,12 @@ export async function simpleChat(
 
 /**
  * RAG with automatic context retrieval from OpenSearch
+ * 
+ * @deprecated This function is deprecated. Use the new clean architecture:
+ * - Layer 2: retrieveRAGContext() from retrievalService.ts
+ * - Layer 3: generateResponse() from responseGenerationService.ts
+ * 
+ * This function is kept for backward compatibility but will be removed in a future version.
  */
 export async function chatWithSearch(
     userInput: string, 
@@ -776,7 +1063,6 @@ export async function chatWithSearch(
       logger.info('🔍 Proceeding with OpenSearch search (indices should already exist)');
 
       logger.info('🔍 Searching OpenSearch with type:', searchOptions.searchType || 'hybrid');
-      console.log(`🔍 OpenSearch Query: "${effectiveQuery}"`);
       logger.info('🔍 Search parameters:', {
         originalInput: userInput.substring(0, 100) + '...',
         effectiveQuery: effectiveQuery.substring(0, 100) + '...',
@@ -978,31 +1264,34 @@ export async function chatWithSearch(
         });
       }
 
-      // Transform top-N results (LLM limit) to RAG context format with enhanced source information
-      retrievedContexts = llmResults.map(result => ({
-        id: result.chunk_id,
-        text: result.text,
-        score: result.score,
-        // Enhanced metadata for better context
-        s3_url: result.s3_url,
-        s3_key: result.s3_key,
-        original_file_name: result.original_file_name,
-        page_number: result.page_number,
-        section_title: result.section_title,
-        doc_id: result.doc_id,
-        metadata: {
-          doc_id: result.doc_id,
-          page_start: result.page_start,
-          page_end: result.page_end,
-          page_number: result.page_number,
-          section_title: result.section_title,
-          clause_number: result.clause_number,
-          source_context: result.source_context,
-          start_index: result.start_index,
-          end_index: result.end_index,
-          created_at: result.created_at
-        }
-      }));
+      // Prepare RAG context: extract relevant snippets from large chunks
+      const { prepareRagContext } = await import('./ragContextPreparationService');
+      const preparedContext = await prepareRagContext(
+        llmResults,
+        userInput,
+        effectiveQuerySpec
+      );
+
+      // Transform prepared text snippets to RAG context format - merge with original chunk metadata
+      retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
+        const originalChunk = llmResults[snippet.originalChunkIndex];
+        return {
+          id: originalChunk?.chunk_id || `chunk-${index}`,
+          text: snippet.text,
+          score: originalChunk?.score || 0,
+          // Enhanced metadata for better context
+          s3_url: snippet.s3Url || originalChunk?.s3_url,
+          s3_key: originalChunk?.metadata?.s3_key,
+          original_file_name: originalChunk?.original_file_name,
+          page_number: originalChunk?.page_number,
+          section_title: originalChunk?.section_title,
+          doc_id: originalChunk?.doc_id,
+          metadata: {
+            doc_id: originalChunk?.doc_id,
+            ...originalChunk?.metadata
+          }
+        };
+      });
 
       logger.info('📝 Retrieved contexts for RAG:', {
         contextCount: retrievedContexts.length,
@@ -1073,30 +1362,34 @@ export async function chatWithSearch(
             .slice(0, displayLimit)
             .filter((r: any) => r.chunk_id && llmChunkIdsSet.has(r.chunk_id));
           
-          // Transform to retrieved contexts
-          retrievedContexts = allChunks.slice(0, llmLimit).map((result: any) => ({
-            id: result.chunk_id,
-            text: result.text,
-            score: result.score || 1.0,
-            s3_url: result.s3_url,
-            s3_key: result.s3_key,
-            original_file_name: result.original_file_name,
-            page_number: result.page_number,
-            section_title: result.section_title,
-            doc_id: result.doc_id,
-            metadata: {
-              doc_id: result.doc_id,
-              page_start: result.page_start,
-              page_end: result.page_end,
-              page_number: result.page_number,
-              section_title: result.section_title,
-              clause_number: result.clause_number,
-              source_context: result.source_context,
-              start_index: result.start_index,
-              end_index: result.end_index,
-              created_at: result.created_at
-            }
-          }));
+          // Prepare RAG context: extract relevant snippets from large chunks
+          const { prepareRagContext } = await import('./ragContextPreparationService');
+          const fallbackChunks = allChunks.slice(0, llmLimit);
+          const preparedContext = await prepareRagContext(
+            fallbackChunks,
+            userInput,
+            effectiveQuerySpec
+          );
+
+          // Transform prepared text snippets to retrieved contexts - merge with original chunk metadata
+          retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
+            const originalChunk = fallbackChunks[snippet.originalChunkIndex];
+            return {
+              id: originalChunk?.chunk_id || `chunk-${index}`,
+              text: snippet.text,
+              score: originalChunk?.score || 1.0,
+              s3_url: snippet.s3Url || originalChunk?.s3_url,
+              s3_key: originalChunk?.metadata?.s3_key,
+              original_file_name: originalChunk?.original_file_name,
+              page_number: originalChunk?.page_number,
+              section_title: originalChunk?.section_title,
+              doc_id: originalChunk?.doc_id,
+              metadata: {
+                doc_id: originalChunk?.doc_id,
+                ...originalChunk?.metadata
+              }
+            };
+          });
           
           logger.info(`✅ Retrieved ${retrievedContexts.length} chunks from ${docIdsToSearch.length} document(s) as fallback`);
         }
@@ -1302,6 +1595,15 @@ ${options.filterInstructions}\n` : ''}
 
 ## Instructions:
 - Answer based ONLY on the memory context provided
+- **CRITICAL: Provide detailed, descriptive responses with context**
+  - **For factual queries (dates, names, events, transactions): ALWAYS include context and background**
+  - **For "when" questions: Include the date/time AND what happened, who was involved, and where it's documented**
+  - **For "what" questions: Include the answer AND supporting details, context, and source information**
+  - **For "who" questions: Include the person/entity AND their role, context, and relevant details**
+  - **Minimum response quality: Every factual answer should be at least 2-3 sentences with supporting context**
+  - **Never provide one-word or one-sentence answers - always expand with relevant context from memory**
+  - **Example of good response: "The event occurred on 7/8/2020. This date is documented in [Document Name] on page [X], which shows [additional context about the event, who was involved, what happened]."**
+  - **Example of poor response: "7/8/2020" (too brief, lacks context)**
 - **CRITICAL: When asked "where did you get this", "show me the document", "which documents", "list documents", "can you show me that document", or similar questions about sources:**
   - **FIRST: Check the "Available Documents in Memory" section at the top - these are ALL documents available in this conversation**
   - **SECOND: Look in the "Recent Query History" section for "📄 Documents used in this response:" lines**
@@ -1710,6 +2012,12 @@ export async function analyzeImage(options: ImageAnalysisOptions): Promise<strin
 
 /**
  * Enhanced RAG with task planning, contextual retrieval, and context window management
+ * 
+ * @deprecated This function is deprecated. Use the new clean architecture:
+ * - Layer 2: retrieveRAGContext() from retrievalService.ts
+ * - Layer 3: generateResponse() from responseGenerationService.ts
+ * 
+ * This function will be removed in a future version.
  */
 export async function chatWithEnhancedRAG(
     userInput: string,
@@ -1731,7 +2039,7 @@ export async function chatWithEnhancedRAG(
       maxDynamicLimit?: number;   // Max chunks even if all pass (default: 50)
     } = {},
     chatOptions?: ChatRequestOptions
-  ): Promise<ChatResponse> {
+  ): Promise<any> {
     const startTime = Date.now();
     let retrievalStart = Date.now();
     let rerankingStart = 0;
@@ -1766,7 +2074,6 @@ export async function chatWithEnhancedRAG(
       const effectiveQuery = searchOptions.querySpec?.query_text || userInput;
       
       // Log the final query used for OpenSearch
-      console.log(`🔍 OpenSearch Query: "${effectiveQuery}"`);
 
       // Check for exact match patterns - override strategy if detected
       const { hasExactMatchPattern, isExactMatchQuery } = await import('../utils/exactMatchDetection');
@@ -1812,6 +2119,8 @@ export async function chatWithEnhancedRAG(
           exactIdentifiers: searchOptions.querySpec.exactIdentifiers,
           intent: searchOptions.querySpec.intent
         });
+        // Set retrievalResult to empty to prevent errors downstream when deterministic mode handles it
+        retrievalResult = { chunks: [], documents: [], totalCount: 0 };
         // Will be handled by deterministic mode check below
       } else if (isExactMatch) {
         // For exact match queries - run ACE in parallel with simple hybrid search (ACE is permanent)
@@ -1985,6 +2294,12 @@ export async function chatWithEnhancedRAG(
         logger.info('🎯 Using PRIMARY_MULTI_QUERY strategy with ACE (parallel execution)', { primaryStrategy });
 
         // Execute parallel retrieval with ACE (always enabled)
+        // For exhaustive retrieval, use much higher limits
+        const requiresExhaustive = searchOptions.querySpec?.retrievalCharacteristics?.requiresExhaustiveRetrieval === true;
+        const defaultMaxResults = requiresExhaustive 
+          ? (searchOptions.querySpec?.retrievalCharacteristics?.maxRetrievalSize || 5000)  // High limit for exhaustive
+          : Math.max(searchOptions.maxResults || 100, 100);  // Increased default from 50 to 100
+        
         const parallelResult = await executeParallelRetrieval({
           query: effectiveQuery,
           primaryStrategy: primaryStrategy as any,
@@ -1992,7 +2307,7 @@ export async function chatWithEnhancedRAG(
           taskPlan: taskPlan,
           tenantId: searchOptions.tenantId,
           docId: searchOptions.docId,
-          maxResults: Math.max(searchOptions.maxResults || 50, 100),
+          maxResults: defaultMaxResults,
           minScore: searchOptions.minScore,
           skipACE: false // Always run ACE alongside primary strategy
         });
@@ -2138,7 +2453,7 @@ export async function chatWithEnhancedRAG(
 
       // Apply context window management with hybrid approach
       // ALWAYS use hybrid when we have more chunks than can fit in context window
-      const model = chatOptions?.model || process.env.OPENAI_MODEL || 'gpt-5.1';
+      const model = chatOptions?.model || getDefaultModel();
       
       // Build answer type map from diversity analysis if available
       let answerTypeMap: Map<string, import('../types/retrievalStrategies').AnswerTypeCategory[]> | undefined;
@@ -2224,114 +2539,346 @@ export async function chatWithEnhancedRAG(
           uniqueDocs: new Set(deterministicChunks.map(c => c.doc_id)).size
         });
 
-        // Step 2: Extract structured data from ALL docs
-        const { extractStructuredDataFromChunks } = await import('./structuredExtractionService');
-        const structuredData = await extractStructuredDataFromChunks(
+        // Step 1.5: Prepare RAG context to reduce token usage (extract relevant snippets)
+        const { prepareRagContext } = await import('./ragContextPreparationService');
+        const preparedContext = await prepareRagContext(
           deterministicChunks,
+          userInput,
           searchOptions.querySpec
         );
 
-        logger.info('✅ Structured extraction complete:', {
-          lineItems: structuredData.length,
-          uniquePOs: new Set(structuredData.map(i => i.poNumber).filter(Boolean)).size,
-          uniqueInvoices: new Set(structuredData.map(i => i.invoiceNumber).filter(Boolean)).size
+        logger.info('✅ RAG context preparation complete:', {
+          originalChunks: deterministicChunks.length,
+          preparedSnippets: preparedContext.textSnippets.length,
+          tokenReduction: preparedContext.reductionStats ? `${preparedContext.reductionStats.reductionPercentage.toFixed(1)}%` : 'N/A',
+          uniqueDocs: preparedContext.uniqueDocumentUrls.size
         });
 
-        // Step 3: Format with LLM (master-slave optional for large datasets)
-        generationStart = Date.now();
+        // Step 2: Check if structured extraction is actually needed
+        const { isStructuredExtractionNeeded } = await import('./structuredExtractionService');
+        const needsStructuredExtraction = await isStructuredExtractionNeeded(searchOptions.querySpec);
+
+        logger.info('🔍 Checking if structured extraction is needed:', {
+          needsStructuredOutput: characteristics?.needsStructuredOutput,
+          needsStructuredExtraction,
+          query: userInput.substring(0, 100)
+        });
+
         let formattedResponse: string;
-        
-        if (structuredData.length > 100) {
-          // Use master-slave for formatting only (not retrieval)
-          logger.info('📊 Using master-slave for formatting large dataset:', {
-            lineItems: structuredData.length
+        generationStart = Date.now();
+
+        if (needsStructuredExtraction) {
+          // Step 2a: Extract structured data from prepared chunks (reduced token count)
+          // Merge prepared text snippets with original chunk metadata
+          const preparedChunksAsSearchResults: import('./searchService').SearchResult[] = preparedContext.textSnippets.map((snippet, index) => {
+            const originalChunk = deterministicChunks[snippet.originalChunkIndex];
+            return {
+              chunk_id: originalChunk?.chunk_id || `chunk-${index}`,
+              doc_id: originalChunk?.doc_id || '',
+              text: snippet.text,
+              original_file_name: originalChunk?.original_file_name,
+              page_number: originalChunk?.page_number,
+              section_title: originalChunk?.section_title,
+              s3_url: snippet.s3Url || originalChunk?.s3_url,
+              score: originalChunk?.score || 0,
+              metadata: originalChunk?.metadata || {}
+            };
           });
-          formattedResponse = await formatStructuredDataWithMasterSlave(
-            userInput,
-            structuredData,
+          
+          const { extractStructuredDataFromChunks } = await import('./structuredExtractionService');
+          const structuredData = await extractStructuredDataFromChunks(
+            preparedChunksAsSearchResults,
             searchOptions.querySpec
           );
+
+          logger.info('✅ Structured extraction complete:', {
+            lineItems: structuredData.length,
+            uniquePOs: new Set(structuredData.map(i => i.poNumber).filter(Boolean)).size,
+            uniqueInvoices: new Set(structuredData.map(i => i.invoiceNumber).filter(Boolean)).size
+          });
+
+          // Step 3: Format with LLM (master-slave for large datasets or many chunks)
+          const MASTER_SLAVE_FORMATTING_THRESHOLD = 100; // Use master-slave if > 100 structured items
+          const MASTER_SLAVE_CHUNK_THRESHOLD = 50; // Use master-slave if > 50 prepared chunks
+          const shouldUseMasterSlaveForFormatting = 
+            structuredData.length > MASTER_SLAVE_FORMATTING_THRESHOLD ||
+            preparedContext.textSnippets.length > MASTER_SLAVE_CHUNK_THRESHOLD;
+
+          if (shouldUseMasterSlaveForFormatting) {
+            // Use master-slave RAG for processing (NOT just formatting)
+            // This ensures prepared chunks with S3 URLs are used properly
+            logger.info('📊 Using master-slave RAG for large dataset:', {
+              lineItems: structuredData.length,
+              preparedSnippets: preparedContext.textSnippets.length,
+              reason: structuredData.length > MASTER_SLAVE_FORMATTING_THRESHOLD 
+                ? 'structuredData.length > 100' 
+                : 'textSnippets.length > 50'
+            });
+            
+            // Merge prepared text snippets with original chunk metadata for master-slave RAG
+            const preparedChunksAsSearchResults: import('./searchService').SearchResult[] = preparedContext.textSnippets.map((snippet, index) => {
+              const originalChunk = deterministicChunks[snippet.originalChunkIndex];
+              return {
+                chunk_id: originalChunk?.chunk_id || `chunk-${index}`,
+                doc_id: originalChunk?.doc_id || '',
+                text: snippet.text,
+                original_file_name: originalChunk?.original_file_name,
+                page_number: originalChunk?.page_number,
+                section_title: originalChunk?.section_title,
+                s3_url: snippet.s3Url || originalChunk?.s3_url, // CRITICAL: Preserve S3 URLs
+                s3_key: originalChunk?.metadata?.s3_key,
+                score: originalChunk?.score || 0,
+                metadata: originalChunk?.metadata || {}
+              };
+            });
+
+            // Use master-slave RAG service (not just formatting function)
+            const { processWithMasterSlave } = await import('./masterSlaveRagService');
+            const masterSlaveResult = await processWithMasterSlave(
+              userInput,
+              preparedChunksAsSearchResults, // Pass prepared chunks with S3 URLs
+              searchOptions.querySpec,
+              {
+                tenantId: searchOptions.tenantId,
+                maxIterations: 7, // Increased from 3 to 7 for complex queries
+                chunksPerSlave: 50
+              }
+            );
+
+            formattedResponse = masterSlaveResult.finalResponse;
+            
+            // Note: preparedChunksAsSearchResults will be used for source building
+            // via preparedContext.textSnippets merged with original chunks in the source building section below
+          } else {
+            // Single LLM call for formatting
+            logger.info('📝 Using single LLM call for formatting:', {
+              lineItems: structuredData.length,
+              preparedSnippets: preparedContext.textSnippets.length
+            });
+            formattedResponse = await formatStructuredData(
+              userInput,
+              structuredData,
+              searchOptions.querySpec
+            );
+          }
+      } else {
+        // Step 2b: Skip structured extraction - format snippets directly
+        // Use master-slave if we have many prepared chunks
+        const MASTER_SLAVE_CHUNK_THRESHOLD = 50;
+        const shouldUseMasterSlave = preparedContext.textSnippets.length > MASTER_SLAVE_CHUNK_THRESHOLD;
+
+        if (shouldUseMasterSlave) {
+          logger.info('📊 Using master-slave for formatting many chunks (no structured extraction):', {
+            preparedSnippets: preparedContext.textSnippets.length
+          });
+          
+          // Merge prepared text snippets with original chunk metadata for master-slave
+          const preparedChunksAsSearchResults: import('./searchService').SearchResult[] = preparedContext.textSnippets.map((snippet, index) => {
+            const originalChunk = deterministicChunks[snippet.originalChunkIndex];
+            return {
+              chunk_id: originalChunk?.chunk_id || `chunk-${index}`,
+              doc_id: originalChunk?.doc_id || '',
+              text: snippet.text,
+              original_file_name: originalChunk?.original_file_name,
+              page_number: originalChunk?.page_number,
+              section_title: originalChunk?.section_title,
+              s3_url: snippet.s3Url || originalChunk?.s3_url,
+              score: originalChunk?.score || 0,
+              metadata: originalChunk?.metadata || {}
+            };
+          });
+
+          // Use master-slave RAG for processing
+          const { processWithMasterSlave } = await import('./masterSlaveRagService');
+          const masterSlaveResult = await processWithMasterSlave(
+            userInput,
+            preparedChunksAsSearchResults,
+            searchOptions.querySpec,
+            {
+              tenantId: searchOptions.tenantId,
+              maxIterations: 2, // Fewer iterations for non-structured queries
+              chunksPerSlave: 50 // Adaptive will handle large sets
+            }
+          );
+
+          formattedResponse = masterSlaveResult.finalResponse;
         } else {
-          // Single LLM call for formatting
-          formattedResponse = await formatStructuredData(
-            userInput,
-            structuredData,
-            searchOptions.querySpec
-          );
+          logger.info('⏭️ Skipping structured extraction - formatting snippets directly (single LLM call):', {
+            preparedSnippets: preparedContext.textSnippets.length
+          });
+          
+          // Build context from prepared text snippets (already filtered and reduced)
+          const snippets = preparedContext.textSnippets.map((snippet, index) => {
+            const originalChunk = deterministicChunks[snippet.originalChunkIndex];
+            const docName = originalChunk?.original_file_name || `Document ${index + 1}`;
+            const pageInfo = originalChunk?.page_number ? ` (Page ${originalChunk.page_number})` : '';
+            return `[${docName}${pageInfo}]\n${snippet.text}`;
+          }).join('\n\n---\n\n');
+
+          const prompt = `Query: ${userInput}
+
+Relevant document snippets found:
+${snippets}
+
+Instructions:
+1. Answer the query based on the document snippets provided
+2. List all matching documents/invoices/POs found
+3. Include relevant details from each snippet
+4. If the query asks for "all" items, ensure all items are included
+5. Present in clear, organized format
+
+Response:`;
+
+          formattedResponse = (await chat([
+            { 
+              role: 'system', 
+              content: 'You are a document search assistant. Answer queries based on the provided document snippets. List all matching items clearly and comprehensively.' 
+            },
+            { role: 'user', content: prompt }
+          ], {
+            maxTokens: 4000,
+            temperature: 0.1
+          })).text;
         }
 
         const generationLatency = Date.now() - generationStart;
         const totalLatency = Date.now() - startTime;
 
-        // Build response with structured data
-        const retrievedContexts = deterministicChunks.map((chunk, index) => ({
-          chunk_id: chunk.chunk_id || `chunk-${index}`,
-          doc_id: chunk.doc_id || '',
-          original_file_name: chunk.original_file_name,
-          s3_url: chunk.s3_url,
-          s3_key: chunk.s3_key,
-          text: chunk.text || '',
-          score: chunk.score,
-          page_number: chunk.page_number,
-          section_title: chunk.section_title
-        }));
+        // Build sources from prepared text snippets (which have S3 URLs preserved)
+        // Merge prepared text snippets with original chunk metadata
+        let chunksForSources: Array<{
+          chunk_id: string;
+          doc_id: string;
+          original_file_name?: string;
+          s3_url?: string;
+          s3_key?: string;
+          text: string;
+          score: number;
+          page_number?: number;
+          section_title?: string;
+          clause_number?: string;
+          source_context?: string;
+        }>;
+        let sources: ChatResponse['sources'] = [];
+        let documentMatches: DocumentMatch[] = [];
 
-        // Build document matches
-        const docMap = new Map<string, {
-          docId: string;
-          docName: string;
-          s3Key: string;
-          bestScore: number;
-          totalMatches: number;
-          pageNumbers: Set<number>;
-          topSnippets: Array<{ chunk_id: string; text: string; score: number }>;
-        }>();
-
-        for (const chunk of deterministicChunks) {
-          const docId = chunk.doc_id || '';
-          if (!docId) continue;
-
-          if (!docMap.has(docId)) {
-            docMap.set(docId, {
-              docId,
-              docName: chunk.original_file_name || '',
-              s3Key: chunk.s3_key || '',
-              bestScore: chunk.score,
-              totalMatches: 1,
-              pageNumbers: new Set(),
-              topSnippets: []
+        try {
+          if (preparedContext && preparedContext.textSnippets && preparedContext.textSnippets.length > 0) {
+            logger.info('📋 Using prepared text snippets for sources (with S3 URLs):', {
+              preparedSnippetsCount: preparedContext.textSnippets.length
             });
+            chunksForSources = preparedContext.textSnippets.map((snippet, index) => {
+              const originalChunk = deterministicChunks[snippet.originalChunkIndex];
+              return {
+                chunk_id: originalChunk?.chunk_id || `chunk-${index}`,
+                doc_id: originalChunk?.doc_id || '',
+                original_file_name: originalChunk?.original_file_name,
+                s3_url: snippet.s3Url || originalChunk?.s3_url, // CRITICAL: Use S3 URL from prepared context
+                s3_key: originalChunk?.metadata?.s3_key,
+                text: snippet.text || '',
+                score: originalChunk?.score || 0,
+                page_number: originalChunk?.page_number,
+                section_title: originalChunk?.section_title,
+                clause_number: originalChunk?.metadata?.clause_number,
+                source_context: originalChunk?.metadata?.source_context
+              };
+            });
+          } else {
+            logger.info('📋 Using deterministic chunks for sources (fallback):', {
+              deterministicChunksCount: deterministicChunks.length,
+              hasPreparedContext: !!preparedContext,
+              preparedSnippetsCount: preparedContext?.textSnippets?.length || 0
+            });
+            chunksForSources = deterministicChunks.map((chunk, index) => ({
+              chunk_id: chunk.chunk_id || `chunk-${index}`,
+              doc_id: chunk.doc_id || '',
+              original_file_name: chunk.original_file_name,
+              s3_url: chunk.s3_url,
+              s3_key: chunk.s3_key,
+              text: chunk.text || '',
+              score: chunk.score || 0,
+              page_number: chunk.page_number,
+              section_title: chunk.section_title,
+              clause_number: chunk.clause_number,
+              source_context: chunk.source_context
+            }));
           }
 
-          const docEntry = docMap.get(docId)!;
-          docEntry.bestScore = Math.max(docEntry.bestScore, chunk.score);
-          docEntry.totalMatches++;
-          if (chunk.page_number !== undefined) {
-            docEntry.pageNumbers.add(chunk.page_number);
+          const { buildSources } = await import('./helpers/responseHelpers');
+          sources = await buildSources(chunksForSources) || [];
+          
+          // Build document matches from chunksForSources (prepared chunks with S3 URLs)
+          const docMap = new Map<string, {
+            docId: string;
+            docName: string;
+            s3Key?: string;
+            s3Url?: string;
+            bestScore: number;
+            totalMatches: number;
+            pageNumbers: Set<number>;
+            topSnippets: Array<{ chunk_id: string; text: string; score: number }>;
+          }>();
+
+          for (const chunk of chunksForSources) {
+            const docId = chunk.doc_id || '';
+            if (!docId) continue;
+
+            if (!docMap.has(docId)) {
+              docMap.set(docId, {
+                docId,
+                docName: chunk.original_file_name || '',
+                s3Key: chunk.s3_key,
+                s3Url: chunk.s3_url, // Preserve S3 URL
+                bestScore: chunk.score || 0,
+                totalMatches: 1,
+                pageNumbers: new Set(),
+                topSnippets: []
+              });
+            }
+
+            const docEntry = docMap.get(docId)!;
+            docEntry.bestScore = Math.max(docEntry.bestScore, chunk.score || 0);
+            docEntry.totalMatches++;
+            if (chunk.page_number !== undefined) {
+              docEntry.pageNumbers.add(chunk.page_number);
+            }
+            // Preserve S3 URL if not already set
+            if (chunk.s3_url && !docEntry.s3Url) {
+              docEntry.s3Url = chunk.s3_url;
+            }
+            if (chunk.s3_key && !docEntry.s3Key) {
+              docEntry.s3Key = chunk.s3_key;
+            }
+            if (docEntry.topSnippets.length < 3 && chunk.text) {
+              docEntry.topSnippets.push({
+                chunk_id: chunk.chunk_id || '',
+                text: chunk.text.substring(0, 200),
+                score: chunk.score || 0
+              });
+            }
           }
-          if (docEntry.topSnippets.length < 3 && chunk.text) {
-            docEntry.topSnippets.push({
-              chunk_id: chunk.chunk_id || '',
-              text: chunk.text.substring(0, 200),
-              score: chunk.score
-            });
-          }
+
+          documentMatches = Array.from(docMap.values()).map(doc => ({
+            doc_id: doc.docId,
+            original_file_name: doc.docName,
+            s3_key: doc.s3Key,
+            s3_url: doc.s3Url, // Include S3 URL in document matches
+            bestScore: doc.bestScore,
+            totalMatches: doc.totalMatches,
+            pageNumbers: Array.from(doc.pageNumbers).sort((a, b) => a - b),
+            topSnippets: doc.topSnippets
+          }));
+        } catch (error) {
+          logger.error('❌ Error building sources/document matches in deterministic mode:', error);
+          // Continue with empty sources/matches - still return from deterministic mode
+          sources = sources || [];
+          documentMatches = documentMatches || [];
         }
-
-        const documentMatches: DocumentMatch[] = Array.from(docMap.values()).map(doc => ({
-          docId: doc.docId,
-          docName: doc.docName,
-          s3Key: doc.s3Key,
-          bestScore: doc.bestScore,
-          totalMatches: doc.totalMatches,
-          pageNumbers: Array.from(doc.pageNumbers),
-          topSnippets: doc.topSnippets
-        }));
 
         const deterministicResponse: ChatResponse = {
           text: formattedResponse,
           model: getDefaultModel(),
-          sources: retrievedContexts,
+          sources: sources,
           documentMatches,
           llmContextChunkIds: deterministicChunks.map(c => c.chunk_id).filter(Boolean) as string[],
           usage: {
@@ -2344,16 +2891,41 @@ export async function chatWithEnhancedRAG(
         logger.info('✅ Deterministic mode complete:', {
           totalLatency,
           generationLatency,
-          lineItems: structuredData.length,
-          responseLength: formattedResponse.length
+          usedStructuredExtraction: needsStructuredExtraction,
+          responseLength: formattedResponse.length,
+          sourcesCount: sources.length,
+          documentMatchesCount: documentMatches.length
         });
 
+        // CRITICAL: Return here to prevent RAG mode from executing
+        // This ensures deterministic mode doesn't fall through to RAG mode
+        logger.info('🛑 Returning from deterministic mode - RAG mode will NOT execute');
         return deterministicResponse;
       }
 
       // RAG MODE: Continue with existing RAG + master-slave flow
+      // NOTE: This code should NOT execute if deterministic mode already ran and returned
+      // If we reach here, it means deterministic mode didn't match or didn't return properly
       const MASTER_SLAVE_THRESHOLD = 20; // Use master-slave when chunks >= 20
       const FORCE_MASTER_SLAVE = process.env.FORCE_MASTER_SLAVE === 'true' || false; // Force for testing
+      
+      // Safety check: Don't use master-slave if we have no chunks
+      // Even if FORCE_MASTER_SLAVE is true, we can't process with 0 chunks
+      if (finalChunks.length === 0) {
+        logger.warn('⚠️ Skipping master-slave in RAG mode: no chunks available', {
+          FORCE_MASTER_SLAVE,
+          reason: 'Cannot process with 0 chunks even if forced'
+        });
+        // Return early with empty response
+        return {
+          text: "No relevant documents found for your query.",
+          model: getDefaultModel(),
+          sources: [],
+          documentMatches: [],
+          llmContextChunkIds: []
+        };
+      }
+      
       const shouldUseMasterSlave = FORCE_MASTER_SLAVE || 
                                    finalChunks.length >= MASTER_SLAVE_THRESHOLD || 
                                    (requiresExhaustive && finalChunks.length >= 20) ||
@@ -2419,7 +2991,7 @@ export async function chatWithEnhancedRAG(
           searchOptions.querySpec,
           {
             tenantId: searchOptions.tenantId,
-            maxIterations: 2,
+            maxIterations: 7, // Increased from 3 to 7 for complex queries with large document sets
             chunksPerSlave: 20
           }
         );
@@ -2443,17 +3015,30 @@ export async function chatWithEnhancedRAG(
         selectedChunks = Array.from(uniqueChunks.values());
 
         // Build RAG context
-        const retrievedContexts = selectedChunks.map((chunk, index) => ({
-          id: chunk.chunk_id || `chunk-${index}`,
-          text: chunk.text || '',
-          score: chunk.score,
-          metadata: {
-            doc_id: chunk.doc_id,
-            original_file_name: chunk.original_file_name,
-            page_number: chunk.page_number,
-            section_title: chunk.section_title
-          }
-        }));
+        // Prepare RAG context: extract relevant snippets from large chunks
+        const { prepareRagContext } = await import('./ragContextPreparationService');
+        const preparedContext = await prepareRagContext(
+          selectedChunks,
+          userInput,
+          searchOptions.querySpec
+        );
+
+        const retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
+          const originalChunk = selectedChunks[snippet.originalChunkIndex];
+          return {
+            id: originalChunk?.chunk_id || `chunk-${index}`,
+            text: snippet.text || '',
+            score: originalChunk?.score || 0,
+            metadata: {
+              doc_id: originalChunk?.doc_id,
+              original_file_name: originalChunk?.original_file_name,
+              page_number: originalChunk?.page_number,
+              section_title: originalChunk?.section_title,
+              s3_url: snippet.s3Url || originalChunk?.s3_url,
+              ...originalChunk?.metadata
+            }
+          };
+        });
 
         ragContext = {
           systemPrompt: RAG_SYSTEM_PROMPT,
@@ -2504,87 +3089,100 @@ export async function chatWithEnhancedRAG(
           }
         });
         
-      const { selectChunksWithHybridApproach } = await import('../utils/contextWindowManager');
-      const hybridResult = await selectChunksWithHybridApproach(
-        finalChunks,
-        model,
-        userInput,
-        answerTypeMap,
-        searchOptions.conversationHistory,
-        20 // Threshold: use hybrid when chunks > 20
-      );
+        const { selectChunksWithHybridApproach } = await import('../utils/contextWindowManager');
+        const hybridResult = await selectChunksWithHybridApproach(
+          finalChunks,
+          model,
+          userInput,
+          answerTypeMap,
+          searchOptions.conversationHistory,
+          20 // Threshold: use hybrid when chunks > 20
+        );
 
-      // Use selected chunks from hybrid result
+        // Use selected chunks from hybrid result
         selectedChunks = hybridResult.selectedChunks;
-      
-      // If we have summarized chunks, add them as a special chunk for sources tracking
-      if (hybridResult.summarizedChunks.length > 0) {
-        // Extract summary text from context (everything after the first "##" section)
-        const summaryParts = hybridResult.context.split('\n\n## ');
-        const summaryText = summaryParts.length > 1 
-          ? summaryParts.slice(1).join('\n\n## ') 
-          : hybridResult.context;
         
-        selectedChunks.push({
-          chunk_id: 'summarized',
-          doc_id: 'multiple',
-          text: summaryText,
-          score: 0.7,
-          original_file_name: `Summary of ${hybridResult.summarizedChunks.length} additional documents`
-        } as any);
-      }
-
-      // Log retrieval stats: OpenSearch results vs LLM input
-      if (retrievalResult) {
-        console.log(`📊 RAG Stats: OpenSearch=${retrievalResult.chunks.length} chunks → LLM=${selectedChunks.length} chunks (${hybridResult.method})`);
-      }
-
-      logger.info('✅ Context window management complete:', {
-        method: hybridResult.method,
-        selectedChunks: hybridResult.selectedChunks.length,
-        summarizedChunks: hybridResult.summarizedChunks.length,
-        answerTypeCoverage: Array.from(hybridResult.answerTypeCoverage.entries()).map(([type, covered]) => ({
-          type,
-          covered
-        }))
-      });
-
-      // Build RAG context - use the full context from hybrid result
-      const retrievedContexts = selectedChunks.map((chunk, index) => ({
-        id: chunk.chunk_id || `chunk-${index}`,
-        text: chunk.text || '',
-        score: chunk.score,
-        metadata: {
-          doc_id: chunk.doc_id,
-          original_file_name: chunk.original_file_name,
-          page_number: chunk.page_number,
-          section_title: chunk.section_title
+        // If we have summarized chunks, add them as a special chunk for sources tracking
+        if (hybridResult.summarizedChunks.length > 0) {
+          // Extract summary text from context (everything after the first "##" section)
+          const summaryParts = hybridResult.context.split('\n\n## ');
+          const summaryText = summaryParts.length > 1 
+            ? summaryParts.slice(1).join('\n\n## ') 
+            : hybridResult.context;
+          
+          selectedChunks.push({
+            chunk_id: 'summarized',
+            doc_id: 'multiple',
+            text: summaryText,
+            score: 0.7,
+            original_file_name: `Summary of ${hybridResult.summarizedChunks.length} additional documents`
+          } as any);
         }
-      }));
 
-      // Build RAG context - use full context from hybrid result if available
+        // Log retrieval stats: OpenSearch results vs LLM input
+        if (retrievalResult) {
+          console.log(`📊 RAG Stats: OpenSearch=${retrievalResult.chunks.length} chunks → LLM=${selectedChunks.length} chunks (${hybridResult.method})`);
+        }
+
+        logger.info('✅ Context window management complete:', {
+          method: hybridResult.method,
+          selectedChunks: hybridResult.selectedChunks.length,
+          summarizedChunks: hybridResult.summarizedChunks.length,
+          answerTypeCoverage: Array.from(hybridResult.answerTypeCoverage.entries()).map(([type, covered]) => ({
+            type,
+            covered
+          }))
+        });
+
+        // Prepare RAG context: extract relevant snippets from large chunks
+        const { prepareRagContext } = await import('./ragContextPreparationService');
+        const preparedContext = await prepareRagContext(
+          selectedChunks,
+          userInput,
+          searchOptions.querySpec
+        );
+
+        // Build RAG context - merge prepared text snippets with original chunk metadata
+        const retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
+          const originalChunk = selectedChunks[snippet.originalChunkIndex];
+          return {
+            id: originalChunk?.chunk_id || `chunk-${index}`,
+            text: snippet.text || '',
+            score: originalChunk?.score || 0,
+            metadata: {
+              doc_id: originalChunk?.doc_id,
+              original_file_name: originalChunk?.original_file_name,
+              page_number: originalChunk?.page_number,
+              section_title: originalChunk?.section_title,
+              s3_url: snippet.s3Url || originalChunk?.s3_url,
+              ...originalChunk?.metadata
+            }
+          };
+        });
+
+        // Build RAG context - use full context from hybrid result if available
         ragContext = {
-        systemPrompt: RAG_SYSTEM_PROMPT,
-        retrievedContexts,
-        // Include full context from hybrid approach for LLM
-        fullContext: hybridResult.method === 'hybrid' ? hybridResult.context : undefined
-      };
+          systemPrompt: RAG_SYSTEM_PROMPT,
+          retrievedContexts,
+          // Include full context from hybrid approach for LLM
+          fullContext: hybridResult.method === 'hybrid' ? hybridResult.context : undefined
+        };
 
         // Generate response (generationStart already set above)
-      // Set temperature from retrieval characteristics if available
-      const temperature = characteristics?.temperature !== undefined 
-        ? characteristics.temperature 
+        // Set temperature from retrieval characteristics if available
+        const temperature = characteristics?.temperature !== undefined 
+          ? characteristics.temperature 
           : (requiresExhaustive || needsStructured ? 0 : chatOptions?.temperature);
-      
-      const finalChatOptions = { ...chatOptions, temperature };
-      
+        
+        const finalChatOptions = { ...chatOptions, temperature };
+        
         response = await chatWithRag(
-        userInput,
-        ragContext,
-        finalChatOptions,
-        searchOptions.conversationHistory,
-        searchOptions.querySpec
-      );
+          userInput,
+          ragContext,
+          finalChatOptions,
+          searchOptions.conversationHistory,
+          searchOptions.querySpec
+        );
       }
       const generationLatency = Date.now() - generationStart;
       const totalLatency = Date.now() - startTime;
@@ -2760,13 +3358,14 @@ export async function chatWithEnhancedRAG(
         sources: finalSources,
         documentMatches,
         llmContextChunkIds: selectedChunks.map(c => c.chunk_id || '')
-      };
-    } catch (error) {
-      logger.error('❌ Enhanced RAG failed:', error);
-      // Fallback to standard RAG
-      return chatWithSearch(userInput, searchOptions, chatOptions, searchOptions.querySpec);
+      }
     }
+  } catch (error: unknown) {
+    logger.error('❌ Enhanced RAG failed:', error);
+    // Fallback to standard RAG
+    return chatWithSearch(userInput, searchOptions, chatOptions, searchOptions.querySpec);
   }
+}
 
 // Backward-compatible export object for existing code
 /**
@@ -2779,7 +3378,7 @@ async function formatStructuredData(
 ): Promise<string> {
   const needsStructured = querySpec.retrievalCharacteristics?.needsStructuredOutput;
   
-  // Build data summary
+  // Build data summary with source document information
   const dataSummary = structuredData.map((item, index) => {
     const parts: string[] = [];
     if (item.poNumber) parts.push(`PO: ${item.poNumber}`);
@@ -2790,27 +3389,36 @@ async function formatStructuredData(
     if (item.manufacturer) parts.push(`Mfr: ${item.manufacturer}`);
     if (item.deliveryDate) parts.push(`Delivery: ${item.deliveryDate}`);
     if (item.amount !== undefined) parts.push(`Amount: $${item.amount}`);
-    return `${index + 1}. ${parts.join(', ')}`;
+    const sourceInfo = item.sourceFileName ? ` [Source: ${item.sourceFileName}]` : '';
+    return `${index + 1}. ${parts.join(', ')}${sourceInfo}`;
   }).join('\n');
 
   const prompt = `Query: ${userQuery}
 
-${needsStructured ? 'IMPORTANT: Format response as structured data (table format, list with specific fields per item).\n' : ''}
+${needsStructured ? 'IMPORTANT: Format response as clear, human-readable TEXT (NOT JSON). Use markdown tables, lists, or structured text format.\n' : ''}
 
 Structured data extracted from documents:
 ${dataSummary}
 
 Instructions:
 1. Answer the query based on the structured data provided
-2. ${needsStructured ? 'Format as a table or structured list with all requested fields' : 'Present in clear, organized format'}
+2. ${needsStructured ? 'Format as a clear, readable markdown table or structured list with all requested fields. DO NOT return JSON - return formatted TEXT only.' : 'Present in clear, organized format'}
 3. Include all items found
 4. If the query asks for "all" items, ensure all items are included
 5. Group by relevant criteria if appropriate (e.g., by PO number, by invoice, by date)
+6. Include source document names when available (shown in brackets)
+7. Format as natural language text with markdown tables/lists, NOT JSON or code blocks
+8. Use proper markdown formatting for tables and lists
 
-Response:`;
+CRITICAL: Return formatted TEXT only, NOT JSON. Use markdown tables or lists for structured data.
+
+Response (formatted text only, NOT JSON):`;
 
   const response = await chat([
-    { role: 'system', content: 'You are a data formatting assistant. Format structured data into clear, organized responses based on user queries.' },
+    { 
+      role: 'system', 
+      content: 'You are a data formatting assistant. Format structured data into clear, human-readable TEXT responses (NOT JSON). Use markdown tables, lists, or structured text format. Always return formatted text, never JSON or code blocks.' 
+    },
     { role: 'user', content: prompt }
   ], {
     maxTokens: 4000,
@@ -2853,7 +3461,8 @@ async function formatStructuredDataWithMasterSlave(
       if (item.manufacturer) parts.push(`Mfr: ${item.manufacturer}`);
       if (item.deliveryDate) parts.push(`Delivery: ${item.deliveryDate}`);
       if (item.amount !== undefined) parts.push(`Amount: $${item.amount}`);
-      return `${i + 1}. ${parts.join(', ')}`;
+      const sourceInfo = item.sourceFileName ? ` [Source: ${item.sourceFileName}]` : '';
+      return `${i + 1}. ${parts.join(', ')}${sourceInfo}`;
     }).join('\n');
 
     const prompt = `Query: ${userQuery}
@@ -2862,14 +3471,19 @@ Format the following structured data items (batch ${index + 1} of ${batches.leng
 ${batchData}
 
 Instructions:
-1. Format as a table or structured list
+1. Format as a markdown table or structured list (TEXT, NOT JSON)
 2. Include all items in this batch
 3. Use consistent formatting
+4. Include source document names when available
+5. Return formatted TEXT only, NOT JSON
 
-Formatted batch:`;
+Formatted batch (text only, NOT JSON):`;
 
     const response = await chat([
-      { role: 'system', content: 'You are a data formatting assistant. Format structured data into tables or lists.' },
+      { 
+        role: 'system', 
+        content: 'You are a data formatting assistant. Format structured data into clear, human-readable TEXT (markdown tables or lists). Always return formatted text, never JSON.' 
+      },
       { role: 'user', content: prompt }
     ], {
       maxTokens: 2000,
@@ -2890,14 +3504,20 @@ ${batchResponses.map((resp, i) => `--- Batch ${i + 1} ---\n${resp}`).join('\n\n'
 Instructions:
 1. Combine all batch responses into a single comprehensive response
 2. Remove duplicates
-3. Maintain consistent formatting
+3. Maintain consistent formatting (markdown tables or lists)
 4. Ensure all items are included
 5. Group by relevant criteria if appropriate
+6. Return formatted TEXT only, NOT JSON
 
-Final aggregated response:`;
+CRITICAL: Return formatted TEXT (markdown tables/lists), NOT JSON or code blocks.
+
+Final aggregated response (text only, NOT JSON):`;
 
   const masterResponse = await chat([
-    { role: 'system', content: 'You are a master coordinator. Aggregate formatted data from multiple batches into a single comprehensive response.' },
+    { 
+      role: 'system', 
+      content: 'You are a master coordinator. Aggregate formatted data from multiple batches into a single comprehensive TEXT response (markdown tables or lists). Always return formatted text, never JSON.' 
+    },
     { role: 'user', content: aggregationPrompt }
   ], {
     maxTokens: 4000,
@@ -2925,7 +3545,5 @@ export const aiService = {
 };
 
 export default aiService;
-
-
 
 

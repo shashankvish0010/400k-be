@@ -59,10 +59,10 @@ Analyze the user query and provide:
 - Query is asking about documents already in conversation memory
 
 ### Needs Web Search if:
-- Query asks for general legal knowledge not in documents
-- Query asks for current events, news, or external information
-- Query asks for definitions or explanations of legal concepts
-- Query is asking "what is X?" or "explain Y" without document context
+- ⚠️ CRITICAL: Web search is DISABLED for automatic routing
+- Web search will ONLY be used if explicitly requested via API parameter (searchMode='web')
+- DO NOT set needsWebSearch: true in routing decisions
+- All queries should route to RAG (document search) or memory instead
 
 ### Can Answer from Memory if:
 - Query references previous conversation
@@ -283,9 +283,10 @@ export async function unifiedQueryAnalysis(
         const parsed = JSON.parse(jsonMatch[0]);
         
         // Validate and build routing decision
+        // CRITICAL: Web search is disabled for automatic routing - only use if explicitly requested via API
         const routing: RoutingDecision = {
           needsExternalRAG: parsed.routing?.needsExternalRAG ?? true,
-          needsWebSearch: parsed.routing?.needsWebSearch ?? false,
+          needsWebSearch: false, // Always false - web search only via explicit API parameter
           useMemory: parsed.routing?.useMemory ?? false,
           confidence: Math.max(0, Math.min(1, parsed.routing?.confidence ?? 0.7)),
           reasoning: parsed.routing?.reasoning || 'No reasoning provided',
@@ -293,12 +294,25 @@ export async function unifiedQueryAnalysis(
           filterInstructions: parsed.routing?.filterInstructions
         };
 
+        // ✅ FIX: Normalize field names - LLM may return queryText (camelCase) instead of query_text (snake_case)
+        const normalizedQueryText = parsed.querySpec?.query_text || parsed.querySpec?.queryText || query;
+        if (parsed.querySpec?.queryText && !parsed.querySpec?.query_text) {
+          logger.info('✅ Normalized queryText → query_text in unified analysis response');
+        }
+        
         // Validate and build query spec
+        // ✅ CRITICAL: Always use original query as fallback to preserve user's original query
         const querySpec: QuerySpec = {
           intent: parsed.querySpec?.intent || 'GENERAL_QA',
-          query_text: parsed.querySpec?.query_text || query,
+          query_text: normalizedQueryText, // Use normalized field, fallback to original query
           confidence: Math.max(0, Math.min(1, parsed.querySpec?.confidence ?? 0.7)),
         };
+        
+        // ✅ Safety check: Ensure query_text is never empty
+        if (!querySpec.query_text || querySpec.query_text.trim().length === 0) {
+          logger.warn('⚠️ query_text is empty in unified analysis, using original query as fallback');
+          querySpec.query_text = query;
+        }
 
         // Add optional fields
         if (parsed.querySpec?.parties && Array.isArray(parsed.querySpec.parties)) {

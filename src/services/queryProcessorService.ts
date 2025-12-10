@@ -40,7 +40,7 @@ export async function processQueryAsync(
       throw new Error(`Processing state not found: ${processingId}`);
     }
 
-    // Update status to analyzing (for query transformation)
+    // Update status to analyzing (query transformation phase)
     processing.status = 'analyzing';
     processing.startedAt = new Date();
     await processingRepo.save(processing);

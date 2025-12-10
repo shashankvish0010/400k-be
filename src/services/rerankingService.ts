@@ -11,6 +11,9 @@ import { extractExactMatches } from '../utils/exactMatchDetection';
 import { callWithRetry } from '../utils/llmClient';
 import { trackError } from './monitoringService';
 import { ChatResponse } from './aiService';
+import { isExhaustiveQuery } from '../utils/querySpecUtils';
+import { RERANKING_LIMITS } from '../config/retrievalConfig';
+import { QuerySpec } from '../types/queryTransformation';
 import logger from '../utils/logger';
 
 // Lazy import to avoid circular dependencies
@@ -30,7 +33,7 @@ async function getAIService() {
 export async function rerankResults(
   query: string,
   results: SearchResult[],
-  topKOrOptions?: number | { topK?: number; returnAll?: boolean; minScore?: number; maxLimit?: number }
+  topKOrOptions?: number | { topK?: number; returnAll?: boolean; minScore?: number; maxLimit?: number; querySpec?: QuerySpec }
 ): Promise<SearchResult[]> {
   if (results.length === 0) {
     return [];
@@ -85,11 +88,25 @@ export async function rerankResults(
     
     // Take top candidates for reranking (to save tokens)
     // Prioritize chunks without exact matches for reranking (exact matches stay at top)
-    const candidatesToRerank = chunksWithoutExactMatches.slice(0, Math.min(50, chunksWithoutExactMatches.length));
+    // For exhaustive queries, rerank more chunks (500 vs 50)
+    const querySpec = typeof topKOrOptions === 'object' ? topKOrOptions.querySpec : undefined;
+    const requiresExhaustive = isExhaustiveQuery(querySpec);
+    const rerankLimit = requiresExhaustive 
+      ? RERANKING_LIMITS.EXHAUSTIVE 
+      : RERANKING_LIMITS.NORMAL;
+    
+    const candidatesToRerank = chunksWithoutExactMatches.slice(0, Math.min(rerankLimit, chunksWithoutExactMatches.length));
+    
+    logger.info('📊 Reranking configuration:', {
+      requiresExhaustive,
+      rerankLimit,
+      candidatesToRerank: candidatesToRerank.length,
+      totalChunksWithoutExactMatches: chunksWithoutExactMatches.length
+    });
     
     // Batch rerank only non-exact-match chunks
     const reranked = candidatesToRerank.length > 0 
-      ? await batchRerank(query, candidatesToRerank)
+      ? await batchRerank(query, candidatesToRerank, querySpec)
       : [];
     
     // Combine: exact matches first, then reranked, then remaining
@@ -222,7 +239,8 @@ Respond with only a number between 0.0 and 1.0 (e.g., 0.85).`;
  */
 async function batchRerank(
   query: string,
-  chunks: SearchResult[]
+  chunks: SearchResult[],
+  querySpec?: QuerySpec
 ): Promise<SearchResult[]> {
   if (chunks.length === 0) {
     return [];

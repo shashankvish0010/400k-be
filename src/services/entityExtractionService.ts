@@ -54,6 +54,7 @@ export async function extractEntitiesFromText(text: string): Promise<ExtractedEn
     ], {
       model: getDefaultModel(), // Use default model based on AI_TYPE
       temperature: 0.1,     // Low temperature for consistent extraction
+      operation: 'entity-extraction'
     });
 
     const response = await Promise.race([extractionPromise, timeoutPromise]) as any;

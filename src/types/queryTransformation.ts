@@ -79,6 +79,11 @@ export interface QuerySpec {
   exactIdentifiers?: string[]; // ["SEA201113A", "MS16995-10B", "PO2205000065"] - LLM-extracted unique identifiers
   // Adaptive retrieval characteristics
   retrievalCharacteristics?: RetrievalCharacteristics; // Auto-detected characteristics for adaptive retrieval
+  // Additional filters (geographic, semantic, etc.)
+  additionalFilters?: {
+    geographic?: string; // "Korea", "USA", "China" - for customer location filtering
+    geographicMatchType?: 'customer_address' | 'any_mention'; // How to apply geographic filter
+  };
 }
 
 export interface ConversationContext {

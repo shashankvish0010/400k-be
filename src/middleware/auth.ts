@@ -4,8 +4,6 @@ import { AppDataSource } from '../Database/config/database';
 import { User } from '../Database/models/User';
 import logger from '../utils/logger';
 
-const userRepository = AppDataSource.getRepository(User);
-
 export const authenticateToken = async (req: Request, res: Response, next: NextFunction): Promise<Response | void> => {
   try {
     logger.info('🔐 Auth middleware - Request details:', {
@@ -48,8 +46,33 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
       currentTime: Math.floor(Date.now() / 1000)
     });
     
-    // Get user from database
+    // Get user from database - ensure database is initialized
     logger.info('👤 Looking up user in database...');
+    
+    // Wait for database initialization with retry (max 3 seconds)
+    if (!AppDataSource.isInitialized) {
+      logger.warn('⚠️ Database not initialized, waiting for connection...');
+      const maxWaitTime = 3000; // 3 seconds
+      const checkInterval = 100; // Check every 100ms
+      const startTime = Date.now();
+      
+      while (!AppDataSource.isInitialized && (Date.now() - startTime) < maxWaitTime) {
+        await new Promise(resolve => setTimeout(resolve, checkInterval));
+      }
+      
+      if (!AppDataSource.isInitialized) {
+        logger.error('❌ Database not initialized after waiting');
+        return res.status(503).json({
+          success: false,
+          message: 'Database connection not available. Please try again in a moment.',
+          error: 'Service temporarily unavailable'
+        });
+      }
+      
+      logger.info('✅ Database initialized after wait');
+    }
+    
+    const userRepository = AppDataSource.getRepository(User);
     const user = await userRepository.findOne({ where: { id: decoded.userId } });
     
     if (!user) {

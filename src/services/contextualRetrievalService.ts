@@ -14,6 +14,8 @@ import { isRelationshipQuery } from '../utils/queryTypeDetection';
 import { callWithRetry } from '../utils/llmClient';
 import { EmbeddingResult } from './aiService';
 import logger from '../utils/logger';
+// ✅ Import utility function
+import { isExhaustiveQuery } from '../utils/querySpecUtils';
 
 // Lazy import to avoid circular dependencies
 let aiService: any = null;
@@ -32,27 +34,57 @@ export async function contextualRetrieve(
 ): Promise<RetrievalResult> {
   const startTime = Date.now();
   
+  // ✅ CRITICAL: Prioritize query_text from querySpec (original English query) over options.query (may be translated)
+  // This ensures we always use the original user query for search, not translated versions
+  const effectiveQuery = options.querySpec?.query_text || options.query;
+  
+  // ✅ Safety check: Warn if using translated query instead of original
+  if (!options.querySpec?.query_text && options.query) {
+    logger.warn('⚠️ querySpec.query_text is missing, using options.query (may be translated)');
+  }
+  
   logger.info('🔄 Starting contextual retrieval:', {
-    query: options.query.substring(0, 100) + (options.query.length > 100 ? '...' : ''),
+    providedQuery: options.query.substring(0, 100) + (options.query.length > 100 ? '...' : ''),
+    querySpecQueryText: options.querySpec?.query_text?.substring(0, 100) || 'MISSING',
+    effectiveQuery: effectiveQuery.substring(0, 100) + (effectiveQuery.length > 100 ? '...' : ''),
+    usingOriginal: effectiveQuery === options.querySpec?.query_text,
     strategy: options.strategy,
-    maxResults: options.maxResults
+    maxResults: options.maxResults,
+    exactIdentifiers: options.querySpec?.exactIdentifiers,
+    parties: options.querySpec?.parties,
+    docTypes: options.querySpec?.filters?.doc_types
   });
 
   try {
     // Check retrieval characteristics
     const characteristics = options.querySpec?.retrievalCharacteristics;
-    const requiresExhaustive = characteristics?.requiresExhaustiveRetrieval === true;
-    const maxRetrievalSize = characteristics?.maxRetrievalSize || options.maxResults || 50;
+    // ✅ Use utility function instead of inline check
+    const requiresExhaustive = isExhaustiveQuery(options.querySpec);
+    // ✅ For exhaustive queries, fetch significantly more chunks (at least 2000)
+    // For non-exhaustive, use provided maxRetrievalSize or default to 100
+    const maxRetrievalSize = requiresExhaustive
+      ? Math.max(characteristics?.maxRetrievalSize || 2000, 2000)  // At least 2000 for exhaustive
+      : (characteristics?.maxRetrievalSize || options.maxResults || 100);  // Default 100 for normal queries
     const deterministicSort = characteristics?.deterministicSort === true;
     const disableExpansion = characteristics?.disableQueryExpansion === true;
     
     // Check if this is an exact match query - if so, use simple hybrid search instead
-    const isExactMatch = isExactMatchQuery(options.query, options.querySpec) || hasExactMatchPattern(options.query) || disableExpansion;
+    // ✅ Use effectiveQuery (prioritizes original query_text) for exact match detection
+    const isExactMatch = isExactMatchQuery(effectiveQuery, options.querySpec) || hasExactMatchPattern(effectiveQuery) || disableExpansion;
     
     if (isExactMatch) {
       logger.info('🎯 Detected exact match query or expansion disabled, using simple hybrid/exhaustive search instead of contextual retrieval');
       
-      // Use simple hybrid/exhaustive search with original query (no expansion)
+      // ✅ Use effectiveQuery (prioritizes original query_text) for search
+      const searchQuery = effectiveQuery;
+      
+      logger.info('🔍 Using query for exact match search:', {
+        providedQuery: options.query.substring(0, 100),
+        querySpecQueryText: options.querySpec?.query_text?.substring(0, 100) || 'MISSING',
+        finalSearchQuery: searchQuery.substring(0, 100),
+        usingOriginal: searchQuery === options.querySpec?.query_text
+      });
+      
       const service = await getAIService();
       const embeddingMaxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
       const embeddingInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
@@ -60,7 +92,7 @@ export async function contextualRetrieve(
       const searchInitialDelay = parseInt(process.env.OPENSEARCH_RETRY_INITIAL_DELAY || '2000', 10);
       
       const embedding = await callWithRetry<EmbeddingResult | EmbeddingResult[]>(
-        () => service.embed(options.query),
+        () => service.embed(searchQuery),
         'embedding generation (exact match)',
         {
           maxRetries: embeddingMaxRetries,
@@ -75,7 +107,7 @@ export async function contextualRetrieve(
       const searchFunction = requiresExhaustive ? searchChunksExhaustive : searchChunksHybrid;
       
       let results = await callWithRetry(
-        () => searchFunction(queryVector, options.query, {
+        () => searchFunction(queryVector, searchQuery, {
           size: maxRetrievalSize,
           tenantId: options.tenantId,
           docId: options.docId,
@@ -90,6 +122,34 @@ export async function contextualRetrieve(
           backoffFactor: 2
         }
       );
+      
+      logger.info('📊 Exact match search results:', {
+        resultsCount: results.length,
+        searchQuery: searchQuery.substring(0, 100),
+        sampleChunkIds: results.slice(0, 3).map(r => r.chunk_id).filter(Boolean),
+        hasResults: results.length > 0
+      });
+      
+      // ✅ CRITICAL: Log warning if no results found
+      if (results.length === 0) {
+        logger.warn('⚠️ Exact match search returned 0 chunks!', {
+          searchQuery: searchQuery.substring(0, 200),
+          querySpec: {
+            query_text: options.querySpec?.query_text?.substring(0, 200) || 'MISSING',
+            exactIdentifiers: options.querySpec?.exactIdentifiers,
+            parties: options.querySpec?.parties,
+            docTypes: options.querySpec?.filters?.doc_types,
+            intent: options.querySpec?.intent
+          },
+          searchOptions: {
+            tenantId: options.tenantId,
+            docId: options.docId,
+            minScore: options.minScore || 0.6,
+            maxRetrievalSize,
+            requiresExhaustive
+          }
+        });
+      }
       
       // Apply deterministic sorting if needed
       if (deterministicSort) {
@@ -129,10 +189,10 @@ export async function contextualRetrieve(
       };
     }
     
-    // Generate contextual embedding and BM25 query
+    // ✅ Generate contextual embedding and BM25 query using effectiveQuery (original English query)
     const [contextualEmbedding, contextualBM25Query] = await Promise.all([
-      generateContextualEmbedding(options.query, options.querySpec, options.taskPlan),
-      generateContextualBM25Query(options.query, options.querySpec, options.taskPlan)
+      generateContextualEmbedding(effectiveQuery, options.querySpec, options.taskPlan),
+      generateContextualBM25Query(effectiveQuery, options.querySpec, options.taskPlan)
     ]);
 
     // Perform both searches in parallel (with retry logic)
@@ -144,8 +204,8 @@ export async function contextualRetrieve(
     
     const [vectorResults, bm25Results] = await Promise.all([
       callWithRetry(
-        () => useExhaustive
-          ? searchChunksExhaustive(contextualEmbedding, options.query, {
+        () =>         useExhaustive
+          ? searchChunksExhaustive(contextualEmbedding, effectiveQuery, {
               size: maxRetrievalSize,
               tenantId: options.tenantId,
               docId: options.docId,
@@ -206,9 +266,21 @@ export async function contextualRetrieve(
     }
 
     // Limit results (only if not exhaustive)
+    // For exhaustive retrieval, use maxRetrievalSize from characteristics if available
+    const effectiveMaxSize = requiresExhaustive 
+      ? (options.querySpec?.retrievalCharacteristics?.maxRetrievalSize || 5000)  // High limit for exhaustive
+      : maxRetrievalSize;
+    
     const limitedResults = requiresExhaustive
-      ? filteredResults // Keep all results for exhaustive retrieval
+      ? filteredResults.slice(0, effectiveMaxSize) // Still respect maxRetrievalSize but use higher limit
       : filteredResults.slice(0, maxRetrievalSize);
+    
+    if (requiresExhaustive) {
+      logger.info('✅ Exhaustive retrieval enabled for contextual - using high limit:', {
+        totalChunks: limitedResults.length,
+        maxRetrievalSize: effectiveMaxSize
+      });
+    }
 
     // Build document summary
     const documents = buildDocumentSummary(limitedResults);
