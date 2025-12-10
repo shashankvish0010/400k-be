@@ -2902,7 +2902,7 @@ function buildMasterAggregationPrompt(
     return `Query: ${query}
 
 ${needsStructured ? 'IMPORTANT: Format response as structured data. Use STRUCTURED TEXT FORMAT ONLY - NO TABLES, NO MARKDOWN TABLES, NO ASCII TABLES. Use clear sections, bullet points, and numbered lists with all requested fields per item.\n' : ''}
-${isFinal ? 'FINAL AGGREGATION: This is the final response. Ensure completeness and accuracy.\n' : ''}
+FINAL AGGREGATION: This is the final response. Ensure completeness and accuracy.
 
 Responses from worker agents (across ALL iterations):
 ${aggregationContext}
@@ -2915,6 +2915,25 @@ Instructions:
 5. Ensure ALL items found across all agents and iterations are included
 6. Maintain accuracy and completeness
 7. If responses were refined, prioritize the most complete/refined information
+
+Response:`;
+  }
+
+  // Standard aggregation prompt (non-final)
+  return `Query: ${query}
+
+${needsStructured ? 'IMPORTANT: Format response as structured data. Use STRUCTURED TEXT FORMAT ONLY - NO TABLES, NO MARKDOWN TABLES, NO ASCII TABLES. Use clear sections, bullet points, and numbered lists with all requested fields per item.\n' : ''}
+
+Responses from worker agents (across ALL iterations):
+${aggregationContext}
+
+Instructions:
+1. Synthesize all responses into a comprehensive answer
+2. Include information from BOTH original and refined responses
+3. Remove duplicates but preserve all unique information
+4. ${needsStructured ? 'Format as structured text output (NO TABLES) with all requested fields using clear sections, bullet points, and numbered lists' : 'Present in clear, organized format'}
+5. Ensure ALL items found across all agents and iterations are included
+6. Maintain accuracy and completeness
 
 Response:`;
 }
@@ -3113,4 +3132,3 @@ function parseMasterAnalysis(
     needsMoreData: true  // ✅ Conservative: assume we need more data
   };
 }
-
