@@ -1,14 +1,8 @@
-/**
- * Step 3: Enqueue pending documents to SQS
- * 
- * This script queries the manifest for status='pending' documents,
- * claims them using FOR UPDATE SKIP LOCKED, and enqueues them to SQS.
- */
-
 import 'reflect-metadata';
 import dotenv from 'dotenv';
 import { AppDataSource } from '../Database/config/database';
 import { claimBatchForProcessing, enqueueBatchToSQS, updateManifestStatus } from '../services/s3DiscoveryService';
+import { S3DocumentManifest } from '../Database/models/S3DocumentManifest';
 import logger from '../utils/logger';
 
 dotenv.config();
@@ -40,7 +34,6 @@ async function enqueuePending(): Promise<void> {
 
   try {
     // First, count total pending
-    const { S3DocumentManifest } = await import('../Database/models/S3DocumentManifest');
     const manifestRepo = AppDataSource.getRepository(S3DocumentManifest);
     const pendingCount = await manifestRepo.count({ where: { status: 'pending' } });
     stats.totalPending = pendingCount;

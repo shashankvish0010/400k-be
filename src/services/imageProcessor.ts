@@ -12,6 +12,7 @@ import { indexChunk } from './searchService';
 import { v4 as uuidv4 } from 'uuid';
 import { optimizeMemory } from '../utils/memoryUtils';
 import { IMAGE_ANALYSIS_PROMPT } from '../prompts/imagePrompts';
+import { getS3DownloadUrl } from './s3Service';
 import logger from '../utils/logger';
 
 const run = promisify(execFile);
@@ -247,7 +248,6 @@ export async function processImageWithGPT4o(options: ImageProcessingOptions): Pr
           }
           
           // Get S3 download URL
-          const { getS3DownloadUrl } = await import('./s3Service');
           const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
           
           // Index each chunk
@@ -285,7 +285,6 @@ export async function processImageWithGPT4o(options: ImageProcessingOptions): Pr
         const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
         
         // Get S3 download URL
-        const { getS3DownloadUrl } = await import('./s3Service');
         const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
         
         // Index each chunk

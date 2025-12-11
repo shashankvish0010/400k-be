@@ -7,7 +7,21 @@ import { AppDataSource } from './Database/config/database';
 import versionRouter from './routes/versionRouter';
 import logger from './utils/logger';
 import { closeAgents } from './utils/httpAgent';
-
+import { s3DiscoveryWorker } from './workers/s3DiscoveryWorker';
+import { getSharedRedisClient } from './services/redisConnectionManager';
+import { startChatWorkers } from './workers/chatQueueWorker';
+import { startMemoryFlushCron } from './services/memoryFlushCron';
+import { startAlertMonitoring } from './services/queueObservabilityService';
+import { isRedisAvailable } from './services/redisConnectionManager';
+import { getPersistenceHealth } from './services/redisPersistenceService';
+import { disconnectRedis } from './services/ragCacheService';
+import { stopChatWorkers } from './workers/chatQueueWorker';
+import { stopMemoryFlushCron } from './services/memoryFlushCron';
+import { stopPersistenceMonitoring } from './services/redisPersistenceService';
+import { stopAlertMonitoring } from './services/queueObservabilityService';
+import { closeRedisMemory, redisClient } from './services/redisMemoryService';
+import { closeQueues } from './services/queueService';
+import { closeSharedRedisConnection } from './services/redisConnectionManager';
 
 // Load environment variables
 dotenv.config();
@@ -56,14 +70,21 @@ AppDataSource.initialize()
     
     // Optionally start S3 discovery worker
     if (process.env.ENABLE_S3_DISCOVERY_WORKER === 'true') {
-      const { s3DiscoveryWorker } = await import('./workers/s3DiscoveryWorker');
       await s3DiscoveryWorker.start();
       logger.info('S3 Discovery Worker started');
     }
     
+    // Initialize shared Redis connection manager (for memory and cache services)
+    try {
+      await getSharedRedisClient();
+      logger.info('✅ Shared Redis connection manager initialized');
+    } catch (error) {
+      logger.error('❌ Failed to initialize shared Redis connection manager:', error);
+      // Continue - services will fall back to DB/in-memory
+    }
+    
     // Start chat queue workers
     try {
-      const { startChatWorkers } = await import('./workers/chatQueueWorker');
       await startChatWorkers();
       logger.info('✅ Chat queue workers started');
     } catch (error) {
@@ -72,7 +93,6 @@ AppDataSource.initialize()
     
     // Start memory flush cron job
     try {
-      const { startMemoryFlushCron } = await import('./services/memoryFlushCron');
       startMemoryFlushCron();
       logger.info('✅ Memory flush cron job started');
     } catch (error) {
@@ -81,7 +101,6 @@ AppDataSource.initialize()
     
     // Start queue observability monitoring
     try {
-      const { startAlertMonitoring } = await import('./services/queueObservabilityService');
       startAlertMonitoring(5 * 60 * 1000); // Check every 5 minutes
       logger.info('✅ Queue observability monitoring started');
     } catch (error) {
@@ -112,12 +131,21 @@ app.get('/', (req: Request, res: Response) => {
 });
 
 // Health check endpoint
-app.get('/health', (req: Request, res: Response) => {
+app.get('/health', async (req: Request, res: Response) => {
+  // Check Redis connection health
+  let redisHealth = 'unknown';
+  try {
+    redisHealth = isRedisAvailable() ? 'connected' : 'disconnected';
+  } catch (error) {
+    redisHealth = 'error';
+  }
+  
   res.status(200).json({
     status: 'healthy',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
     database: AppDataSource.isInitialized ? 'connected' : 'disconnected',
+    redis: redisHealth,
     environment: process.env.NODE_ENV || 'development',
     version: process.env.API_VERSION || 'v1'
   });
@@ -126,12 +154,8 @@ app.get('/health', (req: Request, res: Response) => {
 // Redis persistence health check endpoint
 app.get('/health/redis-persistence', async (req: Request, res: Response) => {
   try {
-    const redisMemoryService = await import('./services/redisMemoryService');
-    const { getPersistenceHealth } = await import('./services/redisPersistenceService');
-    
-    // Access redisClient from the module (it's exported)
-    const redisClient = (redisMemoryService as any).redisClient;
-    
+    const redisClient = await getSharedRedisClient();
+
     if (!redisClient) {
       return res.status(503).json({
         status: 'unavailable',
@@ -246,7 +270,6 @@ const gracefulShutdown = async (signal: string) => {
   
   // Close Redis connection if available
   try {
-    const { disconnectRedis } = await import('./services/ragCacheService');
     await disconnectRedis();
     logger.info('✅ Redis cache connection closed');
   } catch (error) {
@@ -255,7 +278,6 @@ const gracefulShutdown = async (signal: string) => {
   
   // Close chat queue workers
   try {
-    const { stopChatWorkers } = await import('./workers/chatQueueWorker');
     await stopChatWorkers();
     logger.info('✅ Chat queue workers stopped');
   } catch (error) {
@@ -264,7 +286,6 @@ const gracefulShutdown = async (signal: string) => {
   
   // Stop memory flush cron
   try {
-    const { stopMemoryFlushCron } = await import('./services/memoryFlushCron');
     stopMemoryFlushCron();
     logger.info('✅ Memory flush cron stopped');
   } catch (error) {
@@ -273,7 +294,6 @@ const gracefulShutdown = async (signal: string) => {
   
   // Stop Redis persistence monitoring
   try {
-    const { stopPersistenceMonitoring } = await import('./services/redisPersistenceService');
     stopPersistenceMonitoring();
     logger.info('✅ Redis persistence monitoring stopped');
   } catch (error) {
@@ -282,7 +302,6 @@ const gracefulShutdown = async (signal: string) => {
   
   // Stop queue observability monitoring
   try {
-    const { stopAlertMonitoring } = await import('./services/queueObservabilityService');
     stopAlertMonitoring();
     logger.info('✅ Queue observability monitoring stopped');
   } catch (error) {
@@ -292,7 +311,6 @@ const gracefulShutdown = async (signal: string) => {
   // Close Redis memory service
   try {
     // Flush Redis memory to DB before closing Redis
-    const { closeRedisMemory } = await import('./services/redisMemoryService');
     await closeRedisMemory();
     logger.info('✅ Redis memory service closed');
   } catch (error) {
@@ -301,11 +319,18 @@ const gracefulShutdown = async (signal: string) => {
   
   // Close queue connections
   try {
-    const { closeQueues } = await import('./services/queueService');
     await closeQueues();
     logger.info('✅ Queue connections closed');
   } catch (error) {
     logger.warn('⚠️ Error closing queues:', error);
+  }
+  
+  // Close shared Redis connection
+  try {
+    await closeSharedRedisConnection();
+    logger.info('✅ Shared Redis connection closed');
+  } catch (error) {
+    logger.warn('⚠️ Error closing shared Redis connection:', error);
   }
   
   logger.info('✅ Graceful shutdown complete');

@@ -16,7 +16,13 @@ import { optimizeMemory } from '../utils/memoryUtils';
 import { extractEntitiesFromText } from '../services/entityExtractionService';
 import { ocrJobTracker } from '../services/ocrJobTracker';
 import { startPollingService, stopPollingService } from '../services/ocrPollingService';
+import { enqueueIngest } from '../services/sqsService';
+import { processLargePdfWithOCR } from '../services/largeFileProcessor';
+import { splitDocumentIntoPageChunks } from '../services/documentSplitterService';
+import { processPageChunk } from '../services/pageChunkProcessor';
 import logger from '../utils/logger';
+import { getS3DownloadUrl } from '../services/s3Service';
+import { processPdfWithManyPages } from '../services/pageBasedProcessor';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
 
@@ -85,7 +91,6 @@ async function streamToText(stream: any, contentType: string, fileName?: string)
               return;
             }
             
-            const { extractText } = await import('../services/textExtractors');
             const result = await extractText(buffer, contentType, fileName);
             
             // Clear buffer reference to help GC
@@ -424,7 +429,6 @@ export class IngestionWorker {
     });
     
     try {
-      const { processLargePdfWithOCR } = await import('../services/largeFileProcessor');
       
       const result = await processLargePdfWithOCR({
         bucket: bucket || BUCKET,
@@ -465,7 +469,6 @@ export class IngestionWorker {
         });
         
         // Re-queue the message with incremented retry count
-        const { enqueueIngest } = await import('../services/sqsService');
         await enqueueIngest({
           type: 'PROCESS_LARGE_PDF',
           bucket,
@@ -516,7 +519,6 @@ export class IngestionWorker {
     });
     
     try {
-      const { processPdfWithManyPages } = await import('../services/pageBasedProcessor');
       
       const result = await processPdfWithManyPages({
         bucket: bucket || BUCKET,
@@ -557,7 +559,6 @@ export class IngestionWorker {
         });
         
         // Re-queue the message with incremented retry count
-        const { enqueueIngest } = await import('../services/sqsService');
         await enqueueIngest({
           type: 'PROCESS_MANY_PAGES_PDF',
           bucket,
@@ -619,7 +620,6 @@ export class IngestionWorker {
       const fileName = key.split('/').pop();
       
       console.log('📝 Extracting text from image using OCR API...');
-      const { extractText } = await import('../services/textExtractors');
       const extractResult = await extractText(imageBuffer, contentType, fileName);
       
       if (!extractResult.text || extractResult.text.trim().length === 0) {
@@ -668,7 +668,6 @@ export class IngestionWorker {
       console.log(`✅ Generated ${vectors.length} embeddings`);
 
       // Generate S3 URL
-      const { getS3DownloadUrl } = await import('../services/s3Service');
       const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
 
       // Index chunks
@@ -727,7 +726,6 @@ export class IngestionWorker {
         });
         
         // Re-queue the message with incremented retry count
-        const { enqueueIngest } = await import('../services/sqsService');
         await enqueueIngest({
           type: 'PROCESS_IMAGE',
           bucket,
@@ -840,7 +838,6 @@ export class IngestionWorker {
           const isPdf = detectedContentType === 'application/pdf' || key.toLowerCase().endsWith('.pdf');
           
           if (isPdf) {
-            const { enqueueIngest } = await import('../services/sqsService');
             await enqueueIngest({
               type: 'PROCESS_LARGE_PDF',
               bucket: bucket || BUCKET,
@@ -1139,7 +1136,6 @@ export class IngestionWorker {
     const now = new Date().toISOString();
     
     // Generate presigned S3 URL for the document
-    const { getS3DownloadUrl } = await import('../services/s3Service');
     const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
     console.log('🔗 Generated presigned S3 URL:', s3Url);
 
@@ -1271,7 +1267,6 @@ export class IngestionWorker {
         });
         
         // Re-queue the message with incremented retry count
-        const { enqueueIngest } = await import('../services/sqsService');
         await enqueueIngest({
           type: 'INGEST_OBJECT',
           bucket,
@@ -1317,7 +1312,6 @@ export class IngestionWorker {
     });
     
     try {
-      const { splitDocumentIntoPageChunks } = await import('../services/documentSplitterService');
       
       const result = await splitDocumentIntoPageChunks({
         bucket: bucket || BUCKET,
@@ -1407,7 +1401,6 @@ export class IngestionWorker {
     });
     
     try {
-      const { processPageChunk } = await import('../services/pageChunkProcessor');
       
       const result = await processPageChunk({
         bucket: bucket || BUCKET,

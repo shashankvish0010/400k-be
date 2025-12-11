@@ -1,10 +1,3 @@
-/**
- * AI Chat Controller Helper
- * 
- * Handles business logic for web search, memory responses, and RAG responses
- * Separated from controller for clean architecture
- */
-
 import { Request } from 'express';
 import { ChatSession } from '../../Database/models/ChatSession';
 import { ChatMessage } from '../../Database/models/ChatMessage';
@@ -15,14 +8,21 @@ import { ChatResponse } from '../../services/aiService';
 import { 
   getRelevantMemory, 
   addDocumentToMemory, 
-  addToQueryHistory,
   getDocumentsFromMemory 
 } from '../../services/memoryService';
 import { sanitizeSourceText } from '../../utils/sourceUtils';
 import { trackError } from '../../services/monitoringService';
 import { getDefaultModel } from '../../utils/modelUtils';
+import { executeWithDbRetry } from '../../utils/dbConnectionHelper';
 import logger from '../../utils/logger';
 import aiService from '../../services/aiService';
+import { planTask } from '../../services/taskPlanningService';
+import { querySpecStateManager } from '../../services/querySpecStateManager';
+import { retrieveRAGContext } from '../../services/retrievalService';
+import { generateResponse } from '../../services/responseGenerationService';
+import { extractStructuredData } from '../../services/extractionService';
+import { aggregateData } from '../../services/aggregationService';
+import { searchChunksHybrid } from '../../services/searchService';
 
 // Extend Request type to include user
 interface AuthenticatedRequest extends Request {
@@ -151,7 +151,6 @@ export async function handleMemoryResponse(
       const docIds = memoryDocs.map(doc => doc.docId);
       
       try {
-        const { searchChunksHybrid } = await import('../../services/searchService');
         const queryVector = await aiService.embed(message);
         const vector = Array.isArray(queryVector) ? queryVector[0].vector : queryVector.vector;
         
@@ -376,10 +375,6 @@ export async function handleRAGResponse(
 ): Promise<ChatResponse> {
   logger.info('Performing RAG with clean architecture');
   
-  // Import new services (will be created)
-  const { retrieveRAGContext } = await import('../../services/retrievalService');
-  const { generateResponse } = await import('../../services/responseGenerationService');
-  
   // Determine document filter
   const { docIdFilter, updatedQuerySpec } = determineDocumentFilter(
     querySpec,
@@ -390,7 +385,6 @@ export async function handleRAGResponse(
   const { llmLimit, displayLimit } = calculateSearchLimits(searchOptions);
 
   // Step 1: Task Planning
-  const { planTask } = await import('../../services/taskPlanningService');
   const taskPlan = await planTask(message, querySpec, {
     recentMessages: conversationHistory.map(m => ({
       type: m.type,
@@ -410,7 +404,6 @@ export async function handleRAGResponse(
   
   // Store active state for future filter refinements
   if (session.id && taskPlan.taskType !== 'FILTER_REFINEMENT' && taskPlan.taskType !== 'SORT_REFINEMENT') {
-    const { querySpecStateManager } = await import('../../services/querySpecStateManager');
     querySpecStateManager.setActiveState(session.id, querySpec, taskPlan);
   }
   
@@ -469,9 +462,6 @@ export async function handleRAGResponse(
 
     // Step 4: Handle extraction and aggregation if needed
     if (taskPlan.requiresAggregation && response.sources && response.sources.length > 0) {
-      const { extractStructuredData } = await import('../../services/extractionService');
-      const { aggregateData } = await import('../../services/aggregationService');
-      
       if (taskPlan.taskType === 'AGGREGATION') {
         const extractionResult = await extractStructuredData({
           query: message,
@@ -705,39 +695,41 @@ export async function saveMessages(
   userId: string,
   effectiveSearchOptions: any
 ): Promise<void> {
-  const messageRepo = AppDataSource.getRepository(ChatMessage);
-  const sessionRepo = AppDataSource.getRepository(ChatSession);
+  await executeWithDbRetry(async () => {
+    const messageRepo = AppDataSource.getRepository(ChatMessage);
+    const sessionRepo = AppDataSource.getRepository(ChatSession);
 
-  const userMsg = messageRepo.create({
-    session,
-    user: { id: userId } as any,
-    type: 'user',
-    content: userMessage,
-    metadata: { searchOptions: effectiveSearchOptions },
-    activeDocuments: session.attachedDocuments || []
+    const userMsg = messageRepo.create({
+      session,
+      user: { id: userId } as any,
+      type: 'user',
+      content: userMessage,
+      metadata: { searchOptions: effectiveSearchOptions },
+      activeDocuments: session.attachedDocuments || []
+    });
+    await messageRepo.save(userMsg);
+
+    const aiMsg = messageRepo.create({
+      session,
+      user: { id: userId } as any,
+      type: 'assistant',
+      content: response.text,
+      sources: sanitizeSources(response.sources),
+      metadata: {
+        model: response.model,
+        usage: response.usage,
+        searchOptions: effectiveSearchOptions,
+        documentMatches: sanitizeDocumentMatches(response.documentMatches),
+        llmContextChunkIds: response.llmContextChunkIds
+      },
+      activeDocuments: session.attachedDocuments || []
+    });
+    await messageRepo.save(aiMsg);
+
+    session.messageCount += 2;
+    session.lastMessageAt = new Date();
+    await sessionRepo.save(session);
   });
-  await messageRepo.save(userMsg);
-
-  const aiMsg = messageRepo.create({
-    session,
-    user: { id: userId } as any,
-    type: 'assistant',
-    content: response.text,
-    sources: sanitizeSources(response.sources),
-    metadata: {
-      model: response.model,
-      usage: response.usage,
-      searchOptions: effectiveSearchOptions,
-      documentMatches: sanitizeDocumentMatches(response.documentMatches),
-      llmContextChunkIds: response.llmContextChunkIds
-    },
-    activeDocuments: session.attachedDocuments || []
-  });
-  await messageRepo.save(aiMsg);
-
-  session.messageCount += 2;
-  session.lastMessageAt = new Date();
-  await sessionRepo.save(session);
 }
 
 /**

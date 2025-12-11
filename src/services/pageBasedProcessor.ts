@@ -12,6 +12,7 @@ import { indexChunk } from './searchService';
 import { extractEntitiesFromText } from './entityExtractionService';
 import { v4 as uuidv4 } from 'uuid';
 import { optimizeMemory } from '../utils/memoryUtils';
+import { getS3DownloadUrl } from './s3Service';
 import logger from '../utils/logger';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
@@ -363,7 +364,6 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
           }
           
           // Get S3 download URL
-          const { getS3DownloadUrl } = await import('./s3Service');
           const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
           
           // Index each chunk
@@ -401,7 +401,6 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
         const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
         
         // Get S3 download URL
-        const { getS3DownloadUrl } = await import('./s3Service');
         const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
         
         // Index each chunk

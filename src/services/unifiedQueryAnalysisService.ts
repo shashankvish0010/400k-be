@@ -13,6 +13,8 @@ import { formatMemoryContext } from '../utils/memoryRelevanceUtils';
 import { callWithRetry } from '../utils/llmClient';
 import { getDefaultModel } from '../utils/modelUtils';
 import { ChatResponse } from './aiService';
+import { getRelevantMemory } from './memoryService';
+import { hasValidMemory } from '../utils/memoryRelevanceUtils';
 import logger from '../utils/logger';
 
 // Lazy import to avoid circular dependencies
@@ -215,8 +217,6 @@ export async function unifiedQueryAnalysis(
         logger.debug('Using pre-fetched memory context');
       } else {
         try {
-          const { getRelevantMemory } = await import('./memoryService');
-          const { hasValidMemory, formatMemoryContext } = await import('../utils/memoryRelevanceUtils');
           memoryContext = await getRelevantMemory(sessionId, query);
         } catch (error) {
           logger.warn('Failed to retrieve memory context for unified analysis:', error);
@@ -224,7 +224,6 @@ export async function unifiedQueryAnalysis(
       }
       
       if (memoryContext) {
-        const { hasValidMemory, formatMemoryContext } = await import('../utils/memoryRelevanceUtils');
         if (hasValidMemory(memoryContext)) {
           memoryContextString = formatMemoryContext(memoryContext);
         }

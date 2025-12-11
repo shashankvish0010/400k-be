@@ -8,7 +8,7 @@ import logger from '../utils/logger';
 import { getQueueMetrics, getQueueHealth } from './queueService';
 
 export interface QueueAlert {
-  level: 'info' | 'warning' | 'error';
+  level: 'info' | 'warn' | 'error';
   message: string;
   timestamp: Date;
   metric?: string;
@@ -66,7 +66,7 @@ export async function checkQueueAlerts(): Promise<QueueAlert[]> {
     // Alert: High number of waiting jobs
     if (metrics.waiting > 50) {
       const alert: QueueAlert = {
-        level: metrics.waiting > 100 ? 'error' : 'warning',
+        level: metrics.waiting > 100 ? 'error' : 'warn',
         message: `High number of waiting jobs: ${metrics.waiting}`,
         timestamp: new Date(),
         metric: 'waiting',
@@ -80,7 +80,7 @@ export async function checkQueueAlerts(): Promise<QueueAlert[]> {
     // Alert: Stalled jobs detected
     if (metrics.stalled && metrics.stalled > 0) {
       const alert: QueueAlert = {
-        level: metrics.stalled > 5 ? 'error' : 'warning',
+        level: metrics.stalled > 5 ? 'error' : 'warn',
         message: `${metrics.stalled} job(s) are stalled`,
         timestamp: new Date(),
         metric: 'stalled',
@@ -94,7 +94,7 @@ export async function checkQueueAlerts(): Promise<QueueAlert[]> {
     // Alert: High number of failed jobs
     if (metrics.failed > 100) {
       const alert: QueueAlert = {
-        level: metrics.failed > 500 ? 'error' : 'warning',
+        level: metrics.failed > 500 ? 'error' : 'warn',
         message: `High number of failed jobs: ${metrics.failed}`,
         timestamp: new Date(),
         metric: 'failed',
@@ -122,7 +122,7 @@ export async function checkQueueAlerts(): Promise<QueueAlert[]> {
     if (health.issues.length > 0) {
       health.issues.forEach(issue => {
         const alert: QueueAlert = {
-          level: 'warning',
+          level: 'warn',
           message: issue,
           timestamp: new Date()
         };

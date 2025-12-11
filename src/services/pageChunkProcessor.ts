@@ -15,6 +15,8 @@ import { v4 as uuidv4 } from 'uuid';
 import { optimizeMemory, checkMemoryThreshold, logMemoryUsage } from '../utils/memoryUtils';
 import { extractEntitiesFromText } from './entityExtractionService';
 import { isCorruptedPdfError } from '../utils/pdfErrorHandler';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import logger from '../utils/logger';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
@@ -153,8 +155,6 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     
     try {
       // Try using qpdf first (fastest, most reliable)
-    const { execFile } = await import('node:child_process');
-    const { promisify } = await import('node:util');
     const run = promisify(execFile);
     
     await run('qpdf', [

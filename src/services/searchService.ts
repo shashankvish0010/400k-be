@@ -1,6 +1,10 @@
 import { generateS3Url } from './s3Service';
 import logger from '../utils/logger';
 import { getAgent } from '../utils/httpAgent';
+import { filterValidDates } from '../utils/dateValidator';
+import { detectLanguage, translateQuery } from './multilingualQueryService';
+import { extractExactMatches, buildExactMatchBoosts } from '../utils/exactMatchDetection';
+import { embed } from './aiService';
 // ✅ Import utility function
 import { isExhaustiveQuery } from '../utils/querySpecUtils';
 
@@ -406,7 +410,6 @@ export async function indexChunk(doc: {
 
   try {
     // Validate dates before indexing to prevent OpenSearch errors
-    const { filterValidDates } = await import('../utils/dateValidator');
     const docToIndex = { ...doc };
     if (docToIndex.dates && Array.isArray(docToIndex.dates)) {
       docToIndex.dates = filterValidDates(docToIndex.dates);
@@ -1119,9 +1122,118 @@ export async function searchChunksByText(
   return results;
 }
 
-// OpenSearch clause limit (max 1024, we use 1000 to be safe)
-const MAX_OPENSEARCH_CLAUSES = 1024; // Updated to match OpenSearch's actual limit (was 1000)
+// OpenSearch clause limit (max 1024 per request)
+const MAX_OPENSEARCH_CLAUSES = 1024; // OpenSearch's default limit per request
 const MAX_ENTITIES_PER_QUERY = 300; // Limit entities to prevent clause overflow
+
+/**
+ * Count total clauses in an OpenSearch query structure
+ * Recursively counts clauses including nested bool queries
+ * 
+ * OpenSearch counts each element in must/should/filter/must_not arrays as a separate clause.
+ * A nested bool query counts as 1 clause (the bool wrapper itself), and its internal
+ * clauses are counted separately.
+ * 
+ * Example:
+ * { bool: { should: [clause1, clause2, { bool: { should: [clause3] } }] } }
+ * Total: 1 (clause1) + 1 (clause2) + 1 (nested bool) + 1 (clause3) = 4 clauses
+ */
+function countClausesInQuery(query: any): number {
+  if (!query || typeof query !== 'object') {
+    return 0;
+  }
+
+  // If it's a bool query, count all clauses in must/should/filter/must_not
+  if (query.bool) {
+    let count = 0;
+    
+    // Helper to count clauses in an array
+    const countClausesInArray = (clauses: any[]): number => {
+      let arrayCount = 0;
+      for (const clause of clauses) {
+        if (clause.bool) {
+          // Nested bool counts as 1 clause, plus recursively count its internal clauses
+          arrayCount += 1 + countClausesInQuery(clause);
+        } else {
+          // Regular clause counts as 1
+          arrayCount += 1;
+        }
+      }
+      return arrayCount;
+    };
+    
+    if (Array.isArray(query.bool.must)) {
+      count += countClausesInArray(query.bool.must);
+    }
+    if (Array.isArray(query.bool.should)) {
+      count += countClausesInArray(query.bool.should);
+    }
+    if (Array.isArray(query.bool.filter)) {
+      count += countClausesInArray(query.bool.filter);
+    }
+    if (Array.isArray(query.bool.must_not)) {
+      count += countClausesInArray(query.bool.must_not);
+    }
+    
+    return count;
+  }
+
+  // For other query types (match, match_phrase, terms, multi_match, knn, etc.), count as 1 clause
+  return 1;
+}
+
+/**
+ * Limit clauses to prevent exceeding OpenSearch's 1024 limit
+ * Chunks clauses and combines them efficiently
+ */
+function limitClausesToMax(clauses: any[], maxClauses: number, useTermsForMany: boolean = true): any[] {
+  if (clauses.length <= maxClauses) {
+    return clauses;
+  }
+
+  logger.warn(`⚠️ Limiting clauses from ${clauses.length} to ${maxClauses} to prevent OpenSearch error`);
+  
+  // If we have too many clauses, use terms/multi_match for efficiency
+  if (useTermsForMany && clauses.length > 100) {
+    // Extract values from match_phrase clauses
+    const values: string[] = [];
+    let field: string | null = null;
+    
+    for (const clause of clauses.slice(0, maxClauses)) {
+      if (clause.match_phrase) {
+        const clauseField = Object.keys(clause.match_phrase)[0];
+        if (!field) field = clauseField;
+        if (field === clauseField) {
+          const queryValue = clause.match_phrase[clauseField];
+          const value = typeof queryValue === 'string' ? queryValue : queryValue?.query || '';
+          if (value) values.push(value);
+        }
+      }
+    }
+    
+    if (values.length > 0 && field) {
+      if (field === 'parties') {
+        return [{
+          terms: {
+            [field]: values
+          }
+        }];
+      } else {
+        return [{
+          multi_match: {
+            query: values.join(' '),
+            fields: [field === 'text' ? 'text^2' : field],
+            type: 'phrase',
+            operator: 'or'
+          }
+        }];
+      }
+    }
+  }
+  
+  // Otherwise, just slice to max
+  return clauses.slice(0, maxClauses);
+}
 
 /**
  * Build entity-based query with proper bool structure
@@ -1278,19 +1390,34 @@ function buildEntityBasedQuery(
     logger.error(`❌ Query has too many clauses (${totalClauses}), exceeding OpenSearch limit of ${MAX_OPENSEARCH_CLAUSES}`);
     logger.warn('⚠️ Simplifying query to prevent OpenSearch error...');
     
-    // Simplify: keep only essential must clauses, reduce should clauses
-    const simplifiedMust = mustClauses.slice(0, 100); // Keep first 100 must clauses
-    const simplifiedShould = shouldClauses.slice(0, MAX_OPENSEARCH_CLAUSES - simplifiedMust.length);
+    // Limit clauses to MAX_OPENSEARCH_CLAUSES
+    // Prioritize must clauses (they're required), then should clauses
+    const maxMustClauses = Math.min(mustClauses.length, Math.floor(MAX_OPENSEARCH_CLAUSES * 0.3)); // Reserve 30% for must
+    const maxShouldClauses = MAX_OPENSEARCH_CLAUSES - maxMustClauses;
     
-    logger.warn(`⚠️ Simplified query: ${simplifiedMust.length} must clauses, ${simplifiedShould.length} should clauses`);
+    const simplifiedMust = mustClauses.slice(0, maxMustClauses);
+    const simplifiedShould = limitClausesToMax(shouldClauses, maxShouldClauses, true);
     
-    return {
+    logger.warn(`⚠️ Simplified query: ${simplifiedMust.length} must clauses, ${simplifiedShould.length} should clauses (total: ${simplifiedMust.length + simplifiedShould.length})`);
+    
+    // Build query and validate final clause count
+    const simplifiedQuery = {
       bool: {
         must: simplifiedMust.length > 0 ? simplifiedMust : undefined,
         should: simplifiedShould.length > 0 ? simplifiedShould : undefined,
         minimum_should_match: simplifiedMust.length > 0 ? 0 : 1
       }
     };
+    
+    const finalClauseCount = countClausesInQuery(simplifiedQuery);
+    if (finalClauseCount > MAX_OPENSEARCH_CLAUSES) {
+      logger.error(`❌ Simplified query still has ${finalClauseCount} clauses, applying additional reduction...`);
+      // Further reduce should clauses
+      const furtherReducedShould = simplifiedShould.slice(0, MAX_OPENSEARCH_CLAUSES - simplifiedMust.length - 1);
+      simplifiedQuery.bool.should = furtherReducedShould.length > 0 ? furtherReducedShould : undefined;
+    }
+    
+    return simplifiedQuery;
   }
   
   // Build final bool query
@@ -1311,9 +1438,18 @@ function buildEntityBasedQuery(
     }
   }
   
-  return {
+  const finalQuery = {
     bool: boolQuery
   };
+  
+  // Final validation: Count actual clauses in the final query
+  const finalClauseCount = countClausesInQuery(finalQuery);
+  if (finalClauseCount > MAX_OPENSEARCH_CLAUSES) {
+    logger.error(`❌ Final query has ${finalClauseCount} clauses, exceeding OpenSearch limit of ${MAX_OPENSEARCH_CLAUSES}`);
+    throw new Error(`Query exceeds OpenSearch clause limit. Total clauses: ${finalClauseCount}, limit: ${MAX_OPENSEARCH_CLAUSES}. Please reduce parties/identifiers.`);
+  }
+  
+  return finalQuery;
 }
 
 /**
@@ -1494,7 +1630,6 @@ export async function searchChunksHybrid(
     
     if (isKorean) {
       try {
-        const { detectLanguage, translateQuery } = await import('./multilingualQueryService');
         const detectedLang = await detectLanguage(queryText);
         
         if (detectedLang === 'ko') {
@@ -1554,7 +1689,6 @@ export async function searchChunksHybrid(
       
       // Add exact match boosting if exact matches are detected
       try {
-        const { extractExactMatches, buildExactMatchBoosts } = await import('../utils/exactMatchDetection');
         const exactMatches = extractExactMatches(queryText);
         
         if (exactMatches.length > 0) {
@@ -1906,7 +2040,6 @@ export async function searchChunksExhaustive(
     
     // Add exact match boosting if exact matches are detected
     try {
-      const { extractExactMatches, buildExactMatchBoosts } = await import('../utils/exactMatchDetection');
       const exactMatches = extractExactMatches(queryText);
       
       if (exactMatches.length > 0) {
@@ -2317,25 +2450,51 @@ export async function searchChunksDeterministic(
     
     // 4. Date range filter will be handled in final query building (to separate required vs flexible filters)
     
-    // Check total clause count to prevent OpenSearch errors
-    // Account for nested bool.should structures which can multiply clause count
-    const estimatedNestedClauses = partyClauses.length + identifierClauses.length;
-    const totalClauseCount = mustFilters.length + estimatedNestedClauses;
+    // Calculate required filters that will be added later
+    const requiredFiltersCount = (options.tenantId ? 1 : 0) + (effectiveDocId ? 1 : 0) + (querySpec.date_range ? 1 : 0);
     
-    if (totalClauseCount > MAX_OPENSEARCH_CLAUSES) {
-      logger.error(`❌ Deterministic query has too many clauses (${totalClauseCount}), exceeding OpenSearch limit of ${MAX_OPENSEARCH_CLAUSES}`);
-      logger.warn('⚠️ Simplifying query by limiting parties and identifiers...');
+    // Calculate total clause count BEFORE building nested structures
+    // Account for:
+    // - Existing mustFilters (each counts as 1, but may contain nested bool which adds more)
+    // - Party clauses (will be wrapped in nested bool, so +1 for wrapper)
+    // - Identifier clauses (will be wrapped in nested bool, so +1 for wrapper)
+    // - Required filters (tenant, doc_id, date)
+    // - Nested bool wrappers (each nested bool.should counts as 1 additional clause)
+    const partyClauseCount = partyClauses.length;
+    const identifierClauseCount = identifierClauses.length;
+    const existingMustFilterCount = mustFilters.length;
+    
+    // Estimate nested structure overhead:
+    // - If useShouldClause: 2 nested bool wrappers (inner + outer) = +2 clauses
+    // - If not useShouldClause: 1-2 bool wrappers depending on structure = +1-2 clauses
+    const nestedWrapperOverhead = useShouldClause ? 2 : (partyClauses.length > 0 && identifierClauses.length > 0 ? 2 : 1);
+    
+    const totalEstimatedClauses = 
+      existingMustFilterCount + 
+      partyClauseCount + 
+      identifierClauseCount + 
+      nestedWrapperOverhead + 
+      requiredFiltersCount;
+    
+    // Limit clauses BEFORE building nested structures to ensure we never exceed 1024
+    if (totalEstimatedClauses > MAX_OPENSEARCH_CLAUSES) {
+      logger.warn(`⚠️ Estimated clause count (${totalEstimatedClauses}) exceeds OpenSearch limit (${MAX_OPENSEARCH_CLAUSES}), limiting clauses...`);
       
-      // Calculate safe limits (leave room for must filters and nested structure)
-      const safeClauseLimit = Math.floor(MAX_OPENSEARCH_CLAUSES * 0.8) - mustFilters.length; // 80% safety margin
-      const maxEntitiesPerType = Math.floor(safeClauseLimit / 2); // Split between parties and identifiers
+      // Calculate safe limits (reserve space for wrappers and required filters)
+      const reservedForWrappers = nestedWrapperOverhead;
+      const reservedForRequired = requiredFiltersCount;
+      const reservedForExisting = existingMustFilterCount;
+      const availableForEntities = MAX_OPENSEARCH_CLAUSES - reservedForWrappers - reservedForRequired - reservedForExisting;
       
-      // Limit parties and identifiers to prevent clause overflow
-      if (partyClauses.length > maxEntitiesPerType) {
+      // Split available space between parties and identifiers
+      const maxEntitiesPerType = Math.floor(availableForEntities / 2);
+      
+      // Limit parties
+      if (partyClauseCount > maxEntitiesPerType) {
         const limitedParties = querySpec.parties?.slice(0, maxEntitiesPerType) || [];
         partyClauses.length = 0;
         if (limitedParties.length > 100) {
-          // Use terms query for large sets
+          // Use terms query for large sets (counts as 1 clause)
           partyClauses.push({
             terms: {
               parties: limitedParties
@@ -2354,14 +2513,15 @@ export async function searchChunksDeterministic(
             });
           });
         }
-        logger.warn(`⚠️ Limited parties to ${limitedParties.length} (from ${querySpec.parties?.length || 0}) to prevent clause overflow`);
+        logger.warn(`⚠️ Limited parties to ${partyClauses.length} clauses (from ${partyClauseCount}) to prevent exceeding ${MAX_OPENSEARCH_CLAUSES} clause limit`);
       }
       
-      if (identifierClauses.length > maxEntitiesPerType) {
+      // Limit identifiers
+      if (identifierClauseCount > maxEntitiesPerType) {
         const limitedIdentifiers = querySpec.exactIdentifiers?.slice(0, maxEntitiesPerType) || [];
         identifierClauses.length = 0;
         if (limitedIdentifiers.length > 100) {
-          // Use multi_match for large sets
+          // Use multi_match for large sets (counts as 1 clause)
           identifierClauses.push({
             multi_match: {
               query: limitedIdentifiers.join(' '),
@@ -2383,7 +2543,7 @@ export async function searchChunksDeterministic(
             });
           });
         }
-        logger.warn(`⚠️ Limited identifiers to ${limitedIdentifiers.length} (from ${querySpec.exactIdentifiers?.length || 0}) to prevent clause overflow`);
+        logger.warn(`⚠️ Limited identifiers to ${identifierClauses.length} clauses (from ${identifierClauseCount}) to prevent exceeding ${MAX_OPENSEARCH_CLAUSES} clause limit`);
       }
     }
     
@@ -2462,7 +2622,6 @@ export async function searchChunksDeterministic(
     if (mustFilters.length === 0) {
       logger.warn('⚠️ No filters available for deterministic search, falling back to exhaustive');
       // Fallback: use exhaustive search with vector similarity
-      const { embed } = await import('./aiService');
       const embeddingResult = await embed(querySpec.query_text);
       const queryVector = Array.isArray(embeddingResult) 
         ? embeddingResult[0].vector 
@@ -2495,12 +2654,56 @@ export async function searchChunksDeterministic(
     
     if (useShouldClause && (partyClauses.length > 0 || identifierClauses.length > 0)) {
       // Pure should clause at top level (matching user's example)
+      // Ensure combinedShould doesn't exceed clause limit
       const combinedShould: any[] = [];
       if (partyClauses.length > 0) {
         combinedShould.push(...partyClauses);
       }
       if (identifierClauses.length > 0) {
         combinedShould.push(...identifierClauses);
+      }
+      
+      // Final check: Ensure combinedShould doesn't exceed limit
+      // Account for: outer + inner bool wrapper + required filters + existing must filters
+      const maxCombinedClauses = MAX_OPENSEARCH_CLAUSES - requiredFilters.length - mustFilters.length - 2; // Reserve for 2 bool wrappers
+      if (combinedShould.length > maxCombinedClauses) {
+        logger.warn(`⚠️ Combined should clauses (${combinedShould.length}) exceed safe limit (${maxCombinedClauses}), limiting...`);
+        // Use terms/multi_match for efficiency if too many
+        if (combinedShould.length > 200) {
+          const partyValues: string[] = [];
+          const identifierValues: string[] = [];
+          
+          for (const clause of combinedShould.slice(0, maxCombinedClauses)) {
+            if (clause.match_phrase?.parties) {
+              const query = clause.match_phrase.parties;
+              const value = typeof query === 'string' ? query : query?.query || '';
+              if (value) partyValues.push(value);
+            } else if (clause.match_phrase?.text) {
+              const query = clause.match_phrase.text;
+              const value = typeof query === 'string' ? query : query?.query || '';
+              if (value) identifierValues.push(value);
+            }
+          }
+          
+          combinedShould.length = 0;
+          if (partyValues.length > 0) {
+            combinedShould.push({
+              terms: { parties: partyValues }
+            });
+          }
+          if (identifierValues.length > 0) {
+            combinedShould.push({
+              multi_match: {
+                query: identifierValues.join(' '),
+                fields: ['text^2'],
+                type: 'phrase',
+                operator: 'or'
+              }
+            });
+          }
+        } else {
+          combinedShould.length = maxCombinedClauses;
+        }
       }
       
       // Create nested bool.should structure matching the example
@@ -2538,6 +2741,149 @@ export async function searchChunksDeterministic(
         }
       };
     }
+    
+      // Final validation: Count actual clauses in the final query
+      let actualClauseCount = countClausesInQuery(finalQuery);
+      if (actualClauseCount > MAX_OPENSEARCH_CLAUSES) {
+        logger.error(`❌ Final query has ${actualClauseCount} clauses, exceeding OpenSearch limit of ${MAX_OPENSEARCH_CLAUSES}`);
+        logger.warn('⚠️ Applying emergency clause reduction...');
+        
+        // Emergency fallback: Simplify query structure
+        // Keep only top clauses and use terms/multi_match for the rest
+        if (finalQuery.bool?.should) {
+          const shouldClauses = finalQuery.bool.should;
+          if (Array.isArray(shouldClauses) && shouldClauses.length > 0) {
+            // Find the nested bool.should with combinedShould
+            for (const clause of shouldClauses) {
+              if (clause.bool?.should && Array.isArray(clause.bool.should)) {
+                const combinedShould = clause.bool.should;
+                if (combinedShould.length > MAX_OPENSEARCH_CLAUSES - 10) {
+                  // Extract values and use terms/multi_match
+                  const partyValues: string[] = [];
+                  const identifierValues: string[] = [];
+                  
+                  for (const subClause of combinedShould) {
+                    if (subClause.match_phrase?.parties) {
+                      const query = subClause.match_phrase.parties;
+                      const value = typeof query === 'string' ? query : query?.query || '';
+                      if (value) partyValues.push(value);
+                    } else if (subClause.match_phrase?.text) {
+                      const query = subClause.match_phrase.text;
+                      const value = typeof query === 'string' ? query : query?.query || '';
+                      if (value) identifierValues.push(value);
+                    }
+                  }
+                  
+                  // Replace with efficient queries
+                  clause.bool.should = [];
+                  if (partyValues.length > 0) {
+                    clause.bool.should.push({
+                      terms: { parties: partyValues.slice(0, 1000) }
+                    });
+                  }
+                  if (identifierValues.length > 0) {
+                    clause.bool.should.push({
+                      multi_match: {
+                        query: identifierValues.slice(0, 1000).join(' '),
+                        fields: ['text^2'],
+                        type: 'phrase',
+                        operator: 'or'
+                      }
+                    });
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // If no should clauses (must-only), try limiting must clauses directly
+        if ((!finalQuery.bool?.should || finalQuery.bool.should.length === 0) && Array.isArray(finalQuery.bool?.must)) {
+          const availableForMust = Math.max(1, MAX_OPENSEARCH_CLAUSES - requiredFilters.length);
+          finalQuery.bool.must = limitClausesToMax(finalQuery.bool.must, availableForMust, true);
+        }
+        
+        // Re-count after simplification
+        const newClauseCount = countClausesInQuery(finalQuery);
+        logger.warn(`⚠️ Simplified query to ${newClauseCount} clauses`);
+        
+        if (newClauseCount > MAX_OPENSEARCH_CLAUSES) {
+          logger.warn(`⚠️ Emergency reduction still above limit (${newClauseCount}). Applying minimal fallback aggregation...`);
+
+          // Gather values from current finalQuery to build a compact fallback
+          const partyValues: string[] = [];
+          const identifierValues: string[] = [];
+
+          const gatherValues = (clause: any) => {
+            if (!clause || typeof clause !== 'object') return;
+            if (clause.match_phrase?.parties) {
+              const query = clause.match_phrase.parties;
+              const value = typeof query === 'string' ? query : query?.query || '';
+              if (value) partyValues.push(value);
+            } else if (clause.match_phrase?.text) {
+              const query = clause.match_phrase.text;
+              const value = typeof query === 'string' ? query : query?.query || '';
+              if (value) identifierValues.push(value);
+            } else if (clause.terms?.parties && Array.isArray(clause.terms.parties)) {
+              partyValues.push(...clause.terms.parties);
+            } else if (clause.multi_match?.query && Array.isArray(clause.multi_match?.fields)) {
+              // multi_match with text^2 is for identifiers; split words
+              const words = String(clause.multi_match.query).split(/\s+/).filter(Boolean);
+              identifierValues.push(...words);
+            } else if (clause.bool) {
+              const b = clause.bool;
+              ['must', 'should', 'filter', 'must_not'].forEach((key) => {
+                if (Array.isArray((b as any)[key])) {
+                  (b as any)[key].forEach((sub: any) => gatherValues(sub));
+                }
+              });
+            }
+          };
+
+          if (Array.isArray(finalQuery.bool?.must)) {
+            finalQuery.bool.must.forEach((c: any) => gatherValues(c));
+          }
+          if (Array.isArray(finalQuery.bool?.should)) {
+            finalQuery.bool.should.forEach((c: any) => gatherValues(c));
+          }
+
+          // Deduplicate and cap
+          const uniq = <T,>(arr: T[]) => Array.from(new Set(arr));
+          const compactParties = uniq(partyValues).slice(0, 1000);
+          const compactIdentifiers = uniq(identifierValues).slice(0, 1000);
+
+          const fallbackShould: any[] = [];
+          if (compactParties.length > 0) {
+            fallbackShould.push({ terms: { parties: compactParties } });
+          }
+          if (compactIdentifiers.length > 0) {
+            fallbackShould.push({
+              multi_match: {
+                query: compactIdentifiers.join(' '),
+                fields: ['text^2'],
+                type: 'phrase',
+                operator: 'or'
+              }
+            });
+          }
+
+          finalQuery = {
+            bool: {
+              must: requiredFilters,
+              should: fallbackShould.length > 0 ? fallbackShould : undefined,
+              minimum_should_match: fallbackShould.length > 0 ? 1 : undefined
+            }
+          };
+
+          actualClauseCount = countClausesInQuery(finalQuery);
+
+          if (actualClauseCount > MAX_OPENSEARCH_CLAUSES) {
+            throw new Error(`Cannot reduce query below ${MAX_OPENSEARCH_CLAUSES} clauses. Current: ${actualClauseCount}. Please reduce parties/identifiers in query.`);
+          }
+        } else {
+          actualClauseCount = newClauseCount;
+        }
+      }
     
     const body = {
       size: 1000, // Scroll batch size
@@ -2738,7 +3084,6 @@ export async function searchChunksDeterministic(
     logger.error('❌ Deterministic search failed:', error);
     // Fallback: use exhaustive search
     logger.info('⚠️ Falling back to exhaustive search');
-    const { embed } = await import('./aiService');
     const embeddingResult = await embed(querySpec.query_text);
     const queryVector = Array.isArray(embeddingResult) 
       ? embeddingResult[0].vector 

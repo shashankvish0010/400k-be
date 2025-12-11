@@ -1,14 +1,3 @@
-/**
- * ACE Strategy Service
- * 
- * ACE (Analysis, Context Extraction) Strategy for robust document retrieval
- * Extracts direct questions, generates sub-questions, and performs parallel RAG retrieval
- * 
- * Note: ACE is now integrated as a search strategy step within the task strategy system.
- * The core functions (extractDirectQuestion, generateSubQuestions, aceRetrieve) are used
- * by the recursive RAG service when executing ACE strategy steps.
- */
-
 import { DirectQuestionResult, SubQuestionResult, AceRetrievalOptions, AceRetrievalResult } from '../types/aceStrategy';
 import { SearchResult, searchChunksHybrid, searchChunksExhaustive } from './searchService';
 import { getDirectQuestionExtractionPrompt, getSubQuestionGenerationPrompt } from '../prompts/aceStrategyPrompts';
@@ -16,6 +5,7 @@ import { embed, chat, ChatResponse, detectLanguage, translateText } from './aiSe
 import { FEATURE_FLAGS } from '../config/featureFlags';
 import { isCircuitOpen, recordSuccess, recordFailure } from '../utils/circuitBreaker';
 import { callWithRetry } from '../utils/llmClient';
+import { transformQuery } from './queryTransformationService';
 import logger from '../utils/logger';
 // ✅ Import utilities and constants
 import { isExhaustiveQuery } from '../utils/querySpecUtils';
@@ -428,7 +418,6 @@ export async function aceRetrieve(
 
   // Transform each question to extract entities and create QuerySpec for better filtering
   logger.info('🔄 Transforming ACE questions to extract entities...');
-  const { transformQuery } = await import('./queryTransformationService');
   
   const transformedQuestions = await Promise.all(
     allQuestions.map(async (question, index) => {

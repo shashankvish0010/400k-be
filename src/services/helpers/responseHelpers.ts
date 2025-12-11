@@ -1,10 +1,6 @@
-/**
- * Response Helper Functions
- * 
- * Shared utilities for transforming and formatting AI responses
- */
-
 import { DocumentMatch, DocumentSnippet, ChatResponse } from '../aiService';
+import { generateSourceS3Url } from '../../utils/sourceUtils';
+import { sanitizeSourceText } from '../../utils/sourceUtils';
 import logger from '../../utils/logger';
 
 /**
@@ -33,7 +29,6 @@ export interface SearchResultForSource {
 export async function buildSources(
   searchResults: SearchResultForSource[]
 ): Promise<ChatResponse['sources']> {
-  const { generateSourceS3Url, sanitizeSourceText } = await import('../../utils/sourceUtils');
   
   const sources = await Promise.all(searchResults.map(async (result) => {
     // Log chunks that are missing S3 data

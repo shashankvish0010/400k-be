@@ -1,10 +1,3 @@
-/**
- * Retrieval Service (Layer 2)
- * 
- * Orchestrates retrieval strategies, mandatory merger, and 5-tier compression
- * Returns clean RAG context for response generation
- */
-
 import { QuerySpec } from '../types/queryTransformation';
 import { RoutingDecision } from '../types/ragTypes';
 import { RetrievalResult } from '../types/retrievalStrategies';
@@ -46,6 +39,9 @@ import {
   HYBRID_MODEL_CONFIG
 } from '../config/retrievalConfig';
 import { ensureNonEmptyChunks } from './helpers/safetyChecks';
+import { executeParallelRetrieval } from './parallelRetrievalService';
+import { contextualRetrieve } from './contextualRetrievalService';
+import { deduplicateChunks, buildDocumentSummary } from './contextMergerService';
 import { logCompressionDecision, logFilteringStage, logQuerySpecCharacteristics } from './helpers/loggingHelpers';
 
 /**
@@ -425,7 +421,6 @@ async function executeRetrievalStrategies(
     // Execute parallel retrieval (primary + ACE if applicable)
     if (retrievalStrategy === RetrievalStrategy.PRIMARY_MULTI_QUERY || 
         retrievalStrategy === RetrievalStrategy.ACE_COMPLEX) {
-      const { executeParallelRetrieval } = await import('./parallelRetrievalService');
       
       // ✅ SAFETY CHECK: Ensure query is not empty
       if (!query || query.trim().length === 0) {
@@ -460,7 +455,6 @@ async function executeRetrievalStrategies(
       }
     } else {
       // Simple hybrid search
-      const { contextualRetrieve } = await import('./contextualRetrievalService');
       const result = await contextualRetrieve({
         query,
         querySpec,
@@ -552,7 +546,6 @@ async function applyMandatoryMerger(
     const before = results[0].chunks.length;
     logger.info('🔄 Applying mandatory merger to single result', { before });
     // Deduplicate by chunk_id (not doc_id) to preserve all chunks per document
-    const { deduplicateChunks, buildDocumentSummary } = await import('./contextMergerService');
     const { uniqueChunks, duplicatesRemoved } = deduplicateChunks(results[0].chunks, 'chunk_id');
     const documents = buildDocumentSummary(uniqueChunks);
     logger.info('✅ Single-result merge complete:', {

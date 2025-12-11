@@ -1,12 +1,4 @@
-/**
- * Multi-Loop RAG Search Service
- * 
- * Implements 3-loop extraction strategy inspired by Gemini's file search:
- * - Loop 1: Exact matches (high precision, score >= 0.85)
- * - Loop 2: Related matches (case/document similarity, 0.70 <= score < 0.85)
- * - Loop 3: Similar documents (broader semantic, 0.60 <= score < 0.70)
- */
-
+import { searchChunksByVector, searchChunksByText, searchChunksHybrid } from './searchService';
 import { MultiLoopResults, LoopSearchOptions } from '../types/ragTypes';
 import { SearchResult, SearchOptions } from './searchService';
 import logger from '../utils/logger';
@@ -60,9 +52,7 @@ export async function performMultiLoopSearch(
   let allResults: SearchResult[] = [];
   
   try {
-    // Import search functions dynamically to avoid circular dependencies
-    const { searchChunksByVector, searchChunksByText, searchChunksHybrid } = await import('./searchService');
-    
+    // Import search functions dynamically to avoid circular dependencies    
     if (searchType === 'vector') {
       allResults = await searchChunksByVector(queryVector, baseSearchOptions);
     } else if (searchType === 'text') {
@@ -250,9 +240,6 @@ async function performLoop1ExactSearch(
 ): Promise<SearchResult[]> {
   logger.debug('🔍 Loop 1: Performing exact match search...');
   
-  // Import search functions dynamically
-  const { searchChunksHybrid } = await import('./searchService');
-
   // Build strict filters from QuerySpec
   const filters: any[] = [];
   
@@ -371,9 +358,6 @@ async function performLoop2RelatedSearch(
 ): Promise<SearchResult[]> {
   logger.debug('🔍 Loop 2: Performing related match search...');
   
-  // Import search functions dynamically
-  const { searchChunksHybrid } = await import('./searchService');
-
   // Build related filters (less strict than Loop 1, but use Loop 1 metadata if available)
   const filters: any[] = [];
   

@@ -1,15 +1,7 @@
-/**
- * Async Message Processor
- * 
- * Handles background processing of chat messages with state updates
- * Extracted from sendMessage controller for async execution
- */
-
 import { AppDataSource } from '../Database/config/database';
 import { ChatSession } from '../Database/models/ChatSession';
 import { ChatMessage } from '../Database/models/ChatMessage';
 import { 
-  createProcessingState,
   updateProcessingState,
   completeProcessingState,
   failProcessingState,
@@ -31,6 +23,9 @@ import logger from '../utils/logger';
 import { querySpecStateManager } from './querySpecStateManager';
 import aiService from './aiService';
 import { ConversationContext } from '../types/queryTransformation';
+import { unifiedQueryAnalysis } from './unifiedQueryAnalysisService';
+import { planTask } from './taskPlanningService';
+import { searchChunksHybrid } from './searchService';
 
 interface ProcessMessageParams {
   processingId: string;
@@ -261,7 +256,6 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
 
     if (useUnifiedAnalysis) {
       try {
-        const { unifiedQueryAnalysis } = await import('./unifiedQueryAnalysisService');
         const unifiedResult = await unifiedQueryAnalysis(
           message,
           sessionId,
@@ -410,7 +404,6 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
           const docIds = memoryDocs.map(doc => doc.docId);
           
           try {
-            const { searchChunksHybrid } = await import('./searchService');
             const queryVector = await aiService.embed(message);
             const vector = Array.isArray(queryVector) ? queryVector[0].vector : queryVector.vector;
             
@@ -496,7 +489,6 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
       ]);
 
       // Step 1: Task Planning (depends on querySpec, which is ready)
-      const { planTask } = await import('./taskPlanningService');
       const taskPlan = await planTask(message, querySpec, conversationContext);
       logger.info('📋 Task plan created:', {
         taskType: taskPlan.taskType,

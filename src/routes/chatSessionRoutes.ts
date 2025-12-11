@@ -3,6 +3,7 @@ import { AppDataSource } from '../Database/config/database';
 import { ChatSession } from '../Database/models/ChatSession';
 import { ChatMessage } from '../Database/models/ChatMessage';
 import { authenticateToken } from '../middleware/auth';
+import { hydrateMemoryToRedis } from '../services/redisMemoryService';
 import logger from '../utils/logger';
 
 interface AuthenticatedRequest extends Request {
@@ -152,7 +153,6 @@ router.get('/sessions/:sessionId/messages', async (req: AuthenticatedRequest, re
     // Hydrate memory from DB to Redis when session is opened
     if (session) {
       try {
-        const { hydrateMemoryToRedis } = await import('../services/redisMemoryService');
         await hydrateMemoryToRedis(sessionId);
       } catch (error) {
         logger.warn('Failed to hydrate memory to Redis:', error);

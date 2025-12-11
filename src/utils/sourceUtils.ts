@@ -1,18 +1,6 @@
-/**
- * Source Utilities
- * 
- * Centralized utilities for source/chunk processing:
- * - S3 URL generation
- * - Source text sanitization
- * - Original filename extraction
- */
-
 import logger from './logger';
+import { getS3DownloadUrl } from '../services/s3Service';
 
-/**
- * Generate S3 URL, S3 key, and original filename for a source/chunk
- * Handles fallback logic and filename extraction
- */
 export async function generateSourceS3Url(
   docId: string,
   s3Key?: string,
@@ -35,7 +23,6 @@ export async function generateSourceS3Url(
     // Don't generate URLs for plain UUIDs
     if (docId.includes('/') || docId.includes('documents')) {
       try {
-        const { getS3DownloadUrl } = await import('../services/s3Service');
         finalS3Url = await getS3DownloadUrl(docId, 3600); // 1 hour expiry
         finalS3Key = docId;
         if (chunkId) {

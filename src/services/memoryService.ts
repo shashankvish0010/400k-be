@@ -1,17 +1,10 @@
-/**
- * Memory Management Service
- * 
- * Maintains persistent chat memory/context for intelligent query routing
- * and context-aware responses.
- * 
- * Uses Redis as primary storage for fast access, with DB as persistence layer.
- */
-
 import { AppDataSource } from '../Database/config/database';
 import { ChatMemory } from '../Database/models/ChatMemory';
 import { ChatSession } from '../Database/models/ChatSession';
 import { MemoryContext } from '../types/ragTypes';
 import logger from '../utils/logger';
+import { executeWithDbRetry } from '../utils/dbConnectionHelper';
+import { getRelevantMemoryWithScoring } from './memoryRelevanceService';
 import * as redisMemoryService from './redisMemoryService';
 
 /**
@@ -25,32 +18,34 @@ export async function getOrCreateMemory(sessionId: string): Promise<ChatMemory> 
   }
   
   // Fallback to DB
-  const memoryRepo = AppDataSource.getRepository(ChatMemory);
-  const sessionRepo = AppDataSource.getRepository(ChatSession);
+  return await executeWithDbRetry(async () => {
+    const memoryRepo = AppDataSource.getRepository(ChatMemory);
+    const sessionRepo = AppDataSource.getRepository(ChatSession);
 
-  let memory = await memoryRepo.findOne({
-    where: { sessionId },
-    relations: ['session']
-  });
+    let memory = await memoryRepo.findOne({
+      where: { sessionId },
+      relations: ['session']
+    });
 
-  if (!memory) {
-    const session = await sessionRepo.findOne({ where: { id: sessionId } });
-    if (!session) {
-      throw new Error(`Session ${sessionId} not found`);
+    if (!memory) {
+      const session = await sessionRepo.findOne({ where: { id: sessionId } });
+      if (!session) {
+        throw new Error(`Session ${sessionId} not found`);
+      }
+
+      memory = memoryRepo.create({
+        session,
+        sessionId,
+        documents: [],
+        conversationSummary: '',
+        queryHistory: []
+      });
+      memory = await memoryRepo.save(memory);
+      logger.info('Created new chat memory', { sessionId });
     }
 
-    memory = memoryRepo.create({
-      session,
-      sessionId,
-      documents: [],
-      conversationSummary: '',
-      queryHistory: []
-    });
-    memory = await memoryRepo.save(memory);
-    logger.info('Created new chat memory', { sessionId });
-  }
-
-  return memory;
+    return memory;
+  });
 }
 
 /**
@@ -80,33 +75,35 @@ export async function addDocumentToMemory(
   }
   
   // Fallback to DB
-  const memoryRepo = AppDataSource.getRepository(ChatMemory);
-  const memory = await getOrCreateMemory(sessionId);
+  await executeWithDbRetry(async () => {
+    const memoryRepo = AppDataSource.getRepository(ChatMemory);
+    const memory = await getOrCreateMemory(sessionId);
 
-  const existingDocIndex = memory.documents?.findIndex(doc => doc.docId === docId) ?? -1;
+    const existingDocIndex = memory.documents?.findIndex(doc => doc.docId === docId) ?? -1;
 
-  const documentEntry = {
-    docId,
-    docName,
-    summary,
-    keyFacts,
-    retrievedAt: new Date(),
-    queryContext,
-    metadata
-  };
+    const documentEntry = {
+      docId,
+      docName,
+      summary,
+      keyFacts,
+      retrievedAt: new Date(),
+      queryContext,
+      metadata
+    };
 
-  if (existingDocIndex >= 0 && memory.documents) {
-    memory.documents[existingDocIndex] = documentEntry;
-  } else {
-    if (!memory.documents) {
-      memory.documents = [];
+    if (existingDocIndex >= 0 && memory.documents) {
+      memory.documents[existingDocIndex] = documentEntry;
+    } else {
+      if (!memory.documents) {
+        memory.documents = [];
+      }
+      memory.documents.push(documentEntry);
     }
-    memory.documents.push(documentEntry);
-  }
 
-  memory.lastUpdated = new Date();
-  await memoryRepo.save(memory);
-  logger.debug('Added document to memory', { sessionId, docId, docName });
+    memory.lastUpdated = new Date();
+    await memoryRepo.save(memory);
+    logger.debug('Added document to memory', { sessionId, docId, docName });
+  });
 }
 
 /**
@@ -122,7 +119,6 @@ export async function getRelevantMemory(
   
   if (useRelevanceScoring) {
     try {
-      const { getRelevantMemoryWithScoring } = await import('./memoryRelevanceService');
       const maxDocuments = parseInt(process.env.MAX_MEMORY_DOCUMENTS || '20', 10);
       const relevanceThreshold = parseFloat(process.env.MEMORY_RELEVANCE_THRESHOLD || '0.3');
       const maxTokens = 4000; // Reserve tokens for memory context
@@ -181,13 +177,15 @@ export async function updateConversationSummary(
   }
   
   // Fallback to DB
-  const memoryRepo = AppDataSource.getRepository(ChatMemory);
-  const memory = await getOrCreateMemory(sessionId);
+  await executeWithDbRetry(async () => {
+    const memoryRepo = AppDataSource.getRepository(ChatMemory);
+    const memory = await getOrCreateMemory(sessionId);
 
-  memory.conversationSummary = summary;
-  memory.lastUpdated = new Date();
-  await memoryRepo.save(memory);
-  logger.debug('Updated conversation summary', { sessionId });
+    memory.conversationSummary = summary;
+    memory.lastUpdated = new Date();
+    await memoryRepo.save(memory);
+    logger.debug('Updated conversation summary', { sessionId });
+  });
 }
 
 /**
@@ -228,34 +226,36 @@ export async function addToQueryHistory(
   }
   
   // Fallback to DB
-  const memoryRepo = AppDataSource.getRepository(ChatMemory);
-  const memory = await getOrCreateMemory(sessionId);
+  await executeWithDbRetry(async () => {
+    const memoryRepo = AppDataSource.getRepository(ChatMemory);
+    const memory = await getOrCreateMemory(sessionId);
 
-  if (!memory.queryHistory) {
-    memory.queryHistory = [];
-  }
+    if (!memory.queryHistory) {
+      memory.queryHistory = [];
+    }
 
-  if (memory.queryHistory.length >= 50) {
-    memory.queryHistory = memory.queryHistory.slice(-49);
-  }
+    if (memory.queryHistory.length >= 50) {
+      memory.queryHistory = memory.queryHistory.slice(-49);
+    }
 
-  memory.queryHistory.push({
-    query,
-    response,
-    timestamp: new Date(),
-    usedRAG,
-    documentIds,
-    documentsUsed,
-    sources
-  });
+    memory.queryHistory.push({
+      query,
+      response,
+      timestamp: new Date(),
+      usedRAG,
+      documentIds,
+      documentsUsed,
+      sources
+    });
 
-  memory.lastUpdated = new Date();
-  await memoryRepo.save(memory);
-  logger.debug('Added to query history', { 
-    sessionId, 
-    queryLength: query.length,
-    hasDocumentsUsed: !!documentsUsed && documentsUsed.length > 0,
-    hasSources: !!sources && sources.length > 0
+    memory.lastUpdated = new Date();
+    await memoryRepo.save(memory);
+    logger.debug('Added to query history', { 
+      sessionId, 
+      queryLength: query.length,
+      hasDocumentsUsed: !!documentsUsed && documentsUsed.length > 0,
+      hasSources: !!sources && sources.length > 0
+    });
   });
 }
 

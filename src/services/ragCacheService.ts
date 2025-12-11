@@ -1,25 +1,13 @@
-/**
- * RAG Cache Service
- * 
- * Caches embeddings, search results, and LLM responses
- * Supports both in-memory cache (default) and Redis (for multi-instance deployments)
- * 
- * Redis provides:
- * - Shared cache across multiple instances
- * - Persistence across restarts
- * - Better memory management
- * - 30-50% performance improvement for multi-instance deployments
- */
-
 import { EmbeddingResult } from './aiService';
 import { SearchResult } from './searchService';
 import { UnifiedAnalysisResult } from './unifiedQueryAnalysisService';
 import { CombinedAnalysisResult } from './unifiedQueryAnalysisWithTaskPlanning';
 import { TaskPlan } from '../types/taskPlanning';
 import { CACHE_TTL } from '../config/retrievalConfig';
+import { getSharedRedisClient, isRedisAvailable } from './redisConnectionManager';
 import logger from '../utils/logger';
 
-// Optional Redis client (loaded dynamically if REDIS_URL is set)
+// Redis client reference (from shared connection manager)
 let redisClient: any = null;
 let redisAvailable = false;
 
@@ -30,113 +18,78 @@ if (cacheDisabled) {
 }
 
 /**
- * Initialize Redis client if REDIS_URL is configured
+ * Initialize Redis client using shared connection manager
  */
 async function initializeRedis(): Promise<void> {
-  const redisUrl = process.env.REDIS_URL;
-  if (!redisUrl) {
-    logger.debug('📦 Redis not configured, using in-memory cache');
-    return;
-  }
-
   try {
-    // Dynamic import to avoid requiring redis as a dependency if not used
-    // Using require for optional dependency to avoid TypeScript errors
-    // eslint-disable-next-line @typescript-eslint/no-var-requires, @typescript-eslint/no-require-imports
-    const redis = require('redis');
+    const client = await getSharedRedisClient();
     
-    // Connection pool configuration for better performance under high load
-    const poolSize = parseInt(process.env.REDIS_POOL_SIZE || '5'); // Default: 5 connections
-    const maxRetries = parseInt(process.env.REDIS_MAX_RETRIES || '3');
-    
-    // For high concurrency, use connection pool
-    // For single connection (current behavior), use createClient
-    if (poolSize > 1) {
-      logger.info(`🔧 Initializing Redis with connection pool (size: ${poolSize})...`);
-      // Create a connection pool using multiple clients
-      // Note: redis v4+ doesn't have built-in pooling, so we'll use a single client
-      // with proper configuration for connection reuse
-      const useTls = (process.env.REDIS_TLS || '').toLowerCase() === 'true';
-      const socketOptions = {
-        ...(useTls ? { tls: true } : {}),
-          reconnectStrategy: (retries: number) => {
-            if (retries > maxRetries) {
-              logger.error('❌ Redis max retries reached');
-              return new Error('Redis connection failed after max retries');
-            }
-            const delay = Math.min(retries * 50, 1000);
-            logger.warn(`⚠️ Redis reconnecting (attempt ${retries}/${maxRetries}) in ${delay}ms...`);
-            return delay;
-          },
-          keepAlive: true,
-          keepAliveInitialDelay: 10000, // 10 seconds
-      };
-      redisClient = redis.createClient({
-        url: redisUrl,
-        socket: socketOptions,
-        // Enable connection pooling at the socket level
-        // The client will reuse connections automatically
-      });
-    } else {
-      logger.info('🔧 Initializing Redis with single connection...');
-      const useTls = (process.env.REDIS_TLS || '').toLowerCase() === 'true';
-      redisClient = redis.createClient({
-        url: redisUrl,
-        socket: useTls ? { tls: true } : undefined
-      });
-    }
-    
-    redisClient.on('error', (err: Error) => {
-      logger.error('❌ Redis client error:', err);
+    if (!client) {
+      logger.debug('📦 Redis not configured, using in-memory cache');
       redisAvailable = false;
-    });
+      redisClient = null;
+      return;
+    }
+
+    redisClient = client;
+    redisAvailable = isRedisAvailable();
     
-    redisClient.on('connect', () => {
-      logger.info('✅ Redis client connected');
-      redisAvailable = true;
-    });
-    
-    redisClient.on('ready', () => {
-      logger.info('✅ Redis client ready');
-      redisAvailable = true;
-    });
-    
-    redisClient.on('reconnecting', () => {
-      logger.info('🔄 Redis client reconnecting...');
-    });
-    
-    await redisClient.connect();
-    logger.info('✅ Redis cache initialized');
-    redisAvailable = true;
+    if (redisAvailable) {
+      logger.info('✅ Redis cache initialized (using shared connection)');
+    } else {
+      logger.warn('⚠️ Shared Redis connection not available for cache service');
+    }
   } catch (error) {
     logger.warn('⚠️ Redis initialization failed, falling back to in-memory cache:', error);
     redisAvailable = false;
-    redisClient = null; // Clear client reference on failure
+    redisClient = null;
   }
 }
 
-// Initialize Redis on module load
+/**
+ * Get Redis client (with automatic retry)
+ */
+async function getRedisClient(): Promise<any> {
+  const client = await getSharedRedisClient();
+  if (client) {
+    redisClient = client;
+    redisAvailable = isRedisAvailable();
+  }
+  return redisClient;
+}
+
+/**
+ * Helper to execute Redis commands with error handling
+ * Uses shared connection manager
+ */
+async function executeRedisCommand<T>(
+  command: (client: any) => Promise<T>,
+  fallbackValue: T | null = null
+): Promise<T | null> {
+  return executeRedisCommand(command, fallbackValue);
+}
+
+// Update redisAvailable status periodically
+let _redisAvailable = false;
+setInterval(async () => {
+  _redisAvailable = isRedisAvailable();
+  redisAvailable = _redisAvailable;
+}, 2000);
+
+// Initialize Redis on module load (will use shared connection manager)
 initializeRedis().catch(err => {
   logger.warn('⚠️ Redis initialization error:', err);
 });
 
 /**
  * Gracefully disconnect Redis client
- * Should be called during application shutdown
+ * Note: Uses shared connection, so we don't close it here
  */
 export async function disconnectRedis(): Promise<void> {
-  if (redisClient && redisAvailable) {
-    try {
-      await redisClient.quit();
-      redisClient = null;
-      redisAvailable = false;
-      logger.info('✅ Redis client disconnected');
-    } catch (error) {
-      logger.warn('⚠️ Error disconnecting Redis client:', error);
-      redisClient = null;
-      redisAvailable = false;
-    }
-  }
+  // Clear local references (shared connection remains open)
+  redisClient = null;
+  redisAvailable = false;
+  logger.info('✅ Redis cache disconnected (shared connection remains active)');
 }
 
 /**
@@ -199,9 +152,14 @@ export async function getCachedEmbedding(
   const cacheKey = generateCacheKey('embedding', { query });
   
   // Try Redis first if available
-  if (redisAvailable && redisClient) {
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
     try {
-      const cached = await redisClient.get(cacheKey);
+      const cached = await executeRedisCommand(
+        (c) => c.get(cacheKey),
+        null
+      );
+      
       if (cached) {
         try {
           const entry = JSON.parse(cached);
@@ -210,27 +168,22 @@ export async function getCachedEmbedding(
             return entry.data;
           } else {
             // Expired or invalid, remove from Redis
-            try {
-              await redisClient.del(cacheKey);
-            } catch (delError) {
-              logger.warn('⚠️ Redis delete error (non-critical):', delError);
-            }
+            await executeRedisCommand(
+              (c) => c.del(cacheKey),
+              undefined
+            );
           }
         } catch (parseError) {
           logger.warn('⚠️ Redis cache parse error, removing invalid entry:', parseError);
-          try {
-            await redisClient.del(cacheKey);
-          } catch (delError) {
-            // Non-critical error
-          }
+          await executeRedisCommand(
+            (c) => c.del(cacheKey),
+            undefined
+          );
         }
       }
     } catch (error) {
       logger.warn('⚠️ Redis get error, falling back to in-memory:', error);
-      // Mark Redis as unavailable if connection error
-      if (error && (error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND') {
-        redisAvailable = false;
-      }
+      // Error already handled by executeRedisCommand, just log
     }
   }
   
@@ -265,18 +218,14 @@ export async function setCachedEmbedding(
   };
   
   // Store in Redis if available
-  if (redisAvailable && redisClient) {
-    try {
-      const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.embedding) / 1000)); // Ensure at least 1 second
-      await redisClient.setEx(cacheKey, ttlSeconds, JSON.stringify(entry));
-      logger.debug('💾 Cached embedding in Redis:', { query: query.substring(0, 50) });
-    } catch (error) {
-      logger.warn('⚠️ Redis set error, falling back to in-memory:', error);
-      // Mark Redis as unavailable if connection error
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
-    }
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
+    const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.embedding) / 1000)); // Ensure at least 1 second
+    await executeRedisCommand(
+      (c) => c.setEx(cacheKey, ttlSeconds, JSON.stringify(entry)),
+      undefined
+    );
+    logger.debug('💾 Cached embedding in Redis:', { query: query.substring(0, 50) });
   }
   
   // Also store in in-memory cache (for local access)
@@ -297,9 +246,14 @@ export async function getCachedSearchResults(
   const fullKey = `search:${cacheKey}`;
   
   // Try Redis first if available
-  if (redisAvailable && redisClient) {
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
     try {
-      const cached = await redisClient.get(fullKey);
+      const cached = await executeRedisCommand(
+        (c) => c.get(fullKey),
+        null
+      );
+      
       if (cached) {
         try {
           const entry = JSON.parse(cached);
@@ -308,26 +262,21 @@ export async function getCachedSearchResults(
             return entry.data;
           } else {
             // Expired or invalid, remove from Redis
-            try {
-              await redisClient.del(fullKey);
-            } catch (delError) {
-              // Non-critical error
-            }
+            await executeRedisCommand(
+              (c) => c.del(fullKey),
+              undefined
+            );
           }
         } catch (parseError) {
           logger.warn('⚠️ Redis cache parse error, removing invalid entry:', parseError);
-          try {
-            await redisClient.del(fullKey);
-          } catch (delError) {
-            // Non-critical error
-          }
+          await executeRedisCommand(
+            (c) => c.del(fullKey),
+            undefined
+          );
         }
       }
     } catch (error) {
       logger.warn('⚠️ Redis get error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
     }
   }
   
@@ -362,17 +311,14 @@ export async function setCachedSearchResults(
   };
   
   // Store in Redis if available
-  if (redisAvailable && redisClient) {
-    try {
-      const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.searchResults) / 1000));
-      await redisClient.setEx(fullKey, ttlSeconds, JSON.stringify(entry));
-      logger.debug('💾 Cached search results in Redis:', { key: cacheKey, count: results.length });
-    } catch (error) {
-      logger.warn('⚠️ Redis set error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
-    }
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
+    const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.searchResults) / 1000));
+    await executeRedisCommand(
+      (c) => c.setEx(fullKey, ttlSeconds, JSON.stringify(entry)),
+      undefined
+    );
+    logger.debug('💾 Cached search results in Redis:', { key: cacheKey, count: results.length });
   }
   
   // Also store in in-memory cache
@@ -396,9 +342,14 @@ export async function getCachedLLMResponse(
   const fullKey = `llm:${cacheKey}`;
   
   // Try Redis first if available
-  if (redisAvailable && redisClient) {
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
     try {
-      const cached = await redisClient.get(fullKey);
+      const cached = await executeRedisCommand(
+        (c) => c.get(fullKey),
+        null
+      );
+      
       if (cached) {
         try {
           const entry = JSON.parse(cached);
@@ -407,26 +358,21 @@ export async function getCachedLLMResponse(
             return entry.data;
           } else {
             // Expired or invalid, remove from Redis
-            try {
-              await redisClient.del(fullKey);
-            } catch (delError) {
-              // Non-critical error
-            }
+            await executeRedisCommand(
+              (c) => c.del(fullKey),
+              undefined
+            );
           }
         } catch (parseError) {
           logger.warn('⚠️ Redis cache parse error, removing invalid entry:', parseError);
-          try {
-            await redisClient.del(fullKey);
-          } catch (delError) {
-            // Non-critical error
-          }
+          await executeRedisCommand(
+            (c) => c.del(fullKey),
+            undefined
+          );
         }
       }
     } catch (error) {
       logger.warn('⚠️ Redis get error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
     }
   }
   
@@ -464,17 +410,14 @@ export async function setCachedLLMResponse(
   };
   
   // Store in Redis if available
-  if (redisAvailable && redisClient) {
-    try {
-      const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.llmResponse) / 1000));
-      await redisClient.setEx(fullKey, ttlSeconds, JSON.stringify(entry));
-      logger.debug('💾 Cached LLM response in Redis:', { key: cacheKey });
-    } catch (error) {
-      logger.warn('⚠️ Redis set error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
-    }
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
+    const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.llmResponse) / 1000));
+    await executeRedisCommand(
+      (c) => c.setEx(fullKey, ttlSeconds, JSON.stringify(entry)),
+      undefined
+    );
+    logger.debug('💾 Cached LLM response in Redis:', { key: cacheKey });
   }
   
   // Also store in in-memory cache
@@ -499,9 +442,14 @@ export async function getCachedRetrievalResults(
   const fullKey = `retrieval:${cacheKey}`;
   
   // Try Redis first if available
-  if (redisAvailable && redisClient) {
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
     try {
-      const cached = await redisClient.get(fullKey);
+      const cached = await executeRedisCommand(
+        (c) => c.get(fullKey),
+        null
+      );
+      
       if (cached) {
         try {
           const entry = JSON.parse(cached);
@@ -510,26 +458,21 @@ export async function getCachedRetrievalResults(
             return entry.data;
           } else {
             // Expired or invalid, remove from Redis
-            try {
-              await redisClient.del(fullKey);
-            } catch (delError) {
-              // Non-critical error
-            }
+            await executeRedisCommand(
+              (c) => c.del(fullKey),
+              undefined
+            );
           }
         } catch (parseError) {
           logger.warn('⚠️ Redis cache parse error, removing invalid entry:', parseError);
-          try {
-            await redisClient.del(fullKey);
-          } catch (delError) {
-            // Non-critical error
-          }
+          await executeRedisCommand(
+            (c) => c.del(fullKey),
+            undefined
+          );
         }
       }
     } catch (error) {
       logger.warn('⚠️ Redis get error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
     }
   }
   
@@ -568,17 +511,14 @@ export async function setCachedRetrievalResults(
   };
   
   // Store in Redis if available
-  if (redisAvailable && redisClient) {
-    try {
-      const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.retrievalResults) / 1000));
-      await redisClient.setEx(fullKey, ttlSeconds, JSON.stringify(entry));
-      logger.debug('💾 Cached retrieval results in Redis:', { key: cacheKey, chunkCount: data.chunks.length });
-    } catch (error) {
-      logger.warn('⚠️ Redis set error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
-    }
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
+    const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.retrievalResults) / 1000));
+    await executeRedisCommand(
+      (c) => c.setEx(fullKey, ttlSeconds, JSON.stringify(entry)),
+      undefined
+    );
+    logger.debug('💾 Cached retrieval results in Redis:', { key: cacheKey, chunkCount: data.chunks.length });
   }
   
   // Also store in in-memory cache
@@ -603,9 +543,14 @@ export async function getCachedRAGContext(
   const fullKey = `ragcontext:${cacheKey}`;
   
   // Try Redis first if available
-  if (redisAvailable && redisClient) {
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
     try {
-      const cached = await redisClient.get(fullKey);
+      const cached = await executeRedisCommand(
+        (c) => c.get(fullKey),
+        null
+      );
+      
       if (cached) {
         try {
           const entry = JSON.parse(cached);
@@ -614,26 +559,21 @@ export async function getCachedRAGContext(
             return entry.data;
           } else {
             // Expired or invalid, remove from Redis
-            try {
-              await redisClient.del(fullKey);
-            } catch (delError) {
-              // Non-critical error
-            }
+            await executeRedisCommand(
+              (c) => c.del(fullKey),
+              undefined
+            );
           }
         } catch (parseError) {
           logger.warn('⚠️ Redis cache parse error, removing invalid entry:', parseError);
-          try {
-            await redisClient.del(fullKey);
-          } catch (delError) {
-            // Non-critical error
-          }
+          await executeRedisCommand(
+            (c) => c.del(fullKey),
+            undefined
+          );
         }
       }
     } catch (error) {
       logger.warn('⚠️ Redis get error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
     }
   }
   
@@ -672,17 +612,14 @@ export async function setCachedRAGContext(
   };
   
   // Store in Redis if available
-  if (redisAvailable && redisClient) {
-    try {
-      const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.ragContext) / 1000));
-      await redisClient.setEx(fullKey, ttlSeconds, JSON.stringify(entry));
-      logger.debug('💾 Cached RAG context in Redis:', { key: cacheKey });
-    } catch (error) {
-      logger.warn('⚠️ Redis set error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
-    }
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
+    const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.ragContext) / 1000));
+    await executeRedisCommand(
+      (c) => c.setEx(fullKey, ttlSeconds, JSON.stringify(entry)),
+      undefined
+    );
+    logger.debug('💾 Cached RAG context in Redis:', { key: cacheKey });
   }
   
   // Also store in in-memory cache
@@ -732,9 +669,14 @@ export async function getCachedQueryAnalysis(
   const cacheKey = generateCacheKey('query_analysis', { query, contextHash });
   
   // Try Redis first if available
-  if (redisAvailable && redisClient) {
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
     try {
-      const cached = await redisClient.get(cacheKey);
+      const cached = await executeRedisCommand(
+        (c) => c.get(cacheKey),
+        null
+      );
+      
       if (cached) {
         try {
           const entry = JSON.parse(cached);
@@ -742,26 +684,21 @@ export async function getCachedQueryAnalysis(
             logger.debug('✅ Redis cache hit for query analysis:', { query: query.substring(0, 50) });
             return entry.data;
           } else {
-            try {
-              await redisClient.del(cacheKey);
-            } catch (delError) {
-              // Non-critical error
-            }
+            await executeRedisCommand(
+              (c) => c.del(cacheKey),
+              undefined
+            );
           }
         } catch (parseError) {
           logger.warn('⚠️ Redis cache parse error, removing invalid entry:', parseError);
-          try {
-            await redisClient.del(cacheKey);
-          } catch (delError) {
-            // Non-critical error
-          }
+          await executeRedisCommand(
+            (c) => c.del(cacheKey),
+            undefined
+          );
         }
       }
     } catch (error) {
       logger.warn('⚠️ Redis get error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
     }
   }
   
@@ -799,17 +736,14 @@ export async function setCachedQueryAnalysis(
   };
   
   // Store in Redis if available
-  if (redisAvailable && redisClient) {
-    try {
-      const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.queryAnalysis) / 1000));
-      await redisClient.setEx(cacheKey, ttlSeconds, JSON.stringify(entry));
-      logger.debug('💾 Cached query analysis in Redis:', { query: query.substring(0, 50) });
-    } catch (error) {
-      logger.warn('⚠️ Redis set error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
-    }
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
+    const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.queryAnalysis) / 1000));
+    await executeRedisCommand(
+      (c) => c.setEx(cacheKey, ttlSeconds, JSON.stringify(entry)),
+      undefined
+    );
+    logger.debug('💾 Cached query analysis in Redis:', { query: query.substring(0, 50) });
   }
   
   // Also store in in-memory cache
@@ -834,9 +768,14 @@ export async function getCachedTaskPlan(
   const cacheKey = generateCacheKey('task_plan', { query, querySpecHash });
   
   // Try Redis first if available
-  if (redisAvailable && redisClient) {
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
     try {
-      const cached = await redisClient.get(cacheKey);
+      const cached = await executeRedisCommand(
+        (c) => c.get(cacheKey),
+        null
+      );
+      
       if (cached) {
         try {
           const entry = JSON.parse(cached);
@@ -844,26 +783,21 @@ export async function getCachedTaskPlan(
             logger.debug('✅ Redis cache hit for task plan:', { query: query.substring(0, 50) });
             return entry.data;
           } else {
-            try {
-              await redisClient.del(cacheKey);
-            } catch (delError) {
-              // Non-critical error
-            }
+            await executeRedisCommand(
+              (c) => c.del(cacheKey),
+              undefined
+            );
           }
         } catch (parseError) {
           logger.warn('⚠️ Redis cache parse error, removing invalid entry:', parseError);
-          try {
-            await redisClient.del(cacheKey);
-          } catch (delError) {
-            // Non-critical error
-          }
+          await executeRedisCommand(
+            (c) => c.del(cacheKey),
+            undefined
+          );
         }
       }
     } catch (error) {
       logger.warn('⚠️ Redis get error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
     }
   }
   
@@ -901,17 +835,14 @@ export async function setCachedTaskPlan(
   };
   
   // Store in Redis if available
-  if (redisAvailable && redisClient) {
-    try {
-      const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.taskPlan) / 1000));
-      await redisClient.setEx(cacheKey, ttlSeconds, JSON.stringify(entry));
-      logger.debug('💾 Cached task plan in Redis:', { query: query.substring(0, 50) });
-    } catch (error) {
-      logger.warn('⚠️ Redis set error, falling back to in-memory:', error);
-      if (error && ((error as any).code === 'ECONNREFUSED' || (error as any).code === 'ENOTFOUND')) {
-        redisAvailable = false;
-      }
-    }
+  const client = await getRedisClient();
+  if (client && isRedisAvailable()) {
+    const ttlSeconds = Math.max(1, Math.floor((ttl || DEFAULT_TTL.taskPlan) / 1000));
+    await executeRedisCommand(
+      (c) => c.setEx(cacheKey, ttlSeconds, JSON.stringify(entry)),
+      undefined
+    );
+    logger.debug('💾 Cached task plan in Redis:', { query: query.substring(0, 50) });
   }
   
   // Also store in in-memory cache

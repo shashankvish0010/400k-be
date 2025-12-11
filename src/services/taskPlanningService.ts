@@ -1,21 +1,15 @@
-/**
- * Task Planning Service
- * 
- * Analyzes user queries and creates structured task plans with sub-tasks
- */
-
 import { QuerySpec, ConversationContext } from '../types/queryTransformation';
 import { TaskPlan, TaskType, SubTask, TaskPlanningResult, RetrievalStrategy } from '../types/taskPlanning';
 import { getTaskPlanningPrompt, getTaskClassificationPrompt } from '../prompts/taskPlanningPrompts';
 import { callWithRetry } from '../utils/llmClient';
 import { ChatResponse } from './aiService';
+import { detectTemporalQuery } from './temporalReasoningService';
 import logger from '../utils/logger';
 // Lazy import to avoid circular dependencies
 let aiService: any = null;
 async function getAIService() {
   if (!aiService) {
-    const aiServiceModule = await import('./aiService');
-    aiService = aiServiceModule.default || aiServiceModule;
+    aiService = (await import('./aiService')).default;
   }
   return aiService;
 }
@@ -67,7 +61,6 @@ export async function planTask(
     }
     
     // Check for temporal queries (now async LLM-based)
-    const { detectTemporalQuery } = await import('./temporalReasoningService');
     const temporalDetection = await detectTemporalQuery(query, querySpec);
     if (temporalDetection.isTemporal && temporalDetection.temporalQuery) {
       logger.info('🕐 Detected temporal query', { 

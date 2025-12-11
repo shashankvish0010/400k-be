@@ -1,18 +1,7 @@
-/**
- * Entity Extraction Service
- * 
- * Extracts legal entities from document chunks during ingestion:
- * - Judiciary/Court names
- * - Party names (plaintiff, defendant, petitioner, respondent)
- * - Dates (filing date, judgment date, etc.)
- * - Jurisdictions
- * - Case names
- * - Legal topics
- */
-
 import aiService from './aiService';
 import { getDefaultModel } from '../utils/modelUtils';
 import { ENTITY_EXTRACTION_SYSTEM_PROMPT, getEntityExtractionUserPrompt } from '../prompts/entityExtractionPrompts';
+import { filterValidDates } from '../utils/dateValidator';
 import logger from '../utils/logger';
 
 export interface ExtractedEntities {
@@ -74,7 +63,6 @@ export async function extractEntitiesFromText(text: string): Promise<ExtractedEn
     }
 
     // Clean up empty arrays and validate dates
-    const { filterValidDates } = await import('../utils/dateValidator');
     const cleaned: ExtractedEntities = {};
     if (entities.judiciary && entities.judiciary.length > 0) cleaned.judiciary = entities.judiciary;
     if (entities.parties && entities.parties.length > 0) cleaned.parties = entities.parties;
@@ -161,7 +149,6 @@ async function extractEntitiesFallback(text: string): Promise<ExtractedEntities>
   }
   if (dates.length > 0) {
     // Filter out invalid dates (e.g., 2021-02-30)
-    const { filterValidDates } = await import('../utils/dateValidator');
     const validDates = filterValidDates([...new Set(dates)]);
     if (validDates.length > 0) {
       entities.dates = validDates.slice(0, 5); // Limit to 5 most relevant

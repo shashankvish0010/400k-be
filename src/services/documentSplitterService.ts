@@ -1,13 +1,10 @@
-// services/documentSplitterService.ts - Split documents into page-level chunks for parallel processing
-import fs from 'node:fs/promises';
-import path from 'node:path';
-import os from 'node:os';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import { s3Client } from './s3Service';
-import { getPdfPageCount } from '../utils/qpdf';
 import { AppDataSource } from '../Database/config/database';
 import { DocumentProcessingJob, ProcessingStatus, ChunkProgress } from '../Database/models/DocumentProcessingJob';
 import { v4 as uuidv4 } from 'uuid';
+import { isCorruptedPdfError } from '../utils/pdfErrorHandler';
+import { processPageChunk } from './pageChunkProcessor';
 import logger from '../utils/logger';
 
 const BUCKET = process.env.AWS_S3_BUCKET as string;
@@ -132,7 +129,6 @@ async function getPageCountFromPdf(bucket: string, key: string): Promise<number>
       return pageCount;
     } catch (parseError: any) {
       // Use general corrupted PDF detection
-      const { isCorruptedPdfError, getCorruptedPdfMessage } = await import('../utils/pdfErrorHandler');
       
       if (isCorruptedPdfError(parseError)) {
         const errorMsg = parseError?.message || String(parseError);
@@ -153,7 +149,6 @@ async function getPageCountFromPdf(bucket: string, key: string): Promise<number>
     
     // Check if this is a corrupted PDF error
     try {
-      const { isCorruptedPdfError } = await import('../utils/pdfErrorHandler');
       if (isCorruptedPdfError(error)) {
         // Log as warning instead of error since this is expected for corrupted PDFs
         logger.warn(`⚠️ Failed to get page count (corrupted PDF): ${errorMsg.substring(0, 200)}`);
@@ -222,7 +217,6 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
       const errorMsg = pageCountError?.message || String(pageCountError);
       
       // Handle corrupted PDFs gracefully - check for both CORRUPTED_PDF prefix and isCorruptedPdfError
-      const { isCorruptedPdfError } = await import('../utils/pdfErrorHandler');
       const isCorrupted = errorMsg.includes('CORRUPTED_PDF') || 
                          errorMsg.includes('PDF is corrupted') ||
                          isCorruptedPdfError(pageCountError);
@@ -403,10 +397,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
     await updateJobStatus();
     
     // Step 6: Process chunks directly (synchronously) instead of enqueueing to SQS
-    logger.info(`🔄 Processing ${totalChunks} chunks directly...`);
-    
-    const { processPageChunk } = await import('./pageChunkProcessor');
-    
+    logger.info(`🔄 Processing ${totalChunks} chunks directly...`);    
     // Process chunks sequentially to avoid memory issues
     // Note: We don't hold DB connections during chunk processing to prevent timeouts
     for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {

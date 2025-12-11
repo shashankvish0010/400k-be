@@ -1,10 +1,3 @@
-/**
- * Response Generation Service (Layer 3)
- * 
- * Generates responses using clean RAG context
- * Conditionally uses master-slave for complex queries
- */
-
 import { QuerySpec } from '../types/queryTransformation';
 import { CleanRAGContext } from './retrievalService';
 import { ChatResponse, ChatRequestOptions, ChatMessage } from './aiService';
@@ -18,6 +11,11 @@ import {
   generateCacheKey
 } from './ragCacheService';
 import logger from '../utils/logger';
+import { routeToResponseWorkflowCached } from './intelligentResponseRouter';
+import { processTemporalQuery } from './temporalReasoningService';
+import { processWithMasterSlave } from './masterSlaveRagService';
+import crypto from 'crypto';
+import { extractStructuredDataFromChunks } from './structuredExtractionService';
 import aiService from './aiService';
 
 /**
@@ -81,8 +79,6 @@ export async function generateResponse(
   }
 
   try {
-    // Use intelligent LLM-based router to determine optimal workflow
-    const { routeToResponseWorkflowCached } = await import('./intelligentResponseRouter');
     const routingDecision = await routeToResponseWorkflowCached(
       userQuery,
       ragContext,
@@ -101,7 +97,6 @@ export async function generateResponse(
     switch (routingDecision.workflow) {
       case 'TEMPORAL':
         logger.info('🕐 Routing to temporal reasoning workflow');
-        const { processTemporalQuery } = await import('./temporalReasoningService');
         const temporalResult = await processTemporalQuery(
           userQuery,
           ragContext.chunks,
@@ -193,7 +188,6 @@ async function generateMasterSlaveResponse(
   querySpec: QuerySpec,
   options: ResponseOptions
 ): Promise<ChatResponse> {
-  const { processWithMasterSlave } = await import('./masterSlaveRagService');
   
   const masterSlaveResult = await processWithMasterSlave(
     userQuery,
@@ -243,7 +237,6 @@ async function generateDirectResponse(
 ): Promise<ChatResponse> {
   // Check cache for LLM response
   // Use a hash of the context for cache key (context can be large)
-  const crypto = await import('crypto');
   const contextHash = crypto.createHash('md5').update(ragContext.context).digest('hex').substring(0, 16);
   
   const cacheKey = generateCacheKey('llmresponse', {
@@ -367,7 +360,6 @@ async function generateStructuredResponse(
       queryText: querySpec.query_text?.substring(0, 100)
     });
     
-    const { extractStructuredDataFromChunks } = await import('./structuredExtractionService');
     const structuredData = await extractStructuredDataFromChunks(
       ragContext.chunks,
       querySpec

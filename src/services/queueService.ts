@@ -75,11 +75,16 @@ function getRedisConnectionLazy() {
   return redisConnection;
 }
 
-// Queue options - use lazy initialization
+// Queue options - use lazy initialization with optimized connection settings
 const getQueueOptions = (): QueueOptions => {
   const connection = getRedisConnectionLazy();
+  
+  // BullMQ ConnectionOptions accepts string (URL) or object with basic Redis connection properties
+  // Advanced ioredis options are handled internally by BullMQ
+  const connectionOptions: ConnectionOptions = connection as ConnectionOptions;
+  
   return {
-    connection: connection as ConnectionOptions,
+    connection: connectionOptions,
     defaultJobOptions: {
       attempts: 3,
       backoff: {
@@ -94,6 +99,8 @@ const getQueueOptions = (): QueueOptions => {
         age: 7 * 24 * 3600 // Keep failed jobs for 7 days
       }
     }
+    // Note: lockDuration, lockRenewTime, stalledInterval, maxStalledCount
+    // are WorkerOptions, not QueueOptions. They're configured in chatQueueWorker.ts
   };
 };
 
