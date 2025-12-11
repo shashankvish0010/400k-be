@@ -1,22 +1,10 @@
-/**
- * Master-Slave RAG Service with Context Persistence
- * 
- * Distributes chunks across multiple slave agents, each processing 20 chunks,
- * then uses a master agent to analyze, detect gaps, and aggregate responses.
- * 
- * Key features:
- * - Context persistence: Each slave maintains its original chunks and response history
- * - Full aggregation: Master aggregates ALL responses (original + refinements)
- * - Iterative refinement: Slaves can be refined while keeping original context
- * - Gap detection: Master identifies missing data and requests refinements
- */
-
 import { SearchResult } from './searchService';
 import { QuerySpec } from '../types/queryTransformation';
 import logger from '../utils/logger';
 import aiService from './aiService';
 import { countTokens, calculateAvailableTokens } from '../utils/contextWindowManager';
 import { getDefaultModel } from '../utils/modelUtils';
+import { calculateCostEstimateDetailed } from './monitoringService';
 // ✅ Import constants from config
 import { SLAVE_DISTRIBUTION, HYBRID_MODEL_CONFIG } from '../config/retrievalConfig';
 import { 
@@ -295,34 +283,8 @@ export async function processWithMasterSlave(
   
   const chunksPerSlave = adaptiveChunksPerSlave; // Used as fallback only
   
-  // ENTRY POINT LOG - This confirms master-slave is being called
-  console.log('🎯 ===== MASTER-SLAVE RAG ENTRY POINT (PROGRESSIVE MODE) =====');
-  logger.info('🎯 ===== MASTER-SLAVE RAG ENTRY POINT (PROGRESSIVE MODE) =====');
-  
   // Sort chunks by score (highest first) for progressive processing
   const sortedChunks = [...allChunks].sort((a, b) => (b.score || 0) - (a.score || 0));
-  
-  console.log('🎯 Starting Progressive Master-Slave RAG:', {
-    totalChunks: sortedChunks.length,
-    progressiveBatchSize: PROGRESSIVE_BATCH_SIZE,
-    chunksPerSlaveInBatch: CHUNKS_PER_SLAVE_IN_BATCH,
-    safetyMaxIterations,
-    query: userQuery.substring(0, 100),
-    mode: 'PROGRESSIVE'
-  });
-  logger.info('🎯 Starting Progressive Master-Slave RAG:', {
-    totalChunks: sortedChunks.length,
-    progressiveBatchSize: PROGRESSIVE_BATCH_SIZE,
-    chunksPerSlaveInBatch: CHUNKS_PER_SLAVE_IN_BATCH,
-    expectedSlavesPerBatch: Math.ceil(PROGRESSIVE_BATCH_SIZE / CHUNKS_PER_SLAVE_IN_BATCH),
-    safetyMaxIterations,
-    maxProcessingTimeMs: MAX_PROCESSING_TIME_MS,
-    query: userQuery.substring(0, 100),
-    hasQuerySpec: !!querySpec,
-    requiresExhaustive: querySpec?.retrievalCharacteristics?.requiresExhaustiveRetrieval,
-    needsStructured: querySpec?.retrievalCharacteristics?.needsStructuredOutput,
-    sessionId
-  });
 
   // Step 1: Initialize progressive processing state
   const slaveContexts: SlaveContext[] = [];  // Will be populated progressively
@@ -361,31 +323,12 @@ export async function processWithMasterSlave(
       break;
     }
     
-    console.log(`🔄 Progressive Master-Slave Iteration ${iteration}`, {
-      chunksProcessed: chunksProcessedSoFar,
-      totalChunks: sortedChunks.length,
-      progressPercent: `${Math.round((chunksProcessedSoFar / sortedChunks.length) * 100)}%`
-    });
-    logger.info(`🔄 Progressive Master-Slave Iteration ${iteration}`, {
-      chunksProcessed: chunksProcessedSoFar,
-      totalChunks: sortedChunks.length,
-      progressPercent: `${Math.round((chunksProcessedSoFar / sortedChunks.length) * 100)}%`,
-      elapsedTimeMs: elapsedTime,
-      safetyMaxIterations,
-      maxProcessingTimeMs: MAX_PROCESSING_TIME_MS
-    });
 
     // Step 2A: Assign new chunk batch if needed
     const needsMoreChunks = chunksProcessedSoFar < sortedChunks.length;
     
     if (needsMoreChunks) {
       const batchSize = Math.min(PROGRESSIVE_BATCH_SIZE, sortedChunks.length - chunksProcessedSoFar);
-      
-      logger.info(`📦 Assigning new chunk batch (${chunksProcessedSoFar}-${chunksProcessedSoFar + batchSize})`, {
-        batchSize,
-        totalChunks: sortedChunks.length,
-        remaining: sortedChunks.length - chunksProcessedSoFar
-      });
       
       // Create new slave contexts for this batch
       const newSlaveContexts = assignChunkBatchToSlaves(
@@ -400,12 +343,6 @@ export async function processWithMasterSlave(
       // Add new slaves to the pool
       slaveContexts.push(...newSlaveContexts);
       chunksProcessedSoFar += batchSize;
-      
-      logger.info(`✅ Batch assigned: ${newSlaveContexts.length} new slaves created`, {
-        totalSlaves: slaveContexts.length,
-        chunksProcessed: chunksProcessedSoFar,
-        chunksRemaining: sortedChunks.length - chunksProcessedSoFar
-      });
     }
     
     // Step 2B: Process active slaves (parallel)
@@ -568,13 +505,6 @@ export async function processWithMasterSlave(
         .join('\n\n---\n\n');
     }
 
-    console.log('👑 Master operations complete (parallel):', {
-      isComplete: masterAnalysis.completeness.isComplete,
-      needsMoreData: masterAnalysis.needsMoreData,
-      gaps: masterAnalysis.completeness.gaps,
-      confidence: masterAnalysis.quality.confidence,
-      activeSlaves: activeSlaves.length
-    });
     logger.info('👑 Master operations complete (parallel):', {
       isComplete: masterAnalysis.completeness.isComplete,
       needsMoreData: masterAnalysis.needsMoreData,
@@ -624,16 +554,6 @@ export async function processWithMasterSlave(
       ? TRUNCATED_RESPONSE_QUALITY_THRESHOLD 
       : ACCEPTABLE_QUALITY_CONFIDENCE_THRESHOLD;
     const isAcceptableQuality = masterAnalysis.quality.confidence >= effectiveQualityThreshold;
-    
-    logger.info('📊 Progressive Decision Point:', {
-      allChunksProcessed,
-      chunksProcessed: chunksProcessedSoFar,
-      totalChunks: sortedChunks.length,
-      isComplete,
-      isHighQuality,
-      isAcceptableQuality,
-      confidence: masterAnalysis.quality.confidence
-    });
     
     // Master decision logic (attorney-like strictness)
     // 1. If complete AND high quality -> Stop (perfect answer)
@@ -977,12 +897,6 @@ Report: (a) duplicates found, (b) conflicts detected, (c) complementary info ide
     };
   }
 
-  console.log('✅ Master-Slave RAG complete:', {
-    iterations: iteration,
-    totalSlaves: slaveContexts.length,
-    totalChunksProcessed: slaveContexts.reduce((sum, s) => sum + s.originalChunks.length, 0),
-    finalResponseLength: finalResponse.length
-  });
   logger.info('✅ Master-Slave RAG complete:', {
     iterations: iteration,
     totalSlaves: slaveContexts.length,
@@ -1306,9 +1220,6 @@ async function processSlaveAgent(
   querySpec?: QuerySpec
 ): Promise<SlaveResponse> {
   try {
-  console.log(`🤖 Slave ${slaveContext.slaveId} processing ${slaveContext.originalChunks.length} chunks (iteration ${iteration})`);
-  logger.info(`🤖 Slave ${slaveContext.slaveId} processing ${slaveContext.originalChunks.length} chunks (iteration ${iteration})`);
-
     // Safety check: Ensure we have chunks
     if (!slaveContext.originalChunks || slaveContext.originalChunks.length === 0) {
       logger.warn(`⚠️ Slave ${slaveContext.slaveId} has no chunks to process`);
@@ -1398,10 +1309,6 @@ async function processSlaveAgent(
       };
     }
 
-  console.log(`✅ Slave ${slaveContext.slaveId} complete:`, {
-    responseLength: response.text.length,
-    documents: slaveContext.metadata.documentIds.length
-  });
   logger.info(`✅ Slave ${slaveContext.slaveId} complete:`, {
     responseLength: response.text.length,
     documents: slaveContext.metadata.documentIds.length
@@ -1776,9 +1683,6 @@ async function analyzeWithMaster(
   totalChunks?: number
 ): Promise<MasterAnalysis> {
   try {
-  console.log('👑 Master analyzing ALL responses (including historical)...');
-  logger.info('👑 Master analyzing ALL responses (including historical)...');
-
   // Build comprehensive analysis context
   const analysisContext = buildMasterAnalysisContext(
     userQuery,
@@ -1901,7 +1805,6 @@ async function aggregateWithMaster(
   isFinal: boolean = false
 ): Promise<{ response: string; isTruncated: boolean }> {
   try {
-  console.log(`👑 Master aggregating responses from ${slaveContexts.length} slaves (NOT chunks - only slave responses)`);
   logger.info(`👑 Master aggregating ALL responses (iteration ${currentIteration}, final: ${isFinal})...`, {
     slaveCount: slaveContexts.length,
     note: 'Master receives ONLY slave responses, NOT chunks directly'
@@ -2009,7 +1912,6 @@ async function aggregateWithMaster(
   // Track cost and latency
   const aggregationLatency = Date.now() - aggregationStartTime;
   if (response?.usage) {
-    const { calculateCostEstimateDetailed } = await import('./monitoringService');
     const callCost = calculateCostEstimateDetailed(
       response.usage.inputTokens || 0,
       response.usage.outputTokens || 0,

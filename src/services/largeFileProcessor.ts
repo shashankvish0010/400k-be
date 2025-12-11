@@ -15,6 +15,7 @@ import { optimizeMemory } from '../utils/memoryUtils';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { LARGE_FILE_OCR_PROMPT } from '../prompts/largeFilePrompts';
+import { getS3DownloadUrl } from './s3Service';
 import logger from '../utils/logger';
 
 const run = promisify(execFile);
@@ -442,7 +443,6 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
           }
           
           // Get S3 download URL
-          const { getS3DownloadUrl } = await import('./s3Service');
           const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
           
           // Index each chunk
@@ -480,7 +480,6 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
         const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
         
         // Get S3 download URL
-        const { getS3DownloadUrl } = await import('./s3Service');
         const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
         
         // Index each chunk

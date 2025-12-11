@@ -41,9 +41,48 @@ const transports: winston.transport[] = [
     format: winston.format.combine(
       winston.format.timestamp({ format: 'YYYY-MM-DD HH:mm:ss:ms' }),
       winston.format.colorize({ all: true }),
-      winston.format.printf(
-        (info) => `${info.timestamp} ${info.level}: ${info.message}`,
-      ),
+      winston.format.errors({ stack: true }), // Include stack traces
+      winston.format.printf((info) => {
+        const { timestamp, level, message, ...meta } = info;
+        
+        // Build the base log line
+        let logLine = `${timestamp} ${level}: ${message}`;
+        
+        // Add metadata if present (excluding internal winston properties)
+        const metaKeys = Object.keys(meta).filter(
+          key => !['splat', Symbol.for('level'), Symbol.for('message')].includes(key as any)
+        );
+        
+        if (metaKeys.length > 0) {
+          try {
+            const metaStr = JSON.stringify(meta, null, 2);
+            // Only show metadata if it's not too long (prevent log spam)
+            if (metaStr.length < 2000) {
+              logLine += `\n${metaStr}`;
+            } else {
+              // For long metadata, show a summary
+              const summary: any = {};
+              for (const key of metaKeys.slice(0, 10)) { // Limit to first 10 keys
+                const value = meta[key];
+                if (typeof value === 'string' && value.length > 100) {
+                  summary[key] = value.substring(0, 100) + '...';
+                } else {
+                  summary[key] = value;
+                }
+              }
+              if (metaKeys.length > 10) {
+                summary._truncated = `... and ${metaKeys.length - 10} more properties`;
+              }
+              logLine += `\n${JSON.stringify(summary, null, 2)}`;
+            }
+          } catch (err) {
+            // If JSON.stringify fails, just show keys
+            logLine += `\n[Metadata keys: ${metaKeys.join(', ')}]`;
+          }
+        }
+        
+        return logLine;
+      }),
     ),
   }),
 ];

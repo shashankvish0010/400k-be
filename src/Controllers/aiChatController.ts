@@ -18,7 +18,16 @@ import {
 import { addToQueryHistory } from '../services/memoryService';
 import { logQueryTransformation } from '../services/queryTransformationService';
 import logger from '../utils/logger';
+import { hydrateMemoryToRedis } from '../services/redisMemoryService';
+import { enqueueChatMessage } from '../services/queueService';
+import aiService from '../services/aiService';
+import { createAndProcessQuery } from '../services/queryProcessorService';
+import { getJobStatus, getQueueHealth } from '../services/queueService';
+import { AppDataSource } from '../Database/config/database';
+import { QueryProcessingState } from '../Database/models/QueryProcessingState';
+import { validateAndFixIndexMapping } from '../services/searchService';
 
+const processingRepo = AppDataSource.getRepository(QueryProcessingState);
 // Extend Request type to include user
 interface AuthenticatedRequest extends Request {
   user?: {
@@ -67,7 +76,6 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
     // Step 1.5: Hydrate memory from DB to Redis if session exists
     if (sessionId) {
       try {
-        const { hydrateMemoryToRedis } = await import('../services/redisMemoryService');
         await hydrateMemoryToRedis(sessionId);
       } catch (error) {
         logger.warn('Failed to hydrate memory to Redis:', error);
@@ -87,7 +95,6 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
     const messageIndex = `${baseMessageIndex}-${timestamp}`;
 
     // Step 4: Enqueue the chat message for processing
-    const { enqueueChatMessage } = await import('../services/queueService');
     const job = await enqueueChatMessage({
       sessionId: session.id,
       messageIndex,
@@ -151,7 +158,6 @@ export const streamMessage = async (req: AuthenticatedRequest, res: Response): P
     res.setHeader('Connection', 'keep-alive');
 
     // Use RAG with search for context
-    const aiService = (await import('../services/aiService')).default;
     const stream = await aiService.streamWithSearch(message, {
       tenantId: req.user?.tenantId,
       maxResults: searchOptions.maxResults || 5,
@@ -227,7 +233,6 @@ export const sendAsyncMessage = async (req: AuthenticatedRequest, res: Response)
       docIdFilter = session.attachedDocuments[0].docId;
     }
 
-    const { createAndProcessQuery } = await import('../services/queryProcessorService');
     const processing = await createAndProcessQuery(
       userId,
       message,
@@ -276,7 +281,6 @@ export const simpleChat = async (req: AuthenticatedRequest, res: Response): Prom
       });
     }
 
-    const aiService = (await import('../services/aiService')).default;
     const response = await aiService.chat([
       { role: 'user', content: message }
     ]);
@@ -308,7 +312,6 @@ export const testAiService = async (req: AuthenticatedRequest, res: Response): P
     
     logger.debug('Testing AI service directly with message:', message);
     
-    const aiService = (await import('../services/aiService')).default;
     const response = await aiService.chatWithSearch(message, {
       tenantId: req.user?.tenantId,
       maxResults: 3,
@@ -348,7 +351,6 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
     }
 
     // Try queue-based job first
-    const { getJobStatus, getQueueHealth } = await import('../services/queueService');
     const jobStatus = await getJobStatus(processingId);
     
     if (jobStatus) {
@@ -429,9 +431,6 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
     }
     
     // Fallback to legacy QueryProcessingState
-    const { AppDataSource } = await import('../Database/config/database');
-    const { QueryProcessingState } = await import('../Database/models/QueryProcessingState');
-    const processingRepo = AppDataSource.getRepository(QueryProcessingState);
     const processing = await processingRepo.findOne({
       where: { 
         id: processingId,
@@ -481,7 +480,6 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
 export const fixIndexMapping = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     logger.info('Admin request to validate and fix index mapping...');
-    const { validateAndFixIndexMapping } = await import('../services/searchService');
     await validateAndFixIndexMapping();
     
     return res.json({

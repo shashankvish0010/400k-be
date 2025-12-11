@@ -1,11 +1,5 @@
-/**
- * Memory Relevance Service
- * 
- * Provides semantic relevance scoring and filtering for memory documents
- * to optimize context window usage and improve response quality.
- */
-
 import { MemoryContext } from '../types/ragTypes';
+import { getRelevantMemory } from './memoryService';
 import { countTokens } from '../utils/contextWindowManager';
 import logger from '../utils/logger';
 
@@ -51,7 +45,6 @@ export async function getRelevantMemoryWithScoring(
   relevanceThreshold: number = 0.3,
   maxTokens: number = 4000
 ): Promise<MemoryContext | null> {
-  const { getRelevantMemory } = await import('./memoryService');
   
   // Get all memory documents
   const memoryContext = await getRelevantMemory(sessionId, query);

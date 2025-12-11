@@ -46,11 +46,6 @@ function getRedisConnection(): { host: string; port: number; password?: string; 
   if (redisUrl) {
     try {
       const conn = buildConnectionFromUrl(redisUrl);
-      logger.debug('Using REDIS_URL for BullMQ worker connection', {
-        host: conn.host,
-        port: conn.port,
-        tls: !!conn.tls
-      });
       return conn;
     } catch (err) {
       logger.warn('⚠️ Failed to parse REDIS_URL for worker; falling back to env host/port', err);
@@ -82,14 +77,32 @@ let priorityWorker: Worker<ChatJobData, ChatJobResult> | null = null;
 
 function getWorkerOptions() {
   const redisConnection = getRedisConnection();
-  logger.info('🔌 BullMQ Worker Redis connection configured', {
-    host: (redisConnection as any).host,
-    port: (redisConnection as any).port,
-    tls: !!(redisConnection as any).tls
-  });
+  
+  // Optimize connection for production
+  const connectionOptions: any = {
+    ...redisConnection,
+    // Connection pool settings (ioredis)
+    maxRetriesPerRequest: null, // BullMQ will override this, but set to null to avoid warnings
+    enableReadyCheck: true,
+    enableOfflineQueue: true, // Queue commands when offline for better resilience
+    // Connection reuse
+    lazyConnect: false,
+    keepAlive: 30000, // 30 seconds
+    // Reduce connection overhead (increased timeouts for remote Redis with network latency)
+    connectTimeout: 15000, // 15 seconds (increased for remote Redis)
+    commandTimeout: 10000, // 10 seconds (increased for network latency - was 5s causing timeouts)
+    // Retry configuration with exponential backoff
+    retryStrategy: (times: number) => {
+      if (times > 5) {
+        return null; // Stop retrying
+      }
+      // Exponential backoff: 200ms, 400ms, 800ms, 1600ms, 3200ms
+      return Math.min(200 * Math.pow(2, times - 1), 5000);
+    }
+  };
   
   return {
-    connection: redisConnection as any, // BullMQ accepts string or object
+    connection: connectionOptions,
     concurrency: parseInt(process.env.CHAT_QUEUE_CONCURRENCY || '5', 10), // Process 5 jobs concurrently
     limiter: {
       max: 10, // Max 10 jobs per interval
@@ -106,6 +119,8 @@ function getWorkerOptions() {
     removeOnFail: {
       age: 7 * 24 * 3600 // Keep failed jobs for 7 days
     }
+    // Note: lockDuration, lockRenewTime are WorkerOptions properties (already set above)
+    // stalledInterval and maxStalledCount are also WorkerOptions (already set above)
   };
 }
 
@@ -375,29 +390,58 @@ function setupWorkerEventHandlers() {
       });
     });
 
-    standardWorker.on('failed', (job: Job<ChatJobData, ChatJobResult> | undefined, err: Error) => {
+    standardWorker.on('failed', (job: Job<ChatJobData, ChatJobResult> | undefined, err: Error | any) => {
+      // Safely extract error information
+      const errorMessage = err?.message || err?.toString() || String(err) || 'Unknown error';
+      const errorStack = err?.stack || 'No stack trace available';
+      const errorName = err?.name || err?.constructor?.name || 'UnknownError';
+      const errorType = typeof err;
+      
+      // Try to extract additional error properties
+      let errorDetails: any = {};
+      if (err && typeof err === 'object') {
+        try {
+          // Get all enumerable and non-enumerable properties
+          errorDetails = {
+            ...Object.getOwnPropertyNames(err).reduce((acc, key) => {
+              try {
+                acc[key] = String(err[key]).substring(0, 500); // Limit length
+              } catch {
+                acc[key] = '[Unable to serialize]';
+              }
+              return acc;
+            }, {} as Record<string, string>)
+          };
+        } catch {
+          // If serialization fails, just use basic info
+        }
+      }
+
       logger.error('❌ Standard worker job failed:', {
         jobId: job?.id,
-        sessionId: job?.data.sessionId,
-        messageIndex: job?.data.messageIndex,
-        error: err.message,
-        stack: err.stack,
-        attemptsMade: job?.attemptsMade,
-        attemptsRemaining: job?.opts?.attempts ? job.opts.attempts - (job.attemptsMade || 0) : 0
+        sessionId: job?.data?.sessionId,
+        error: errorMessage,
+        stack: errorStack,
+        attemptsMade: job?.attemptsMade || 0
       });
     });
 
     standardWorker.on('stalled', (jobId: string) => {
-      logger.warn('⚠️ Standard worker job stalled:', {
-        jobId,
-        message: 'Job appears to be stuck and will be retried'
-      });
+      logger.warn('⚠️ Standard worker job stalled:', { jobId });
     });
 
-    standardWorker.on('error', (err: Error) => {
-      logger.error('❌ Standard worker error:', {
-        error: err.message,
-        stack: err.stack
+    standardWorker.on('error', (err: Error | any) => {
+      if (!err) {
+        logger.error('❌ Standard worker error: No error object provided');
+        return;
+      }
+      
+      const errorMessage = err?.message || err?.toString() || 'Unknown error';
+      const errorStack = err?.stack;
+      
+      logger.error(`❌ Standard worker error: ${errorMessage}`, {
+        error: errorMessage,
+        stack: errorStack
       });
     });
 
@@ -423,30 +467,113 @@ function setupWorkerEventHandlers() {
       });
     });
 
-    priorityWorker.on('failed', (job: Job<ChatJobData, ChatJobResult> | undefined, err: Error) => {
+    priorityWorker.on('failed', (job: Job<ChatJobData, ChatJobResult> | undefined, err: Error | any) => {
+      // Safely extract error information
+      const errorMessage = err?.message || err?.toString() || String(err) || 'Unknown error';
+      const errorStack = err?.stack || 'No stack trace available';
+      const errorName = err?.name || err?.constructor?.name || 'UnknownError';
+      const errorType = typeof err;
+      
+      // Try to extract additional error properties
+      let errorDetails: any = {};
+      if (err && typeof err === 'object') {
+        try {
+          errorDetails = {
+            ...Object.getOwnPropertyNames(err).reduce((acc, key) => {
+              try {
+                acc[key] = String(err[key]).substring(0, 500); // Limit length
+              } catch {
+                acc[key] = '[Unable to serialize]';
+              }
+              return acc;
+            }, {} as Record<string, string>)
+          };
+        } catch {
+          // If serialization fails, just use basic info
+        }
+      }
+
       logger.error('❌ Priority worker job failed:', {
         jobId: job?.id,
-        sessionId: job?.data.sessionId,
-        messageIndex: job?.data.messageIndex,
-        error: err.message,
-        stack: err.stack,
-        attemptsMade: job?.attemptsMade,
-        attemptsRemaining: job?.opts?.attempts ? job.opts.attempts - (job.attemptsMade || 0) : 0
+        sessionId: job?.data?.sessionId,
+        error: errorMessage,
+        stack: errorStack,
+        attemptsMade: job?.attemptsMade || 0
       });
     });
 
     priorityWorker.on('stalled', (jobId: string) => {
-      logger.warn('⚠️ Priority worker job stalled:', {
-        jobId,
-        message: 'Job appears to be stuck and will be retried'
-      });
+      logger.warn('⚠️ Priority worker job stalled:', { jobId });
     });
 
-    priorityWorker.on('error', (err: Error) => {
-      logger.error('❌ Priority worker error:', {
-        error: err.message,
-        stack: err.stack
-      });
+    priorityWorker.on('error', (err: Error | any) => {
+      // Handle case where error might be undefined or null
+      if (!err) {
+        logger.error('❌ Priority worker error: No error object provided', {
+          error: 'Error event fired but no error object was provided',
+          errorName: 'UndefinedError',
+          errorType: 'undefined',
+          redisConnection: {
+            host: (getRedisConnection() as any).host,
+            port: (getRedisConnection() as any).port,
+            hasTls: !!(getRedisConnection() as any).tls
+          },
+          workerState: priorityWorker?.isRunning() ? 'running' : 'stopped',
+          timestamp: new Date().toISOString()
+        });
+        return;
+      }
+      
+      // Safely extract error information
+      const errorMessage = err?.message || err?.toString() || String(err) || 'Unknown error';
+      const errorStack = err?.stack || 'No stack trace available';
+      const errorName = err?.name || err?.constructor?.name || 'UnknownError';
+      const errorType = typeof err;
+      
+      // Get Redis connection info for diagnostics
+      const redisConnection = getRedisConnection();
+      
+      // Try to extract additional error properties
+      let errorDetails: any = {};
+      if (err && typeof err === 'object') {
+        try {
+          errorDetails = {
+            ...Object.getOwnPropertyNames(err).reduce((acc, key) => {
+              try {
+                const value = err[key];
+                if (value !== undefined && value !== null && key !== 'stack') {
+                  acc[key] = String(value).substring(0, 500);
+                }
+              } catch {
+                acc[key] = '[Unable to serialize]';
+              }
+              return acc;
+            }, {} as Record<string, string>)
+          };
+        } catch {
+          // If serialization fails, continue with basic info
+        }
+      }
+
+      // Build comprehensive error message for console
+      const errorInfo = {
+        error: errorMessage,
+        errorName,
+        errorType,
+        stack: errorStack,
+        errorDetails: Object.keys(errorDetails).length > 0 ? errorDetails : undefined,
+        redisConnection: {
+          host: (redisConnection as any).host,
+          port: (redisConnection as any).port,
+          hasTls: !!(redisConnection as any).tls,
+          hasPassword: !!(redisConnection as any).password,
+          hasUsername: !!(redisConnection as any).username
+        },
+        workerState: priorityWorker?.isRunning() ? 'running' : 'stopped',
+        timestamp: new Date().toISOString()
+      };
+
+      logger.error(`❌ Priority worker error: ${errorMessage} (${errorName})`, errorInfo);
     });
 
     priorityWorker.on('active', (job: Job<ChatJobData, ChatJobResult>) => {
@@ -457,6 +584,50 @@ function setupWorkerEventHandlers() {
       });
     });
   }
+}
+
+/**
+ * Enhanced error serialization helper
+ */
+function serializeError(err: any): {
+  message: string;
+  name: string;
+  type: string;
+  stack?: string;
+  details?: Record<string, string>;
+} {
+  const message = err?.message || err?.toString() || String(err) || 'Unknown error';
+  const name = err?.name || err?.constructor?.name || 'UnknownError';
+  const type = typeof err;
+  const stack = err?.stack;
+  
+  let details: Record<string, string> = {};
+  if (err && typeof err === 'object') {
+    try {
+      details = Object.getOwnPropertyNames(err).reduce((acc, key) => {
+        try {
+          const value = err[key];
+          if (value !== undefined && value !== null && key !== 'stack') {
+            const strValue = String(value);
+            acc[key] = strValue.length > 500 ? strValue.substring(0, 500) + '...' : strValue;
+          }
+        } catch {
+          acc[key] = '[Unable to serialize]';
+        }
+        return acc;
+      }, {} as Record<string, string>);
+    } catch {
+      // If serialization fails, continue without details
+    }
+  }
+  
+  return {
+    message,
+    name,
+    type,
+    stack,
+    details: Object.keys(details).length > 0 ? details : undefined
+  };
 }
 
 /**
@@ -549,6 +720,31 @@ export async function startChatWorkers(): Promise<void> {
   
   // Set up event handlers
   setupWorkerEventHandlers();
+  
+  // Add connection monitoring for both workers
+  if (standardWorker) {
+    // Monitor Redis connection state
+    const standardConnection = (standardWorker as any).connection;
+    if (standardConnection) {
+      standardConnection.on('error', (err: any) => {
+        logger.error('❌ Standard worker Redis connection error:', {
+          error: err?.message || String(err)
+        });
+      });
+    }
+  }
+  
+  if (priorityWorker) {
+    // Monitor Redis connection state
+    const priorityConnection = (priorityWorker as any).connection;
+    if (priorityConnection) {
+      priorityConnection.on('error', (err: any) => {
+        logger.error('❌ Priority worker Redis connection error:', {
+          error: err?.message || String(err)
+        });
+      });
+    }
+  }
   
   logger.info('✅ Chat queue workers started');
 }

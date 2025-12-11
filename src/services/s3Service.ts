@@ -2,6 +2,7 @@ import { S3Client, PutObjectCommand, HeadObjectCommand, ListObjectsV2Command } f
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Upload } from '@aws-sdk/lib-storage';
 import { Readable } from 'stream';
+import { GetObjectCommand } from '@aws-sdk/client-s3';
 import logger from '../utils/logger';
 
 const REGION = process.env.AWS_REGION as string;
@@ -41,8 +42,6 @@ export const getPresignedGetUrl = async (objectKey: string, expiresInSeconds = 3
     // no-op: we still allow generating URL even if not yet present; callers may handle 404 when used
   });
   const getCmd = new PutObjectCommand({ Bucket: BUCKET, Key: objectKey });
-  // Note: For GET presign, we should use GetObjectCommand. Keeping lightweight: import lazily to avoid tree shaking issues.
-  const { GetObjectCommand } = await import('@aws-sdk/client-s3');
   const realGetCmd = new GetObjectCommand({ Bucket: BUCKET, Key: objectKey });
   return getSignedUrl(s3Client, realGetCmd, { expiresIn: expiresInSeconds });
 };
@@ -91,7 +90,6 @@ export const getS3DownloadUrl = async (
   expiresInSeconds = 3600,
   fileName?: string
 ): Promise<string> => {
-  const { GetObjectCommand } = await import('@aws-sdk/client-s3');
   const getCmd = new GetObjectCommand({
     Bucket: BUCKET,
     Key: objectKey,

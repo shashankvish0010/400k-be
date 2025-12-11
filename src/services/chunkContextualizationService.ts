@@ -1,12 +1,3 @@
-/**
- * Chunk Contextualization Service
- * 
- * Contextualizes chunks during indexing using Anthropic's approach
- * to improve retrieval accuracy (49% reduction in retrieval failures).
- * 
- * This is a one-time cost during indexing that improves all future retrievals.
- */
-
 import { FEATURE_FLAGS } from '../config/featureFlags';
 import { isCircuitOpen, recordSuccess, recordFailure } from '../utils/circuitBreaker';
 import logger from '../utils/logger';

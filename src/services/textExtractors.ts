@@ -404,8 +404,7 @@ async function extractWithGPT4VisionFallback(buffer: Buffer, contentType?: strin
   logger.info('🤖 Using GPT-4 Vision fallback for image extraction');
   
   try {
-    // Import aiService dynamically to avoid circular dependencies
-    const { aiService } = await import('./aiService');
+    const aiService = (await import('./aiService')).default;
     
     // Convert buffer to base64
     const base64Image = buffer.toString('base64');

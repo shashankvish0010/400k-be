@@ -1,14 +1,7 @@
-/**
- * Function Calling Optimization Service
- * 
- * Uses AI function/tool calling to fetch context from Redis/DB on-demand
- * Reduces context window by not loading all data upfront
- */
-
 import logger from '../utils/logger';
 import { ChatMessage, ChatRequestOptions } from './aiService';
-import { SearchResult } from './searchService';
-
+import { SearchResult, searchChunksHybrid } from './searchService';
+import { getRelevantMemory } from './memoryService';
 /**
  * Function definitions for on-demand context retrieval
  */
@@ -66,7 +59,6 @@ export async function handleGetDocumentContext(
   chunkIds?: string[]
 ): Promise<string> {
   try {
-    const { searchChunksHybrid } = await import('./searchService');
     const aiService = (await import('./aiService')).default;
     
     // Create a dummy query to search for the document
@@ -110,7 +102,6 @@ export async function handleGetMemoryContext(
   query?: string
 ): Promise<string> {
   try {
-    const { getRelevantMemory } = await import('./memoryService');
     const memory = await getRelevantMemory(sessionId, query || '');
     
     if (!memory || !memory.documents || memory.documents.length === 0) {

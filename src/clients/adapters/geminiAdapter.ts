@@ -84,15 +84,6 @@ export function createGeminiAdapter(): AIProviderAdapter {
         const apiKey = await keyPool.getKeyWithWait();
         const genAI = new GoogleGenerativeAI(apiKey);
 
-        logger.info('🔍 Gemini API Request Debug:', {
-          model,
-          messageCount: messages.length,
-          keyPoolSize: keyPool.getKeyCount(),
-          firstMessage: messages[0],
-          lastMessage: messages[messages.length - 1],
-          responseMimeType: options?.response_mime_type  // ✅ Log if JSON mode requested
-        });
-
         const genModel = genAI.getGenerativeModel({ 
           model: model,
           systemInstruction: extractSystemPrompt(messages)
@@ -173,14 +164,6 @@ export function createGeminiAdapter(): AIProviderAdapter {
         const candidates = (response.response as any).candidates;
         const finishReason = candidates?.[0]?.finishReason;
         
-        logger.info('🔍 Gemini API Response Debug:', {
-          model: model,
-          hasContent: !!responseText,
-          contentLength: responseText.length,
-          contentPreview: responseText.substring(0, 100) || 'NO CONTENT',
-          finishReason: finishReason,  // ✅ STOP, MAX_TOKENS, SAFETY, etc.
-          wasTruncated: finishReason === 'MAX_TOKENS' || finishReason === 'max_tokens'
-        });
         
         if (finishReason === 'MAX_TOKENS' || finishReason === 'max_tokens') {
           logger.warn('⚠️ Gemini response TRUNCATED due to MAX_TOKENS!', {
@@ -254,11 +237,8 @@ export function createGeminiAdapter(): AIProviderAdapter {
         // ✅ Force JSON output if requested (Gemini-specific)
         if (options?.response_mime_type) {
           generationConfig.responseMimeType = options.response_mime_type;
-          logger.info(`🔧 Gemini (stream): responseMimeType SET to "${options.response_mime_type}"`);
         }
         
-        logger.info('🔧 Gemini final generation config (stream):', JSON.stringify(generationConfig));
-
         // Smart history selection based on tokens
         const lastMessage = geminiMessages[geminiMessages.length - 1];
         const currentMessageTokens = countTokens(lastMessage.parts[0]?.text || '');
@@ -267,16 +247,6 @@ export function createGeminiAdapter(): AIProviderAdapter {
           currentMessageTokens,
           model
         );
-
-        logger.info('📊 Gemini history selection (stream):', {
-          totalMessages: geminiMessages.length,
-          selectedHistoryMessages: history.length,
-          useChatSession,
-          reason,
-          currentMessageTokens: stats.currentMessageTokens,
-          estimatedHistoryTokens: stats.estimatedHistoryTokens,
-          totalPayloadTokens: stats.totalPayloadTokens
-        });
 
         // Start streaming
         const nodeStream = new Readable({

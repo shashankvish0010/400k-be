@@ -201,6 +201,63 @@ export function countTokens(text: string): number {
 }
 
 /**
+ * Trim messages to fit within token budget
+ * Keeps system message and recent messages, prioritizing most recent
+ * @param messages - Array of chat messages
+ * @param maxTokens - Maximum tokens allowed
+ * @param model - Model name for context window lookup
+ * @returns Trimmed messages array
+ */
+export function trimMessagesToTokenBudget(
+  messages: Array<{ role: string; content: string }>,
+  maxTokens: number,
+  model?: string
+): Array<{ role: string; content: string }> {
+  if (messages.length === 0) return [];
+  
+  // Always keep system message if present
+  const systemMessage = messages.find(m => m.role === 'system');
+  const otherMessages = messages.filter(m => m.role !== 'system');
+  
+  const systemTokens = systemMessage ? countTokens(systemMessage.content) : 0;
+  const availableTokens = maxTokens - systemTokens - 500; // Reserve 500 for overhead
+  
+  if (availableTokens <= 0) {
+    logger.warn('⚠️ System message alone exceeds token budget, keeping only system message');
+    return systemMessage ? [systemMessage] : [];
+  }
+  
+  // Start from most recent messages and work backwards
+  const trimmed: Array<{ role: string; content: string }> = systemMessage ? [systemMessage] : [];
+  let usedTokens = 0;
+  
+  for (let i = otherMessages.length - 1; i >= 0; i--) {
+    const msg = otherMessages[i];
+    const msgTokens = countTokens(msg.content);
+    
+    if (usedTokens + msgTokens <= availableTokens) {
+      trimmed.push(msg);
+      usedTokens += msgTokens;
+    } else {
+      logger.info('📊 Trimmed messages to fit token budget:', {
+        originalCount: messages.length,
+        trimmedCount: trimmed.length,
+        usedTokens,
+        maxTokens,
+        model
+      });
+      break;
+    }
+  }
+  
+  // Reverse to maintain chronological order (oldest to newest)
+  if (systemMessage) {
+    return [systemMessage, ...trimmed.slice(1).reverse()];
+  }
+  return trimmed.reverse();
+}
+
+/**
  * Build chunk text with metadata
  */
 function buildChunkText(chunk: SearchResult): string {

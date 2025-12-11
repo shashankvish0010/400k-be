@@ -26,6 +26,10 @@ import {
 import aiService from '../services/aiService';
 import { getDraftingPrompt, getRedraftingPrompt } from '../prompts/documentPrompts';
 import { getSummaryPrompt, getChunkSummaryPrompt, getCombinedSummaryPrompt } from '../prompts/summaryPrompts';
+import { indexChunk } from '../services/searchService';
+import { convertImageBufferToJpeg } from '../services/textExtractors';
+import { extractText } from '../services/textExtractors';
+import { SummaryService } from '../services/summaryService';
 import logger from '../utils/logger';
 
 // Extend Request type to include user
@@ -207,7 +211,6 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
     const contentType = file.mimetype || 'application/pdf';
     logger.info(`🔍 Extracting text from ${contentType} file...`);
     
-    const { extractText } = await import('../services/textExtractors');
     const extractResult = await extractText(file.buffer, contentType, file.originalname);
     
     if (!extractResult.text || extractResult.text.trim().length === 0) {
@@ -233,7 +236,6 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
     const s3Url = await getS3DownloadUrl(objectKey, 86400); // 24 hour expiry
 
     // Index the chunk
-    const { indexChunk } = await import('../services/searchService');
     await indexChunk({
       chunk_id: chunkId,
       doc_id: docId,
@@ -626,7 +628,6 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
           await fs.writeFile(tempInputPath, imageBuffer);
           
           // Use convertImageBufferToJpeg function
-          const { convertImageBufferToJpeg } = await import('../services/textExtractors');
           await convertImageBufferToJpeg(imageBuffer, tempOutputPath);
           
           // Read the converted JPEG
@@ -765,7 +766,6 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
 
           // Extract text from the document
           const contentType = s3Response.ContentType || 'application/pdf';
-          const { extractText } = await import('../services/textExtractors');
           const extractResult = await extractText(fileBuffer, contentType, s3Key.split('/').pop());
           
           if (extractResult.text && extractResult.text.trim().length > 0) {
@@ -938,7 +938,6 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
 
       // Extract text from the original document
       const contentType = s3Response.ContentType || 'application/pdf';
-      const { extractText } = await import('../services/textExtractors');
       const extractResult = await extractText(fileBuffer, contentType, originalDocumentS3Key.split('/').pop());
       
       if (!extractResult.text || extractResult.text.trim().length === 0) {
@@ -1001,7 +1000,6 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
 
         // Extract text from the reference document
         const contentType = s3Response.ContentType || 'application/pdf';
-        const { extractText } = await import('../services/textExtractors');
         const extractResult = await extractText(fileBuffer, contentType, s3Key.split('/').pop());
         
         if (extractResult.text && extractResult.text.trim().length > 0) {
@@ -1106,8 +1104,6 @@ router.post('/summarize-file', upload.single('document'), authenticateToken, asy
     }
 
     // Create a temporary upload item in the database
-    const { UploadItem } = await import('../Database/models/UploadItem');
-    const { UploadBatch } = await import('../Database/models/UploadBatch');
     const uploadItemRepository = AppDataSource.getRepository(UploadItem);
     const uploadBatchRepository = AppDataSource.getRepository(UploadBatch);
 
@@ -1136,9 +1132,6 @@ router.post('/summarize-file', upload.single('document'), authenticateToken, asy
 
     logger.info(`✅ Upload item created with ID: ${uploadItem.id}`);
 
-    // Import the summary service
-    const { SummaryService } = await import('../services/summaryService');
-    
     // Start the summarization process asynchronously (don't await)
     SummaryService.processDocumentFromBuffer(uploadItem.id, file.buffer, file.mimetype, file.originalname)
       .catch((error) => {
@@ -1193,7 +1186,6 @@ router.post('/extract-text', upload.single('document'), authenticateToken, async
     const contentType = file.mimetype || 'application/pdf';
     logger.info(`🔍 Extracting text from ${contentType} file...`);
     
-    const { extractText } = await import('../services/textExtractors');
     const extractResult = await extractText(file.buffer, contentType, file.originalname);
     
     if (!extractResult.text || extractResult.text.trim().length === 0) {
@@ -1395,7 +1387,6 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
     const contentType = file.mimetype || 'application/pdf';
     logger.info(`🔍 Extracting text from ${contentType} file...`);
     
-    const { extractText } = await import('../services/textExtractors');
     const extractResult = await extractText(file.buffer, contentType, file.originalname);
     
     if (!extractResult.text || extractResult.text.trim().length === 0) {
@@ -1524,7 +1515,6 @@ router.get('/summary/:uploadItemId', authenticateToken, async (req: Authenticate
     }
 
     // Import the summary service
-    const { SummaryService } = await import('../services/summaryService');
     
     const summaryData = await SummaryService.getSummary(uploadItemId);
     
@@ -1561,9 +1551,6 @@ router.get('/summaries', authenticateToken, async (req: AuthenticatedRequest, re
       });
     }
 
-    // Import the summary service
-    const { SummaryService } = await import('../services/summaryService');
-    
     const summaries = await SummaryService.getUserSummaries(userId);
 
     return res.json({

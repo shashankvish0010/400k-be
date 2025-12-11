@@ -9,6 +9,7 @@ import { RoutingDecision } from '../../types/ragTypes';
 import { QuerySpec } from '../../types/queryTransformation';
 import { routeQuery } from '../../services/queryRouterService';
 import { transformQuery } from '../../services/queryTransformationService';
+import { unifiedQueryAnalysis } from '../../services/unifiedQueryAnalysisService';
 import logger from '../../utils/logger';
 
 /**
@@ -22,7 +23,6 @@ export async function performUnifiedAnalysis(
   conversationHistory: Array<{ type: 'user' | 'assistant'; content: string }>
 ): Promise<{ routingDecision: RoutingDecision; querySpec: QuerySpec }> {
   try {
-    const { unifiedQueryAnalysis } = await import('../../services/unifiedQueryAnalysisService');
     const unifiedResult = await unifiedQueryAnalysis(
       message,
       sessionId,

@@ -3,6 +3,33 @@ import { getAiClient, getCurrentClientType } from '../clients/aiClient';
 import { buildRagMessages } from './helpers/ragHelpers';
 import { buildSources, aggregateDocumentMatches } from './helpers/responseHelpers';
 import { SearchResult } from './searchService';
+import { estimateTokensInMessages, estimateOutputTokens } from '../utils/budgetManager';
+import { HYBRID_MODEL_CONFIG } from '../config/retrievalConfig';
+import { calculateCostEstimate, calculateCostEstimateDetailed } from './monitoringService';
+import { getEmbeddingModel } from '../utils/modelUtils';
+import { searchChunksByVector, searchChunksByText, searchChunksHybrid } from './searchService';
+import { prepareRagContext } from './ragContextPreparationService';
+import { trackRAGMetrics } from './monitoringService';
+import { processWithMasterSlave } from './masterSlaveRagService';
+import { getDocumentChunks } from './searchService';
+import { generateSourceS3Url } from '../utils/sourceUtils';
+import { isStructuredExtractionNeeded } from './structuredExtractionService';
+import { extractStructuredDataFromChunks } from './structuredExtractionService';
+import { selectChunksWithHybridApproach } from '../utils/contextWindowManager';
+import { planTask } from './taskPlanningService';
+import { isExactMatchQuery } from '../utils/exactMatchDetection';
+import { hasExactMatchPattern } from '../utils/exactMatchDetection';
+import { getCachedEmbedding } from './ragCacheService';
+import { setCachedEmbedding } from './ragCacheService';
+import { executeParallelRetrieval } from './parallelRetrievalService';
+import { mergeRetrievalResults } from './contextMergerService';
+import { RetrievalStrategy } from '../types/taskPlanning';
+import { rerankResults } from './rerankingService';
+import { isRelationshipQuery } from '../utils/queryTypeDetection';
+import { selectDiverseChunks } from './multiDocumentAnalyzer';
+import { analyzeDocumentDiversity } from './multiDocumentAnalyzer';
+import { searchChunksDeterministic } from './searchService';
+import { sanitizeSourceText } from '../utils/sourceUtils';
 
 type ChatMessageRole = 'system' | 'user' | 'assistant' | 'tool';
 
@@ -399,17 +426,8 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
   const adapterToUse = getAdapterForModel(finalModel);
   const finalOptions = { ...options, model: finalModel };
   
-  logger.info('💬 Calling adapter.chat with:', {
-    messageCount: messages.length,
-    model: finalModel,
-    adapterType: adapterToUse.constructor?.name || 'unknown',
-    operation,
-    forceOpenAI
-  });
-  
   // Budget enforcement: Check if call would exceed budget before making it
   if (options?.budgetTracker) {
-    const { estimateTokensInMessages, estimateOutputTokens } = await import('../utils/budgetManager');
     const estimatedInputTokens = estimateTokensInMessages(messages);
     const estimatedOutputTokens = estimateOutputTokens(finalOptions.maxTokens);
     
@@ -438,7 +456,6 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
   // Hybrid routing: Retry OpenAI 2-3 times, then fallback to Gemini for Layer 1-2 operations
   if (forceOpenAI) {
     try {
-      const { HYBRID_MODEL_CONFIG } = await import('../config/retrievalConfig');
       const maxRetries = HYBRID_MODEL_CONFIG.OPENAI_RETRY_COUNT || 3;
       
       const response = await retryOpenAICallWithBackoff(
@@ -449,7 +466,6 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
       
       // Record actual usage in budget tracker
       if (options?.budgetTracker && response.usage) {
-        const { calculateCostEstimateDetailed } = await import('./monitoringService');
         const actualCost = calculateCostEstimateDetailed(
           response.usage.inputTokens || 0,
           response.usage.outputTokens || 0,
@@ -504,7 +520,6 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
     
     // Record actual usage in budget tracker
     if (options?.budgetTracker && response.usage) {
-      const { calculateCostEstimateDetailed } = await import('./monitoringService');
       const actualCost = calculateCostEstimateDetailed(
         response.usage.inputTokens || 0,
         response.usage.outputTokens || 0,
@@ -587,7 +602,6 @@ export async function embed(input: string | string[], options?: EmbeddingOptions
     try {
       // Always use GPT for embeddings, regardless of AI_TYPE
       // Use OPENAI_EMBEDDING_MODEL env var if not specified in options
-      const { getEmbeddingModel } = await import('../utils/modelUtils');
       const embeddingModel = options?.model || getEmbeddingModel();
       const gptClient = getAiClient('gpt');
       const result = await gptClient.embed(input, { ...options, model: embeddingModel });
@@ -1015,9 +1029,6 @@ export async function chatWithSearch(
       timestamp: new Date().toISOString()
     });
 
-    // Import search functions dynamically to avoid circular dependencies
-    const { searchChunksByVector, searchChunksByText, searchChunksHybrid } = await import('./searchService');
-    
     let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
     let searchResults: any[] = [];
     let searchResultsForSources: any[] = [];
@@ -1265,7 +1276,6 @@ export async function chatWithSearch(
       }
 
       // Prepare RAG context: extract relevant snippets from large chunks
-      const { prepareRagContext } = await import('./ragContextPreparationService');
       const preparedContext = await prepareRagContext(
         llmResults,
         userInput,
@@ -1312,7 +1322,6 @@ export async function chatWithSearch(
       logger.info('⚠️ No contexts retrieved from search, attempting to get all chunks from attached documents...');
       
       try {
-        const { getDocumentChunks } = await import('./searchService');
         
         // Get doc IDs to search - use all doc_refs if available
         const docIdsToSearch: string[] = [];
@@ -1363,7 +1372,6 @@ export async function chatWithSearch(
             .filter((r: any) => r.chunk_id && llmChunkIdsSet.has(r.chunk_id));
           
           // Prepare RAG context: extract relevant snippets from large chunks
-          const { prepareRagContext } = await import('./ragContextPreparationService');
           const fallbackChunks = allChunks.slice(0, llmLimit);
           const preparedContext = await prepareRagContext(
             fallbackChunks,
@@ -1650,12 +1658,10 @@ ${options.filterInstructions}\n` : ''}
     // Prefer RAG context if available (from OpenSearch search)
     if (options?.ragContext && options.ragContext.chunks.length > 0) {
       try {
-        const { getS3DownloadUrl } = await import('./s3Service');
         const ragChunks = options.ragContext.chunks;
         const ragDocs = options.ragContext.documents;
 
         // Build sources from RAG chunks
-        const { generateSourceS3Url, sanitizeSourceText } = await import('../utils/sourceUtils');
         sources = await Promise.all(ragChunks.map(async (chunk: any) => {
           const { s3Url, s3Key, originalFileName } = await generateSourceS3Url(
             chunk.doc_id || '',
@@ -1696,7 +1702,6 @@ ${options.filterInstructions}\n` : ''}
           const bestScore = Math.max(...docChunks.map((c: any) => c.score || 0));
           const pageNumbers = [...new Set(docChunks.map((c: any) => c.page_number).filter((p: any) => p !== undefined))] as number[];
           
-          const { generateSourceS3Url } = await import('../utils/sourceUtils');
           const { s3Url: generatedS3Url, s3Key: finalS3Key } = await generateSourceS3Url(
             docId,
             docChunks[0]?.s3_key || docId,
@@ -1734,8 +1739,6 @@ ${options.filterInstructions}\n` : ''}
     } else if (options?.memoryDocuments && options.memoryDocuments.length > 0) {
       // Fallback: Build from memory documents if no RAG context
       try {
-        const { getDocumentChunks } = await import('./searchService');
-        const { getS3DownloadUrl } = await import('./s3Service');
 
         // Get chunks for each memory document
         const allChunks: any[] = [];
@@ -1756,7 +1759,6 @@ ${options.filterInstructions}\n` : ''}
               const pageNumbers = [...new Set(docChunks.map(c => c.page_number).filter(p => p !== undefined))] as number[];
               
               // Get S3 URL
-              const { generateSourceS3Url } = await import('../utils/sourceUtils');
               const { s3Url: generatedS3Url, s3Key: finalS3Key } = await generateSourceS3Url(
                 memDoc.docId,
                 docChunks[0]?.s3_key || memDoc.docId,
@@ -1789,7 +1791,6 @@ ${options.filterInstructions}\n` : ''}
         }
 
         // Build sources from chunks
-        const { generateSourceS3Url, sanitizeSourceText } = await import('../utils/sourceUtils');
         sources = await Promise.all(allChunks.slice(0, 20).map(async (chunk) => {
           const { s3Url, s3Key, originalFileName } = await generateSourceS3Url(
             chunk.doc_id || '',
@@ -1850,9 +1851,6 @@ export async function streamWithSearch(
     } = {},
     chatOptions?: ChatRequestOptions
   ): Promise<Readable> {
-    // Import search functions dynamically to avoid circular dependencies
-    const { searchChunksByVector, searchChunksByText, searchChunksHybrid } = await import('./searchService');
-    
     let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
 
     try {
@@ -2047,14 +2045,6 @@ export async function chatWithEnhancedRAG(
 
     try {
       // Import new services
-      const { planTask } = await import('./taskPlanningService');
-      const { contextualRetrieve } = await import('./contextualRetrievalService');
-      const { multiQueryRetrieve } = await import('./multiQueryRagService');
-      const { recursiveRetrieve } = await import('./recursiveRagService');
-      const { rerankResults } = await import('./rerankingService');
-      const { selectChunksForLLM, handleLargeDocumentSet } = await import('../utils/contextWindowManager');
-      const { getCachedEmbedding, setCachedEmbedding } = await import('./ragCacheService');
-      const { calculateCostEstimate } = await import('./monitoringService');
 
       // Get or create task plan
       let taskPlan = searchOptions.taskPlan;
@@ -2076,7 +2066,6 @@ export async function chatWithEnhancedRAG(
       // Log the final query used for OpenSearch
 
       // Check for exact match patterns - override strategy if detected
-      const { hasExactMatchPattern, isExactMatchQuery } = await import('../utils/exactMatchDetection');
       const isExactMatch = isExactMatchQuery(effectiveQuery, searchOptions.querySpec) || hasExactMatchPattern(effectiveQuery);
       
       // Check cache for embedding
@@ -2108,7 +2097,6 @@ export async function chatWithEnhancedRAG(
       retrievalStart = Date.now();
 
       // Route based on retrievalStrategy from QuerySpec
-      const { RetrievalStrategy } = await import('../types/taskPlanning');
       
       // Skip ACE/RAG if we have exactIdentifiers - use deterministic mode instead
       const hasExactIdsForACE = searchOptions.querySpec?.exactIdentifiers && 
@@ -2127,9 +2115,6 @@ export async function chatWithEnhancedRAG(
         logger.info('🎯 Using exact match query with ACE (parallel execution - ACE is permanent)', { 
           isExactMatch
         });
-        const { executeParallelRetrieval } = await import('./parallelRetrievalService');
-        const { mergeRetrievalResults } = await import('./contextMergerService');
-        const { searchChunksHybrid } = await import('./searchService');
 
         // Execute simple hybrid search and ACE in parallel
         const [simpleResult, aceParallelResult] = await Promise.allSettled([
@@ -2187,9 +2172,6 @@ export async function chatWithEnhancedRAG(
       } else if (retrievalStrategy === RetrievalStrategy.SIMPLE_HYBRID) {
         // SIMPLE_HYBRID - run ACE alongside simple hybrid search
         logger.info('🎯 Using SIMPLE_HYBRID strategy with ACE (parallel execution)', {});
-        const { executeParallelRetrieval } = await import('./parallelRetrievalService');
-        const { mergeRetrievalResults } = await import('./contextMergerService');
-        const { searchChunksHybrid } = await import('./searchService');
 
         // Execute simple hybrid search and ACE in parallel
         const [simpleResult, aceParallelResult] = await Promise.allSettled([
@@ -2244,8 +2226,6 @@ export async function chatWithEnhancedRAG(
         };
       } else if (retrievalStrategy === RetrievalStrategy.ACE_COMPLEX) {
         // Use parallel retrieval: ACE + primary strategy
-        const { executeParallelRetrieval } = await import('./parallelRetrievalService');
-        const { mergeRetrievalResults } = await import('./contextMergerService');
 
         // Determine primary strategy
         const primaryStrategy = (strategy === 'recursive' && taskPlan) 
@@ -2283,8 +2263,6 @@ export async function chatWithEnhancedRAG(
         };
       } else {
         // PRIMARY_MULTI_QUERY strategy - always run ACE alongside primary strategy
-        const { executeParallelRetrieval } = await import('./parallelRetrievalService');
-        const { mergeRetrievalResults } = await import('./contextMergerService');
 
         // Determine primary strategy
         const primaryStrategy = (strategy === 'recursive' && taskPlan) 
@@ -2342,7 +2320,6 @@ export async function chatWithEnhancedRAG(
         rerankingStart = Date.now();
         
         // Detect relationship/entity queries - use lower threshold
-        const { isRelationshipQuery } = await import('../utils/queryTypeDetection');
         const isRelationship = isRelationshipQuery(effectiveQuery, searchOptions.querySpec);
         
         // Use adaptive threshold: lower for relationship queries, standard for others
@@ -2432,7 +2409,6 @@ export async function chatWithEnhancedRAG(
       // NOW apply diversity-aware chunk selection using reranked scores
       let finalChunks = rerankedChunks;
       if (rerankedChunks.length > 0 && !isExactMatch) {
-        const { selectDiverseChunks } = await import('./multiDocumentAnalyzer');
         finalChunks = await selectDiverseChunks(
           rerankedChunks,
           {
@@ -2459,7 +2435,6 @@ export async function chatWithEnhancedRAG(
       let answerTypeMap: Map<string, import('../types/retrievalStrategies').AnswerTypeCategory[]> | undefined;
       if (finalChunks.length > 0 && !isExactMatch) {
         try {
-          const { analyzeDocumentDiversity } = await import('./multiDocumentAnalyzer');
           const diversityAnalyses = await analyzeDocumentDiversity(finalChunks, {
             query: effectiveQuery,
             relevanceWeight: 0.7,
@@ -2525,7 +2500,6 @@ export async function chatWithEnhancedRAG(
         });
 
         // Step 1: Deterministic retrieval (ALL matching docs via filters)
-        const { searchChunksDeterministic } = await import('./searchService');
         const deterministicChunks = await searchChunksDeterministic(
           searchOptions.querySpec,
           {
@@ -2540,7 +2514,6 @@ export async function chatWithEnhancedRAG(
         });
 
         // Step 1.5: Prepare RAG context to reduce token usage (extract relevant snippets)
-        const { prepareRagContext } = await import('./ragContextPreparationService');
         const preparedContext = await prepareRagContext(
           deterministicChunks,
           userInput,
@@ -2555,7 +2528,6 @@ export async function chatWithEnhancedRAG(
         });
 
         // Step 2: Check if structured extraction is actually needed
-        const { isStructuredExtractionNeeded } = await import('./structuredExtractionService');
         const needsStructuredExtraction = await isStructuredExtractionNeeded(searchOptions.querySpec);
 
         logger.info('🔍 Checking if structured extraction is needed:', {
@@ -2585,7 +2557,6 @@ export async function chatWithEnhancedRAG(
             };
           });
           
-          const { extractStructuredDataFromChunks } = await import('./structuredExtractionService');
           const structuredData = await extractStructuredDataFromChunks(
             preparedChunksAsSearchResults,
             searchOptions.querySpec
@@ -2633,7 +2604,6 @@ export async function chatWithEnhancedRAG(
             });
 
             // Use master-slave RAG service (not just formatting function)
-            const { processWithMasterSlave } = await import('./masterSlaveRagService');
             const masterSlaveResult = await processWithMasterSlave(
               userInput,
               preparedChunksAsSearchResults, // Pass prepared chunks with S3 URLs
@@ -2689,7 +2659,6 @@ export async function chatWithEnhancedRAG(
           });
 
           // Use master-slave RAG for processing
-          const { processWithMasterSlave } = await import('./masterSlaveRagService');
           const masterSlaveResult = await processWithMasterSlave(
             userInput,
             preparedChunksAsSearchResults,
@@ -2804,7 +2773,6 @@ Response:`;
             }));
           }
 
-          const { buildSources } = await import('./helpers/responseHelpers');
           sources = await buildSources(chunksForSources) || [];
           
           // Build document matches from chunksForSources (prepared chunks with S3 URLs)
@@ -2984,7 +2952,6 @@ Response:`;
           needsStructured
         });
 
-        const { processWithMasterSlave } = await import('./masterSlaveRagService');
         const masterSlaveResult = await processWithMasterSlave(
           userInput,
           finalChunks,
@@ -3016,7 +2983,6 @@ Response:`;
 
         // Build RAG context
         // Prepare RAG context: extract relevant snippets from large chunks
-        const { prepareRagContext } = await import('./ragContextPreparationService');
         const preparedContext = await prepareRagContext(
           selectedChunks,
           userInput,
@@ -3089,7 +3055,6 @@ Response:`;
           }
         });
         
-        const { selectChunksWithHybridApproach } = await import('../utils/contextWindowManager');
         const hybridResult = await selectChunksWithHybridApproach(
           finalChunks,
           model,
@@ -3135,7 +3100,6 @@ Response:`;
         });
 
         // Prepare RAG context: extract relevant snippets from large chunks
-        const { prepareRagContext } = await import('./ragContextPreparationService');
         const preparedContext = await prepareRagContext(
           selectedChunks,
           userInput,
@@ -3195,7 +3159,6 @@ Response:`;
         : 0;
 
       // Track metrics
-      const { trackRAGMetrics } = await import('./monitoringService');
       await trackRAGMetrics({
         queryLatency: totalLatency,
         retrievalLatency,
