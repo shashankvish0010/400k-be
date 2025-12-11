@@ -149,6 +149,9 @@ export function isCacheValid(timestamp: Date, ttl: number): boolean {
 export async function getCachedEmbedding(
   query: string
 ): Promise<EmbeddingResult | null> {
+  if (cacheDisabled) {
+    return null;
+  }
   const cacheKey = generateCacheKey('embedding', { query });
   
   // Try Redis first if available
@@ -210,6 +213,9 @@ export async function setCachedEmbedding(
   embedding: EmbeddingResult,
   ttl?: number
 ): Promise<void> {
+  if (cacheDisabled) {
+    return;
+  }
   const cacheKey = generateCacheKey('embedding', { query });
   const entry = {
     data: embedding,
@@ -243,6 +249,9 @@ export async function setCachedEmbedding(
 export async function getCachedSearchResults(
   cacheKey: string
 ): Promise<SearchResult[] | null> {
+  if (cacheDisabled) {
+    return null;
+  }
   const fullKey = `search:${cacheKey}`;
   
   // Try Redis first if available
@@ -303,6 +312,9 @@ export async function setCachedSearchResults(
   results: SearchResult[],
   ttl?: number
 ): Promise<void> {
+  if (cacheDisabled) {
+    return;
+  }
   const fullKey = `search:${cacheKey}`;
   const entry = {
     data: results,
