@@ -23,6 +23,8 @@ import {
 import { analyzeQuery } from '../Controllers/helpers/queryAnalysisHelper';
 import { addToQueryHistory } from '../services/memoryService';
 import { logQueryTransformation } from '../services/queryTransformationService';
+import { validateQuery } from '../services/queryValidationService';
+import { getDefaultModel } from '../utils/modelUtils';
 import { ChatSession } from '../Database/models/ChatSession';
 
 // Redis connection configuration (same as queue service) - always return options object
@@ -152,6 +154,51 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
     
     // Step 2: Get conversation context
     const { conversationContext, conversationHistory } = await getConversationContext(sessionId, session);
+    
+    await job.updateProgress(25);
+    
+    // Step 2.5: Validate query (gatekeeper)
+    const validationResult = await validateQuery(message);
+    if (!validationResult.isValid) {
+      logger.info('🚫 Query validation failed, returning validation response:', {
+        reason: validationResult.reason,
+        category: validationResult.category
+      });
+      
+      // Return validation response without processing
+      const validationResponse = {
+        text: validationResult.response || 'I can’t do that in this workspace.',
+        model: getDefaultModel(),
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0
+        },
+        sources: [],
+        documentMatches: []
+      };
+      
+      // Save validation response as a message
+      await saveMessages(
+        session,
+        message,
+        validationResponse,
+        userId,
+        searchOptions
+      );
+      
+      return {
+        success: true,
+        response: {
+          text: validationResponse.text,
+          model: validationResponse.model,
+          usage: validationResponse.usage,
+          sources: validationResponse.sources,
+          documentMatches: validationResponse.documentMatches
+        },
+        routingDecision: 'validation_failed'
+      };
+    }
     
     await job.updateProgress(30);
     

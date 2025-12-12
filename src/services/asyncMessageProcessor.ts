@@ -24,6 +24,7 @@ import { querySpecStateManager } from './querySpecStateManager';
 import aiService from './aiService';
 import { ConversationContext } from '../types/queryTransformation';
 import { unifiedQueryAnalysis } from './unifiedQueryAnalysisService';
+import { validateQuery } from './queryValidationService';
 import { planTask } from './taskPlanningService';
 import { searchChunksHybrid } from './searchService';
 
@@ -247,6 +248,59 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
     ]);
 
     const { conversationContext, conversationHistory } = contextResult;
+
+    // Validate query (gatekeeper) - check if query is valid before processing
+    const validationResult = await validateQuery(message);
+    if (!validationResult.isValid) {
+      logger.info('🚫 Query validation failed, returning validation response:', {
+        reason: validationResult.reason,
+        category: validationResult.category
+      });
+      
+      // Update state with validation failure
+      await updateProcessingState(
+        processingId, 
+        'completed', 
+        validationResult.response || 'Query validation failed',
+        100
+      );
+      
+      // Save validation response as a message
+      const validationResponse = {
+        text: validationResult.response || 'I cannot process this type of query.',
+        model: getDefaultModel(),
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0
+        },
+        sources: [],
+        documentMatches: []
+      };
+      
+      // Save assistant message
+      const assistantMessage = messageRepo.create({
+        session,
+        user: { id: userId } as any,
+        type: 'assistant',
+        content: validationResponse.text,
+        metadata: {
+          model: validationResponse.model,
+          usage: validationResponse.usage
+        }
+      });
+      await messageRepo.save(assistantMessage);
+      
+      // Complete processing state
+      await completeProcessingState(processingId, {
+        response: validationResponse.text,
+        model: validationResponse.model,
+        sources: [],
+        documentMatches: []
+      });
+      
+      return; // Exit early, don't process invalid query
+    }
 
     // Check if unified query analysis is enabled
     let useUnifiedAnalysis = process.env.USE_UNIFIED_QUERY_ANALYSIS === 'true';
