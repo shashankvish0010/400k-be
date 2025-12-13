@@ -35,8 +35,10 @@ for arg in "$@"; do
     esac
 done
 
-APP_DIR="/var/www/lawfirm-be"
-PROJECT_DIR="$APP_DIR/LawFirm-DocsProcessing-Be"
+# Auto-detect project directory (where deploy.sh is located)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+APP_DIR="$(dirname "$PROJECT_DIR")"
 BACKUP_DIR="$APP_DIR/backups"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 HEALTH_CHECK_URL="http://localhost:5000/health"
