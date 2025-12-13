@@ -511,6 +511,18 @@ You MUST:
 - Set exactIdentifiers to exactly: ${JSON.stringify(exactCodes)}
 - Set parties to exactly: ${JSON.stringify(parties)} (or null if empty)
 
+Safety rules to prevent OpenSearch clause explosion:
+- If exactIdentifiers.length > 0:
+  - retrievalCharacteristics.disableQueryExpansion = true
+  - retrievalCharacteristics.useShouldClause = false
+  - retrievalCharacteristics.useDeterministicMode = true
+  - retrievalCharacteristics.minimumShouldMatch = null
+- If query_text length > 180 OR intent is LISTING_REPORT:
+  - retrievalCharacteristics.disableQueryExpansion = true
+- Keep arrays small:
+  - topics max 5, case_names max 3, filters.doc_types max 5
+- Do NOT add extra inferred topics/filters if confidence < 0.7.
+
 Your job is to return a QuerySpec with this EXACT structure:
 
 {
