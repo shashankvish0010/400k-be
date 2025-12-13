@@ -40,6 +40,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_DIR="$(dirname "$PROJECT_DIR")"
 BACKUP_DIR="$APP_DIR/backups"
+mkdir -p "$BACKUP_DIR"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 HEALTH_CHECK_URL="http://localhost:5000/health"
 MAX_HEALTH_CHECK_RETRIES=30
