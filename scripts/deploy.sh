@@ -245,24 +245,31 @@ install_dependencies() {
     fi
     
     # Use npm ci for faster, reliable installs (requires package-lock.json)
+    # Install ALL dependencies (including dev) - needed for TypeScript build
     if [ -f "package-lock.json" ]; then
-        log_info "Using npm ci for deterministic install..."
-        if npm ci --production --prefer-offline --no-audit; then
+        log_info "Using npm ci for deterministic install (including dev dependencies for build)..."
+        if npm ci --prefer-offline --no-audit; then
             log_success "Dependencies installed (npm ci)"
         else
             log_warning "npm ci failed, falling back to npm install..."
-            npm install --production --no-audit
+            npm install --no-audit
             log_success "Dependencies installed (npm install)"
         fi
     else
         log_info "Using npm install..."
-        npm install --production --no-audit
+        npm install --no-audit
         log_success "Dependencies installed"
     fi
     
     # Verify critical dependencies
     if [ ! -d "node_modules" ] || [ ! -d "node_modules/express" ]; then
         log_error "Dependencies installation failed - node_modules incomplete"
+        exit 1
+    fi
+    
+    # Verify TypeScript is available (needed for build)
+    if [ ! -f "node_modules/.bin/tsc" ]; then
+        log_error "TypeScript compiler not found after dependency installation"
         exit 1
     fi
 }
