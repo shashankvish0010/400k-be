@@ -5,7 +5,7 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import logger from '../utils/logger';
 
-const API_BASE = process.env.OCR_API_BASE || 'https://api.eusdr.com';
+const API_BASE = process.env.OCR_API_BASE || ' https://api.aizenocr.com';
 const API_TOKEN = process.env.OCR_API_TOKEN || '';
 
 interface JobResponse {
