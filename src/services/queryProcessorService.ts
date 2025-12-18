@@ -13,6 +13,13 @@ import { transformQuery, logQueryTransformation } from './queryTransformationSer
 import { ConversationContext } from '../types/queryTransformation';
 import aiService from './aiService';
 import logger from '../utils/logger';
+import { 
+  sanitizeSearchOptions, 
+  sanitizeActiveDocuments, 
+  sanitizeSources, 
+  sanitizeDocumentMatches, 
+  sanitizeUsage 
+} from '../Controllers/helpers/aiChatControllerHelper';
 
 /**
  * Process a query asynchronously
@@ -198,59 +205,40 @@ Instead, provide helpful, constructive responses based on your knowledge.`
 
     // Save messages to chat session if session exists
     if (processing.session) {
+      // Sanitize all data before saving
+      const sanitizedSearchOptions = sanitizeSearchOptions({ ...searchOptions, querySpec });
+      const sanitizedActiveDocuments = sanitizeActiveDocuments(processing.conversationContext?.attachedDocuments);
+      const sanitizedSources = sanitizeSources(response.sources);
+      const sanitizedDocumentMatches = sanitizeDocumentMatches(response.documentMatches);
+      const sanitizedUsage = sanitizeUsage(response.usage);
+      const sanitizedLlmContextChunkIds = Array.isArray(response.llmContextChunkIds)
+        ? response.llmContextChunkIds.filter(id => id !== null && id !== undefined).map(id => String(id))
+        : undefined;
+
       const userMessage = messageRepo.create({
         session: processing.session as any,
         user: processing.user as any,
         type: 'user',
         content: processing.rawQuery,
-        metadata: { searchOptions, querySpec } as any,
-        activeDocuments: processing.conversationContext?.attachedDocuments || [],
+        metadata: { searchOptions: sanitizedSearchOptions } as any,
+        activeDocuments: sanitizedActiveDocuments,
       });
       await messageRepo.save(userMessage);
-
-      // Sanitize sources to remove null bytes and other problematic characters for PostgreSQL JSONB
-      const sanitizeSources = (sources: any[] | undefined): any[] | undefined => {
-        if (!sources) return sources;
-        return sources.map(source => ({
-          ...source,
-          text: source.text
-            ? source.text.replace(/\u0000/g, '') // Remove null bytes
-              .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '') // Remove other control characters
-              .trim()
-            : ''
-        }));
-      };
-
-      const sanitizeDocumentMatches = (matches: any[] | undefined): any[] | undefined => {
-        if (!matches) return matches;
-        return matches.map(match => ({
-          ...match,
-          topSnippets: match.topSnippets?.map((snippet: any) => ({
-            ...snippet,
-            text: snippet.text
-              ? snippet.text.replace(/\u0000/g, '')
-                .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '')
-                .trim()
-              : ''
-          }))
-        }));
-      };
 
       const aiMessage = messageRepo.create({
         session: processing.session as any,
         user: processing.user as any,
         type: 'assistant',
         content: response.text,
-        sources: sanitizeSources(response.sources),
+        sources: sanitizedSources,
         metadata: {
           model: response.model,
-          usage: response.usage,
-          searchOptions,
-          documentMatches: sanitizeDocumentMatches(response.documentMatches),
-          llmContextChunkIds: response.llmContextChunkIds,
-          querySpec,
+          usage: sanitizedUsage,
+          searchOptions: sanitizedSearchOptions,
+          documentMatches: sanitizedDocumentMatches,
+          llmContextChunkIds: sanitizedLlmContextChunkIds,
         } as any,
-        activeDocuments: processing.conversationContext?.attachedDocuments || [],
+        activeDocuments: sanitizedActiveDocuments,
       });
       await messageRepo.save(aiMessage);
 

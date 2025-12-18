@@ -16,7 +16,14 @@ import {
   addToQueryHistory,
   getDocumentsFromMemory 
 } from './memoryService';
-import { sanitizeSourceText, sanitizeSources } from '../utils/sourceUtils';
+import { sanitizeSourceText } from '../utils/sourceUtils';
+import { 
+  sanitizeSearchOptions, 
+  sanitizeActiveDocuments, 
+  sanitizeSources, 
+  sanitizeDocumentMatches as sanitizeDocumentMatchesHelper, 
+  sanitizeUsage 
+} from '../Controllers/helpers/aiChatControllerHelper';
 import { trackError } from './monitoringService';
 import { getDefaultModel } from '../utils/modelUtils';
 import logger from '../utils/logger';
@@ -888,14 +895,23 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
     // Update state: Finalizing
     await updateProcessingState(processingId, 'generating', 'Finalizing response', 90);
 
-    // Save messages to database
+    // Save messages to database with comprehensive sanitization
+    const sanitizedSearchOptions = sanitizeSearchOptions(effectiveSearchOptions);
+    const sanitizedActiveDocuments = sanitizeActiveDocuments(session.attachedDocuments);
+    const sanitizedSources = sanitizeSources(response.sources);
+    const sanitizedDocumentMatches = sanitizeDocumentMatchesHelper(response.documentMatches);
+    const sanitizedUsage = sanitizeUsage(response.usage);
+    const sanitizedLlmContextChunkIds = Array.isArray(response.llmContextChunkIds)
+      ? response.llmContextChunkIds.filter((id: any) => id !== null && id !== undefined).map((id: any) => String(id))
+      : undefined;
+
     const userMessage = messageRepo.create({
       session,
       user: { id: userId } as any,
       type: 'user',
       content: message,
-      metadata: { searchOptions: effectiveSearchOptions },
-      activeDocuments: session.attachedDocuments || []
+      metadata: { searchOptions: sanitizedSearchOptions },
+      activeDocuments: sanitizedActiveDocuments
     });
     await messageRepo.save(userMessage);
 
@@ -904,15 +920,15 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
       user: { id: userId } as any,
       type: 'assistant',
       content: response.text,
-      sources: sanitizeSources(response.sources),
+      sources: sanitizedSources,
       metadata: {
         model: response.model,
-        usage: response.usage,
-        searchOptions: effectiveSearchOptions,
-        documentMatches: sanitizeDocumentMatches(response.documentMatches),
-        llmContextChunkIds: response.llmContextChunkIds
+        usage: sanitizedUsage,
+        searchOptions: sanitizedSearchOptions,
+        documentMatches: sanitizeDocumentMatchesHelper(response.documentMatches),
+        llmContextChunkIds: sanitizedLlmContextChunkIds
       },
-      activeDocuments: session.attachedDocuments || []
+      activeDocuments: sanitizedActiveDocuments
     });
     await messageRepo.save(aiMessage);
 
@@ -942,17 +958,6 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
   }
 }
 
-/**
- * Helper function to sanitize document matches
- */
-function sanitizeDocumentMatches(matches: any[] | undefined): any[] | undefined {
-  if (!matches || !Array.isArray(matches)) return undefined;
-  return matches.map(match => ({
-    ...match,
-    topSnippets: (match.topSnippets || []).map((snippet: any) => ({
-      ...snippet,
-      text: sanitizeSourceText(snippet.text)
-    }))
-  }));
-}
+// Note: sanitizeDocumentMatches is now imported from aiChatControllerHelper
+// The local function has been removed to use the comprehensive sanitization
 

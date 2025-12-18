@@ -24,6 +24,9 @@ import { extractStructuredData } from '../../services/extractionService';
 import { aggregateData } from '../../services/aggregationService';
 import { searchChunksHybrid } from '../../services/searchService';
 
+const messageRepo = AppDataSource.getRepository(ChatMessage);
+const sessionRepo = AppDataSource.getRepository(ChatSession);
+
 // Extend Request type to include user
 interface AuthenticatedRequest extends Request {
   user?: {
@@ -687,6 +690,7 @@ function calculateSearchLimits(searchOptions: any): { llmLimit: number; displayL
 
 /**
  * Save messages to database
+ * Includes comprehensive sanitization to prevent JSON serialization errors
  */
 export async function saveMessages(
   session: ChatSession,
@@ -696,64 +700,365 @@ export async function saveMessages(
   effectiveSearchOptions: any
 ): Promise<void> {
   await executeWithDbRetry(async () => {
-    const messageRepo = AppDataSource.getRepository(ChatMessage);
-    const sessionRepo = AppDataSource.getRepository(ChatSession);
 
+    try {
+      // Sanitize all data before creating entities
+      const sanitizedSearchOptions = sanitizeSearchOptions(effectiveSearchOptions);
+      const sanitizedActiveDocuments = sanitizeActiveDocuments(session.attachedDocuments);
+      const sanitizedSources = sanitizeSources(response.sources);
+      const sanitizedDocumentMatches = sanitizeDocumentMatches(response.documentMatches);
+      const sanitizedUsage = sanitizeUsage(response.usage);
+      
+      // Sanitize llmContextChunkIds - ensure it's a clean array of strings
+      const sanitizedLlmContextChunkIds = Array.isArray(response.llmContextChunkIds)
+        ? response.llmContextChunkIds
+            .filter(id => id !== null && id !== undefined)
+            .map(id => String(id))
+        : undefined;
+
+      // Validate JSON serialization before database save (catch issues early)
+      try {
+        JSON.stringify({ searchOptions: sanitizedSearchOptions });
+        JSON.stringify(sanitizedActiveDocuments);
+        JSON.stringify(sanitizedSources);
+        JSON.stringify(sanitizedDocumentMatches);
+        JSON.stringify({ usage: sanitizedUsage, llmContextChunkIds: sanitizedLlmContextChunkIds });
+      } catch (jsonError: any) {
+        logger.error('❌ JSON serialization test failed before database save:', {
+          error: jsonError.message,
+          stack: jsonError.stack,
+          searchOptions: sanitizedSearchOptions ? Object.keys(sanitizedSearchOptions) : null,
+          sourcesCount: sanitizedSources?.length,
+          documentMatchesCount: sanitizedDocumentMatches?.length
+        });
+        throw new Error(`JSON serialization failed: ${jsonError.message}`);
+      }
+
+      // Create and save user message
     const userMsg = messageRepo.create({
       session,
       user: { id: userId } as any,
       type: 'user',
       content: userMessage,
-      metadata: { searchOptions: effectiveSearchOptions },
-      activeDocuments: session.attachedDocuments || []
-    });
+        metadata: { 
+          searchOptions: sanitizedSearchOptions 
+        },
+        activeDocuments: sanitizedActiveDocuments
+      });
+      
     await messageRepo.save(userMsg);
+      logger.debug('✅ User message saved successfully');
 
+      // Create and save AI message
     const aiMsg = messageRepo.create({
       session,
       user: { id: userId } as any,
       type: 'assistant',
-      content: response.text,
-      sources: sanitizeSources(response.sources),
+        content: response.text || '',
+        sources: sanitizedSources,
       metadata: {
-        model: response.model,
-        usage: response.usage,
-        searchOptions: effectiveSearchOptions,
-        documentMatches: sanitizeDocumentMatches(response.documentMatches),
-        llmContextChunkIds: response.llmContextChunkIds
-      },
-      activeDocuments: session.attachedDocuments || []
-    });
+          model: response.model || 'unknown',
+          usage: sanitizedUsage,
+          searchOptions: sanitizedSearchOptions,
+          documentMatches: sanitizedDocumentMatches,
+          llmContextChunkIds: sanitizedLlmContextChunkIds
+        },
+        activeDocuments: sanitizedActiveDocuments
+      });
+      
     await messageRepo.save(aiMsg);
+      logger.debug('✅ AI message saved successfully');
 
+      // Update session
     session.messageCount += 2;
     session.lastMessageAt = new Date();
     await sessionRepo.save(session);
+      
+      logger.debug('✅ Session updated successfully');
+    } catch (error: any) {
+      // Enhanced error logging with context
+      logger.error('❌ Failed to save messages to database:', {
+        error: error.message,
+        errorName: error.name,
+        stack: error.stack,
+        sessionId: session.id,
+        userId: userId,
+        hasResponse: !!response,
+        responseModel: response?.model,
+        hasSources: !!response?.sources,
+        sourcesCount: response?.sources?.length,
+        hasDocumentMatches: !!response?.documentMatches,
+        documentMatchesCount: response?.documentMatches?.length,
+        hasSearchOptions: !!effectiveSearchOptions,
+        searchOptionsKeys: effectiveSearchOptions ? Object.keys(effectiveSearchOptions) : []
+      });
+      
+      // Re-throw to let executeWithDbRetry handle retries
+      throw error;
+    }
   });
 }
 
 /**
- * Sanitize sources to remove null bytes and other problematic characters
+ * Deep sanitize object for JSON serialization
+ * Removes circular references, converts Dates, removes undefined/functions
+ * This ensures all data can be safely stored in PostgreSQL JSONB columns
  */
-function sanitizeSources(sources: any[] | undefined): any[] | undefined {
+function sanitizeForJSON(obj: any, seen = new WeakSet()): any {
+  // Handle null/undefined
+  if (obj === null || obj === undefined) {
+    return null;
+  }
+
+  // Handle primitives
+  if (typeof obj !== 'object') {
+    return obj;
+  }
+
+  // Handle Date objects - convert to ISO string
+  if (obj instanceof Date) {
+    return obj.toISOString();
+  }
+
+  // Handle arrays
+  if (Array.isArray(obj)) {
+    return obj
+      .filter(item => item !== undefined) // Remove undefined
+      .map(item => sanitizeForJSON(item, seen));
+  }
+
+  // Handle circular references
+  if (seen.has(obj)) {
+    return '[Circular Reference]';
+  }
+  seen.add(obj);
+
+  // Handle objects
+  const sanitized: any = {};
+  for (const [key, value] of Object.entries(obj)) {
+    // Skip functions
+    if (typeof value === 'function') {
+      continue;
+    }
+
+    // Skip undefined values
+    if (value === undefined) {
+      continue;
+    }
+
+    // Recursively sanitize nested objects
+    sanitized[key] = sanitizeForJSON(value, seen);
+  }
+
+  return sanitized;
+}
+
+/**
+ * Sanitize search options for database storage
+ * Extracts only serializable fields and sanitizes querySpec
+ * EXPORTED for reuse in other services
+ */
+export function sanitizeSearchOptions(options: any): any {
+  if (!options) return null;
+  
+  try {
+    // Create a clean copy with only serializable fields
+    const sanitized: any = {
+      tenantId: options.tenantId,
+      docId: options.docId,
+      maxResults: options.maxResults,
+      minScore: options.minScore,
+      searchType: options.searchType,
+      displayLimit: options.displayLimit,
+      llmLimit: options.llmLimit
+    };
+
+    // Sanitize querySpec if present - extract only essential fields
+    if (options.querySpec) {
+      const querySpec = options.querySpec;
+      sanitized.querySpec = {
+        intent: querySpec.intent,
+        query_text: querySpec.query_text,
+        taskType: querySpec.taskType,
+        retrievalStrategy: querySpec.retrievalStrategy,
+        confidence: querySpec.confidence,
+        notes: querySpec.notes,
+        // Arrays - ensure they're clean
+        parties: Array.isArray(querySpec.parties) ? querySpec.parties.filter(Boolean) : undefined,
+        jurisdictions: Array.isArray(querySpec.jurisdictions) ? querySpec.jurisdictions.filter(Boolean) : undefined,
+        countries: Array.isArray(querySpec.countries) ? querySpec.countries.filter(Boolean) : undefined,
+        topics: Array.isArray(querySpec.topics) ? querySpec.topics.filter(Boolean) : undefined,
+        doc_refs: Array.isArray(querySpec.doc_refs) ? querySpec.doc_refs.filter(Boolean) : undefined,
+        case_names: Array.isArray(querySpec.case_names) ? querySpec.case_names.filter(Boolean) : undefined,
+        memory_references: Array.isArray(querySpec.memory_references) ? querySpec.memory_references.filter(Boolean) : undefined,
+        mustHaveEntities: Array.isArray(querySpec.mustHaveEntities) ? querySpec.mustHaveEntities.filter(Boolean) : undefined,
+        // Simple objects
+        date_range: querySpec.date_range ? {
+          from_year: querySpec.date_range.from_year,
+          to_year: querySpec.date_range.to_year,
+          from_date: querySpec.date_range.from_date,
+          to_date: querySpec.date_range.to_date
+        } : undefined,
+        filters: querySpec.filters ? {
+          must_have_full_text: querySpec.filters.must_have_full_text,
+          languages: Array.isArray(querySpec.filters.languages) ? querySpec.filters.languages.filter(Boolean) : undefined,
+          doc_types: Array.isArray(querySpec.filters.doc_types) ? querySpec.filters.doc_types.filter(Boolean) : undefined,
+          file_extensions: Array.isArray(querySpec.filters.file_extensions) ? querySpec.filters.file_extensions.filter(Boolean) : undefined
+        } : undefined,
+        // Routing decision - extract only serializable fields
+        routing_decision: querySpec.routing_decision ? (
+          typeof querySpec.routing_decision === 'string' 
+            ? querySpec.routing_decision 
+            : {
+                needsRAG: querySpec.routing_decision.needsRAG,
+                needsWeb: querySpec.routing_decision.needsWeb,
+                useMemory: querySpec.routing_decision.useMemory,
+                confidence: querySpec.routing_decision.confidence,
+                reasoning: querySpec.routing_decision.reasoning
+              }
+        ) : undefined,
+        // Simple string fields
+        similar_to_doc_id: querySpec.similar_to_doc_id,
+        filter_instructions: querySpec.filter_instructions,
+        followupOn: querySpec.followupOn,
+        limit: querySpec.limit
+        // NOTE: We intentionally exclude complex nested objects like:
+        // - activeTask (TaskPlan) - too complex, not needed for history
+        // - Any other complex nested structures
+      };
+
+      // Remove undefined fields from querySpec
+      Object.keys(sanitized.querySpec).forEach(key => {
+        if (sanitized.querySpec[key] === undefined) {
+          delete sanitized.querySpec[key];
+        }
+      });
+    }
+
+    // Remove undefined fields
+    Object.keys(sanitized).forEach(key => {
+      if (sanitized[key] === undefined) {
+        delete sanitized[key];
+      }
+    });
+
+    return sanitized;
+  } catch (error) {
+    logger.error('❌ Error sanitizing search options:', error);
+    // Return minimal safe structure
+    return {
+      tenantId: options.tenantId,
+      docId: options.docId,
+      maxResults: options.maxResults,
+      searchType: options.searchType
+    };
+  }
+}
+
+/**
+ * Sanitize usage object (ensure all values are numbers, not Dates or other types)
+ * EXPORTED for reuse in other services
+ */
+export function sanitizeUsage(usage: any): any {
+  if (!usage) return usage;
+  
+  return {
+    inputTokens: typeof usage.inputTokens === 'number' ? usage.inputTokens : undefined,
+    outputTokens: typeof usage.outputTokens === 'number' ? usage.outputTokens : undefined,
+    totalTokens: typeof usage.totalTokens === 'number' ? usage.totalTokens : undefined
+  };
+}
+
+/**
+ * Sanitize active documents (ensure uploadedAt is string, not Date)
+ * EXPORTED for reuse in other services
+ */
+export function sanitizeActiveDocuments(docs: any[] | undefined): any[] | undefined {
+  if (!docs || !Array.isArray(docs)) return [];
+  
+  return docs
+    .filter(doc => doc && doc.docId && doc.docName && doc.s3Key) // Remove invalid entries
+    .map(doc => ({
+      docId: String(doc.docId),
+      docName: String(doc.docName),
+      s3Key: String(doc.s3Key),
+      uploadedAt: doc.uploadedAt instanceof Date 
+        ? doc.uploadedAt.toISOString() 
+        : (typeof doc.uploadedAt === 'string' ? doc.uploadedAt : new Date().toISOString())
+    }));
+}
+
+/**
+ * Sanitize sources to remove null bytes and other problematic characters
+ * EXPORTED for reuse in other services
+ */
+export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
   if (!sources) return sources;
-  return sources.map(source => ({
-    ...source,
-    text: sanitizeSourceText(source.text)
-  }));
+  
+  return sources
+    .filter(source => source !== null && source !== undefined) // Remove null/undefined
+    .map(source => {
+      try {
+        return {
+          chunk_id: source.chunk_id ? String(source.chunk_id) : '',
+          doc_id: source.doc_id ? String(source.doc_id) : '',
+          original_file_name: source.original_file_name ? String(source.original_file_name) : undefined,
+          s3_url: source.s3_url ? String(source.s3_url) : undefined,
+          s3_key: source.s3_key ? String(source.s3_key) : undefined,
+          text: sanitizeSourceText(source.text),
+          score: typeof source.score === 'number' ? source.score : 0,
+          page_number: typeof source.page_number === 'number' ? source.page_number : undefined,
+          section_title: source.section_title ? String(source.section_title) : undefined,
+          clause_number: source.clause_number ? String(source.clause_number) : undefined,
+          source_context: source.source_context ? String(sanitizeSourceText(source.source_context)) : undefined
+        };
+      } catch (error) {
+        logger.warn('⚠️ Error sanitizing source, skipping:', error);
+        return null;
+      }
+    })
+    .filter(source => source !== null); // Remove failed sanitizations
 }
 
 /**
  * Sanitize documentMatches text as well
+ * EXPORTED for reuse in other services
  */
-function sanitizeDocumentMatches(matches: any[] | undefined): any[] | undefined {
+export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | undefined {
   if (!matches) return matches;
-  return matches.map(match => ({
-    ...match,
-    topSnippets: match.topSnippets?.map((snippet: any) => ({
-      ...snippet,
-      text: sanitizeSourceText(snippet.text)
-    }))
-  }));
+  
+  return matches
+    .filter(match => match !== null && match !== undefined)
+    .map(match => {
+      try {
+        return {
+          doc_id: match.doc_id ? String(match.doc_id) : undefined,
+          original_file_name: match.original_file_name ? String(match.original_file_name) : undefined,
+          s3_url: match.s3_url ? String(match.s3_url) : undefined,
+          s3_key: match.s3_key ? String(match.s3_key) : undefined,
+          bestScore: typeof match.bestScore === 'number' ? match.bestScore : 0,
+          totalMatches: typeof match.totalMatches === 'number' ? match.totalMatches : 0,
+          pageNumbers: Array.isArray(match.pageNumbers) 
+            ? match.pageNumbers.filter((p: any) => typeof p === 'number').map((p: number) => Number(p))
+            : [],
+          topSnippets: Array.isArray(match.topSnippets) 
+            ? match.topSnippets
+                .filter((snippet: any) => snippet !== null && snippet !== undefined)
+                .map((snippet: any) => ({
+                  chunk_id: snippet.chunk_id ? String(snippet.chunk_id) : '',
+                  text: sanitizeSourceText(snippet.text),
+                  score: typeof snippet.score === 'number' ? snippet.score : undefined,
+                  page_number: typeof snippet.page_number === 'number' ? snippet.page_number : undefined,
+                  section_title: snippet.section_title ? String(snippet.section_title) : undefined,
+                  clause_number: snippet.clause_number ? String(snippet.clause_number) : undefined
+                }))
+            : []
+        };
+      } catch (error) {
+        logger.warn('⚠️ Error sanitizing document match, skipping:', error);
+        return null;
+      }
+    })
+    .filter(match => match !== null);
 }
 
