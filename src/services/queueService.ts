@@ -311,48 +311,62 @@ export async function getJobStatus(jobId: string): Promise<{
     let estimatedCompletion: Date | undefined;
     
     if (state === 'active' && job.processedOn) {
-      const timeSinceProcessed = Date.now() - job.processedOn;
-      const STALL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
-      stalled = timeSinceProcessed > STALL_THRESHOLD_MS;
-      
-      // CRITICAL FIX: If job has been active for a long time, check if result exists in DB
-      // This handles cases where job completed but Redis state wasn't updated
-      if (stalled && timeSinceProcessed > 10 * 60 * 1000) { // 10 minutes
-        try {
-          // Try to get result from job.returnvalue (might be available even if state is wrong)
-          const staleResult = job.returnvalue as ChatJobResult | undefined;
-          if (staleResult && staleResult.success) {
-            logger.warn('⚠️ Stalled job has result - treating as completed (Redis state sync issue)', {
+      // If job has a result, it's completed - not stalled
+      if (result && result.success) {
+        stalled = false;
+      } else {
+        // Validate progress is a number
+        const progressValue = typeof progress === 'number' && !isNaN(progress) ? progress : 0;
+        
+        // Don't mark as stalled if progress is 100 - job is completed
+        if (progressValue < 100) {
+          const timeSinceProcessed = Date.now() - job.processedOn;
+          const STALL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+          stalled = timeSinceProcessed > STALL_THRESHOLD_MS;
+          
+          // CRITICAL FIX: If job has been active for a long time, check if result exists
+          // This handles cases where job completed but Redis state wasn't updated
+          if (stalled && timeSinceProcessed > 10 * 60 * 1000) { // 10 minutes
+            try {
+              // Try to get result from job.returnvalue (might be available even if state is wrong)
+              const staleResult = job.returnvalue as ChatJobResult | undefined;
+              if (staleResult && staleResult.success) {
+                logger.warn('⚠️ Stalled job has result - treating as completed (Redis state sync issue)', {
+                  jobId,
+                  timeSinceProcessed: Math.round(timeSinceProcessed / 1000),
+                  hasResult: !!staleResult
+                });
+                return {
+                  id: job.id!,
+                  state: 'completed',
+                  progress: 100,
+                  result: staleResult,
+                  error: undefined,
+                  createdAt: new Date(job.timestamp),
+                  processedAt: job.processedOn ? new Date(job.processedOn) : undefined,
+                  finishedAt: new Date(),
+                  delayed: false,
+                  stalled: false,
+                  waitTime: undefined,
+                  estimatedCompletion: undefined
+                };
+              }
+            } catch (checkError) {
+              logger.debug('Could not check stale result:', checkError);
+            }
+          }
+          
+          if (stalled) {
+            logger.warn('Job appears stalled:', {
               jobId,
               timeSinceProcessed: Math.round(timeSinceProcessed / 1000),
-              hasResult: !!staleResult
+              progress: progressValue
             });
-            return {
-              id: job.id!,
-              state: 'completed',
-              progress: 100,
-              result: staleResult,
-              error: undefined,
-              createdAt: new Date(job.timestamp),
-              processedAt: job.processedOn ? new Date(job.processedOn) : undefined,
-              finishedAt: new Date(),
-              delayed: false,
-              stalled: false,
-              waitTime: undefined,
-              estimatedCompletion: undefined
-            };
           }
-        } catch (checkError) {
-          logger.debug('Could not check stale result:', checkError);
+        } else {
+          // Progress is 100, job is completed - not stalled
+          stalled = false;
         }
-      }
-      
-      if (stalled) {
-        logger.warn('Job appears stalled:', {
-          jobId,
-          timeSinceProcessed: Math.round(timeSinceProcessed / 1000),
-          progress
-        });
       }
     }
     
