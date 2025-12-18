@@ -56,15 +56,32 @@ export async function generateSourceS3Url(
 
 /**
  * Sanitize source text to remove null bytes and control characters
- * PostgreSQL JSONB cannot contain null bytes (\u0000)
+ * PostgreSQL JSONB cannot contain null bytes (\u0000) and has strict UTF-8 requirements
  */
 export function sanitizeSourceText(text: string | undefined | null): string {
   if (!text) return '';
   
-  return text
-    .replace(/\u0000/g, '') // Remove null bytes
+  // First, remove null bytes and control characters
+  let sanitized = text
+    .replace(/\u0000/g, '') // Remove null bytes (PostgreSQL JSONB cannot handle these)
     .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '') // Remove other control characters
     .trim();
+  
+  // Remove any invalid UTF-8 sequences that might cause PostgreSQL issues
+  // Replace any character that's not valid UTF-8 with a space
+  try {
+    // Force UTF-8 encoding validation
+    sanitized = Buffer.from(sanitized, 'utf8').toString('utf8');
+  } catch (error) {
+    // If UTF-8 conversion fails, remove problematic characters
+    sanitized = sanitized.replace(/[^\x20-\x7E\u00A0-\uFFFF]/g, '');
+  }
+  
+  // Remove any remaining problematic characters that PostgreSQL JSONB might reject
+  // This includes certain Unicode control characters and private use area characters
+  sanitized = sanitized.replace(/[\uFFFE\uFFFF]/g, ''); // Remove non-characters
+  
+  return sanitized;
 }
 
 /**

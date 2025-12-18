@@ -703,11 +703,21 @@ export async function saveMessages(
 
     try {
       // Sanitize all data before creating entities
+      logger.debug('🔧 Starting message sanitization:', {
+        originalSourcesCount: response.sources?.length || 0,
+        originalDocumentMatchesCount: response.documentMatches?.length || 0
+      });
+      
       let sanitizedSearchOptions = sanitizeSearchOptions(effectiveSearchOptions);
       let sanitizedActiveDocuments = sanitizeActiveDocuments(session.attachedDocuments);
       let sanitizedSources = sanitizeSources(response.sources);
       let sanitizedDocumentMatches = sanitizeDocumentMatches(response.documentMatches);
       let sanitizedUsage = sanitizeUsage(response.usage);
+      
+      logger.debug('🔧 After initial sanitization:', {
+        sanitizedSourcesCount: sanitizedSources?.length || 0,
+        sanitizedDocumentMatchesCount: sanitizedDocumentMatches?.length || 0
+      });
       
       // Sanitize llmContextChunkIds - ensure it's a clean array of strings
       let sanitizedLlmContextChunkIds = Array.isArray(response.llmContextChunkIds)
@@ -724,6 +734,11 @@ export async function saveMessages(
       sanitizedDocumentMatches = sanitizeForJSON(sanitizedDocumentMatches);
       sanitizedUsage = sanitizeForJSON(sanitizedUsage);
       sanitizedLlmContextChunkIds = sanitizeForJSON(sanitizedLlmContextChunkIds);
+      
+      logger.debug('🔧 After deep sanitization:', {
+        finalSourcesCount: sanitizedSources?.length || 0,
+        finalDocumentMatchesCount: sanitizedDocumentMatches?.length || 0
+      });
 
       // Validate JSON serialization before database save (catch issues early)
       try {
@@ -768,33 +783,84 @@ export async function saveMessages(
         llmContextChunkIds: sanitizedLlmContextChunkIds
       };
       
-      // Final validation of metadata before creating entity
-      try {
-        JSON.stringify(aiMetadata);
-      } catch (metadataError: any) {
-        logger.error('❌ Metadata JSON serialization failed:', {
-          error: metadataError.message,
-          metadataKeys: Object.keys(aiMetadata),
-          hasUsage: !!aiMetadata.usage,
-          hasSearchOptions: !!aiMetadata.searchOptions,
-          documentMatchesCount: aiMetadata.documentMatches?.length,
-          llmContextChunkIdsCount: aiMetadata.llmContextChunkIds?.length
-        });
-        throw new Error(`Metadata serialization failed: ${metadataError.message}`);
-      }
+      // Final validation and forced JSON serialization/parsing to ensure clean JSONB
+      // This forces TypeORM to receive already-validated JSON that PostgreSQL will accept
+      let finalSources: any = null;
+      let finalMetadata: any = null;
+      let finalActiveDocuments: any = null;
       
+      try {
+        // Force stringify/parse cycle to ensure clean JSON
+        if (sanitizedSources) {
+          const sourcesJson = JSON.stringify(sanitizedSources);
+          finalSources = JSON.parse(sourcesJson);
+          logger.debug(`✅ Sources validated: ${finalSources.length} sources`);
+        }
+        
+        const metadataJson = JSON.stringify(aiMetadata);
+        finalMetadata = JSON.parse(metadataJson);
+        logger.debug('✅ Metadata validated');
+        
+        if (sanitizedActiveDocuments) {
+          const activeDocsJson = JSON.stringify(sanitizedActiveDocuments);
+          finalActiveDocuments = JSON.parse(activeDocsJson);
+          logger.debug(`✅ Active documents validated: ${finalActiveDocuments.length} documents`);
+        }
+      } catch (jsonError: any) {
+        logger.error('❌ Final JSON validation failed:', {
+          error: jsonError.message,
+          stack: jsonError.stack,
+          sourcesCount: sanitizedSources?.length,
+          documentMatchesCount: aiMetadata.documentMatches?.length,
+          hasMetadata: !!aiMetadata,
+          hasActiveDocuments: !!sanitizedActiveDocuments
+        });
+        throw new Error(`Final JSON validation failed: ${jsonError.message}`);
+      }
+
+    // Log final counts before save for debugging
+    logger.info('💾 Attempting to save AI message:', {
+      sourcesCount: finalSources?.length || 0,
+      documentMatchesCount: finalMetadata?.documentMatches?.length || 0,
+      hasMetadata: !!finalMetadata,
+      hasActiveDocuments: !!finalActiveDocuments,
+      contentLength: (response.text || '').length
+    });
+
     const aiMsg = messageRepo.create({
       session,
       user: { id: userId } as any,
       type: 'assistant',
         content: response.text || '',
-        sources: sanitizedSources,
-      metadata: aiMetadata,
-        activeDocuments: sanitizedActiveDocuments
+        sources: finalSources,
+      metadata: finalMetadata,
+        activeDocuments: finalActiveDocuments
       });
       
+    // Try to save with detailed error logging
+    try {
     await messageRepo.save(aiMsg);
       logger.debug('✅ AI message saved successfully');
+    } catch (saveError: any) {
+      // Enhanced error logging to identify which field is causing the issue
+      logger.error('❌ Failed to save AI message - detailed diagnostics:', {
+        error: saveError.message,
+        errorName: saveError.name,
+        sourcesCount: finalSources?.length || 0,
+        sourcesSample: finalSources?.slice(0, 2).map((s: any) => ({
+          chunk_id: s?.chunk_id?.substring(0, 50),
+          doc_id: s?.doc_id?.substring(0, 50),
+          textLength: s?.text?.length || 0,
+          hasNullBytes: s?.text?.includes('\u0000'),
+          hasInvalidChars: /[\uFFFE\uFFFF]/.test(s?.text || '')
+        })),
+        documentMatchesCount: finalMetadata?.documentMatches?.length || 0,
+        metadataKeys: Object.keys(finalMetadata || {}),
+        hasActiveDocuments: !!finalActiveDocuments,
+        activeDocumentsCount: finalActiveDocuments?.length || 0
+      });
+      throw saveError;
+    }
 
       // Update session
     session.messageCount += 2;
@@ -1043,18 +1109,35 @@ export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
     .map(source => {
       try {
         // Ensure all values are properly typed and sanitized
+        // CRITICAL: Sanitize all string fields to remove any characters PostgreSQL JSONB might reject
         const cleaned = {
-          chunk_id: source.chunk_id ? String(source.chunk_id) : '',
-          doc_id: source.doc_id ? String(source.doc_id) : '',
-          original_file_name: source.original_file_name ? String(source.original_file_name) : undefined,
-          s3_url: source.s3_url ? String(source.s3_url) : undefined,
-          s3_key: source.s3_key ? String(source.s3_key) : undefined,
+          chunk_id: source.chunk_id ? sanitizeSourceText(String(source.chunk_id)) : '',
+          doc_id: source.doc_id ? sanitizeSourceText(String(source.doc_id)) : '',
+          original_file_name: source.original_file_name 
+            ? sanitizeSourceText(String(source.original_file_name)) 
+            : undefined,
+          s3_url: source.s3_url 
+            ? sanitizeSourceText(String(source.s3_url)) 
+            : undefined,
+          s3_key: source.s3_key 
+            ? sanitizeSourceText(String(source.s3_key)) 
+            : undefined,
           text: sanitizeSourceText(source.text),
-          score: typeof source.score === 'number' ? source.score : 0,
-          page_number: typeof source.page_number === 'number' ? source.page_number : undefined,
-          section_title: source.section_title ? String(source.section_title) : undefined,
-          clause_number: source.clause_number ? String(source.clause_number) : undefined,
-          source_context: source.source_context ? String(sanitizeSourceText(source.source_context)) : undefined
+          score: typeof source.score === 'number' && !isNaN(source.score) 
+            ? Number(source.score) 
+            : 0,
+          page_number: typeof source.page_number === 'number' && !isNaN(source.page_number) 
+            ? Math.floor(Number(source.page_number)) 
+            : undefined,
+          section_title: source.section_title 
+            ? sanitizeSourceText(String(source.section_title)) 
+            : undefined,
+          clause_number: source.clause_number 
+            ? sanitizeSourceText(String(source.clause_number)) 
+            : undefined,
+          source_context: source.source_context 
+            ? sanitizeSourceText(String(source.source_context)) 
+            : undefined
         };
         
         // Remove undefined values to reduce JSON size

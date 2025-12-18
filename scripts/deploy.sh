@@ -376,13 +376,14 @@ deploy_with_pm2() {
         log_info "Waiting for graceful shutdown..."
         sleep 5
         
-        # Force kill if still running
-        pm2 kill 2>/dev/null || true
+        # Delete processes to ensure clean restart (forces PM2 to reload code)
+        log_info "Deleting PM2 processes to force code reload..."
+        pm2 delete ecosystem.config.js 2>/dev/null || true
         sleep 2
     fi
     
-    # Start with PM2
-    log_info "Starting application with PM2..."
+    # Start with PM2 (fresh start ensures new code is loaded)
+    log_info "Starting application with PM2 (fresh start)..."
     if pm2 start ecosystem.config.js; then
         log_success "PM2 processes started"
     else
