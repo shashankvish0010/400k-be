@@ -13,6 +13,12 @@ const MONITORING_INTERVAL_MS = 5 * 60 * 1000; // Check every 5 minutes
 const WARNING_THRESHOLD_PERCENT = 80; // Warn at 80% memory usage
 const CRITICAL_THRESHOLD_PERCENT = 90; // Critical at 90% memory usage
 
+// For RedisLabs/BigRedis: maxmemory is 0 but there's a hidden bigredis-max-ram limit
+// Allow override via environment variable, or infer from peak memory
+const REDIS_MAX_MEMORY_OVERRIDE = process.env.REDIS_MAX_MEMORY_BYTES 
+  ? parseInt(process.env.REDIS_MAX_MEMORY_BYTES, 10) 
+  : null;
+
 interface RedisMemoryInfo {
   usedMemory: number;
   usedMemoryHuman: string;
@@ -26,6 +32,7 @@ interface RedisMemoryInfo {
   usagePercentRss: number; // Usage based on RSS (more accurate for OOM)
   status: 'healthy' | 'warning' | 'critical';
   memFragmentationRatio?: number; // Memory fragmentation ratio
+  limitInferred?: boolean; // True if maxMemory was inferred (RedisLabs/BigRedis case)
 }
 
 /**
@@ -57,8 +64,22 @@ export async function getRedisMemoryInfo(): Promise<RedisMemoryInfo | null> {
     const usedMemoryRssHuman = usedMemoryRssHumanMatch ? usedMemoryRssHumanMatch[1].trim() : 'unknown';
     const usedMemoryPeak = usedMemoryPeakMatch ? parseInt(usedMemoryPeakMatch[1], 10) : 0;
     const usedMemoryPeakHuman = usedMemoryPeakHumanMatch ? usedMemoryPeakHumanMatch[1].trim() : 'unknown';
-    const maxMemory = maxMemoryMatch ? parseInt(maxMemoryMatch[1], 10) : 0;
+    let maxMemory = maxMemoryMatch ? parseInt(maxMemoryMatch[1], 10) : 0;
     const memFragmentationRatio = memFragmentationRatioMatch ? parseFloat(memFragmentationRatioMatch[1]) : undefined;
+    
+    // Handle RedisLabs/BigRedis case: maxmemory is 0 but there's a hidden bigredis-max-ram limit
+    // Use REDIS_MAX_MEMORY_BYTES environment variable directly when maxmemory is 0
+    let limitInferred = false;
+    if (maxMemory === 0) {
+      if (REDIS_MAX_MEMORY_OVERRIDE && REDIS_MAX_MEMORY_OVERRIDE > 0) {
+        limitInferred = true;
+        maxMemory = REDIS_MAX_MEMORY_OVERRIDE;
+        logger.debug(`Using REDIS_MAX_MEMORY_BYTES=${formatBytes(maxMemory)} for RedisLabs/BigRedis limit`);
+      } else {
+        // If REDIS_MAX_MEMORY_BYTES is not set, log a warning and use 0 (unlimited)
+        logger.warn('⚠️ Redis maxmemory is 0 (RedisLabs/BigRedis detected) but REDIS_MAX_MEMORY_BYTES is not set. Memory percentage calculation will be 0%. Please set REDIS_MAX_MEMORY_BYTES in your .env file.');
+      }
+    }
     
     // Calculate usage percentage - use RSS for more accurate OOM prediction
     // Redis OOM errors are based on RSS memory, not just used_memory
@@ -83,11 +104,12 @@ export async function getRedisMemoryInfo(): Promise<RedisMemoryInfo | null> {
       usedMemoryPeak,
       usedMemoryPeakHuman,
       maxMemory,
-      maxMemoryHuman: maxMemory > 0 ? formatBytes(maxMemory) : 'unlimited',
+      maxMemoryHuman: maxMemory > 0 ? formatBytes(maxMemory) + (limitInferred ? ' (inferred)' : '') : 'unlimited',
       usagePercent: Math.round(usagePercent * 100) / 100,
       usagePercentRss: Math.round(usagePercentRss * 100) / 100,
       status,
-      memFragmentationRatio
+      memFragmentationRatio,
+      limitInferred
     };
   } catch (error: any) {
     logger.warn('⚠️ Failed to get Redis memory info:', error?.message || String(error));
