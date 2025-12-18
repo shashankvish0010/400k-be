@@ -92,7 +92,7 @@ function getWorkerOptions() {
     keepAlive: 30000, // 30 seconds
     // Reduce connection overhead (increased timeouts for remote Redis with network latency)
     connectTimeout: 15000, // 15 seconds (increased for remote Redis)
-    commandTimeout: 10000, // 10 seconds (increased for network latency - was 5s causing timeouts)
+    commandTimeout: 30000, // 10 seconds (increased for network latency - was 5s causing timeouts)
     // Retry configuration with exponential backoff
     retryStrategy: (times: number) => {
       if (times > 5) {
