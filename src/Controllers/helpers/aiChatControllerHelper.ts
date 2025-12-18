@@ -703,18 +703,27 @@ export async function saveMessages(
 
     try {
       // Sanitize all data before creating entities
-      const sanitizedSearchOptions = sanitizeSearchOptions(effectiveSearchOptions);
-      const sanitizedActiveDocuments = sanitizeActiveDocuments(session.attachedDocuments);
-      const sanitizedSources = sanitizeSources(response.sources);
-      const sanitizedDocumentMatches = sanitizeDocumentMatches(response.documentMatches);
-      const sanitizedUsage = sanitizeUsage(response.usage);
+      let sanitizedSearchOptions = sanitizeSearchOptions(effectiveSearchOptions);
+      let sanitizedActiveDocuments = sanitizeActiveDocuments(session.attachedDocuments);
+      let sanitizedSources = sanitizeSources(response.sources);
+      let sanitizedDocumentMatches = sanitizeDocumentMatches(response.documentMatches);
+      let sanitizedUsage = sanitizeUsage(response.usage);
       
       // Sanitize llmContextChunkIds - ensure it's a clean array of strings
-      const sanitizedLlmContextChunkIds = Array.isArray(response.llmContextChunkIds)
+      let sanitizedLlmContextChunkIds = Array.isArray(response.llmContextChunkIds)
         ? response.llmContextChunkIds
             .filter(id => id !== null && id !== undefined)
             .map(id => String(id))
         : undefined;
+
+      // Apply deep sanitization as final pass to catch any edge cases
+      // This ensures circular references, functions, and other non-serializable data are removed
+      sanitizedSearchOptions = sanitizeForJSON(sanitizedSearchOptions);
+      sanitizedActiveDocuments = sanitizeForJSON(sanitizedActiveDocuments);
+      sanitizedSources = sanitizeForJSON(sanitizedSources);
+      sanitizedDocumentMatches = sanitizeForJSON(sanitizedDocumentMatches);
+      sanitizedUsage = sanitizeForJSON(sanitizedUsage);
+      sanitizedLlmContextChunkIds = sanitizeForJSON(sanitizedLlmContextChunkIds);
 
       // Validate JSON serialization before database save (catch issues early)
       try {
@@ -750,19 +759,37 @@ export async function saveMessages(
       logger.debug('✅ User message saved successfully');
 
       // Create and save AI message
+      // Build metadata object separately to catch any serialization issues
+      const aiMetadata = {
+        model: response.model || 'unknown',
+        usage: sanitizedUsage,
+        searchOptions: sanitizedSearchOptions,
+        documentMatches: sanitizedDocumentMatches,
+        llmContextChunkIds: sanitizedLlmContextChunkIds
+      };
+      
+      // Final validation of metadata before creating entity
+      try {
+        JSON.stringify(aiMetadata);
+      } catch (metadataError: any) {
+        logger.error('❌ Metadata JSON serialization failed:', {
+          error: metadataError.message,
+          metadataKeys: Object.keys(aiMetadata),
+          hasUsage: !!aiMetadata.usage,
+          hasSearchOptions: !!aiMetadata.searchOptions,
+          documentMatchesCount: aiMetadata.documentMatches?.length,
+          llmContextChunkIdsCount: aiMetadata.llmContextChunkIds?.length
+        });
+        throw new Error(`Metadata serialization failed: ${metadataError.message}`);
+      }
+      
     const aiMsg = messageRepo.create({
       session,
       user: { id: userId } as any,
       type: 'assistant',
         content: response.text || '',
         sources: sanitizedSources,
-      metadata: {
-          model: response.model || 'unknown',
-          usage: sanitizedUsage,
-          searchOptions: sanitizedSearchOptions,
-          documentMatches: sanitizedDocumentMatches,
-          llmContextChunkIds: sanitizedLlmContextChunkIds
-        },
+      metadata: aiMetadata,
         activeDocuments: sanitizedActiveDocuments
       });
       
@@ -942,16 +969,18 @@ export function sanitizeSearchOptions(options: any): any {
       }
     });
 
-    return sanitized;
+    // Apply deep sanitization as final pass to catch any edge cases
+    return sanitizeForJSON(sanitized);
   } catch (error) {
     logger.error('❌ Error sanitizing search options:', error);
     // Return minimal safe structure
-    return {
+    const fallback = {
       tenantId: options.tenantId,
       docId: options.docId,
       maxResults: options.maxResults,
       searchType: options.searchType
     };
+    return sanitizeForJSON(fallback);
   }
 }
 
@@ -976,7 +1005,7 @@ export function sanitizeUsage(usage: any): any {
 export function sanitizeActiveDocuments(docs: any[] | undefined): any[] | undefined {
   if (!docs || !Array.isArray(docs)) return [];
   
-  return docs
+  const sanitized = docs
     .filter(doc => doc && doc.docId && doc.docName && doc.s3Key) // Remove invalid entries
     .map(doc => ({
       docId: String(doc.docId),
@@ -986,6 +1015,9 @@ export function sanitizeActiveDocuments(docs: any[] | undefined): any[] | undefi
         ? doc.uploadedAt.toISOString() 
         : (typeof doc.uploadedAt === 'string' ? doc.uploadedAt : new Date().toISOString())
     }));
+  
+  // Apply deep sanitization as final pass to catch any edge cases
+  return sanitizeForJSON(sanitized) as any[] | undefined;
 }
 
 /**
@@ -995,11 +1027,23 @@ export function sanitizeActiveDocuments(docs: any[] | undefined): any[] | undefi
 export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
   if (!sources) return sources;
   
-  return sources
+  // Limit sources to prevent PostgreSQL JSONB size issues (max 1000 sources)
+  // PostgreSQL JSONB has practical limits, and 1000+ sources can cause issues
+  const MAX_SOURCES = 1500;
+  const sourcesToProcess = sources.length > MAX_SOURCES 
+    ? sources.slice(0, MAX_SOURCES) 
+    : sources;
+  
+  if (sources.length > MAX_SOURCES) {
+    logger.warn(`⚠️ Limiting sources from ${sources.length} to ${MAX_SOURCES} to prevent JSONB size issues`);
+  }
+  
+  const sanitized = sourcesToProcess
     .filter(source => source !== null && source !== undefined) // Remove null/undefined
     .map(source => {
       try {
-        return {
+        // Ensure all values are properly typed and sanitized
+        const cleaned = {
           chunk_id: source.chunk_id ? String(source.chunk_id) : '',
           doc_id: source.doc_id ? String(source.doc_id) : '',
           original_file_name: source.original_file_name ? String(source.original_file_name) : undefined,
@@ -1012,12 +1056,24 @@ export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
           clause_number: source.clause_number ? String(source.clause_number) : undefined,
           source_context: source.source_context ? String(sanitizeSourceText(source.source_context)) : undefined
         };
+        
+        // Remove undefined values to reduce JSON size
+        Object.keys(cleaned).forEach(key => {
+          if (cleaned[key as keyof typeof cleaned] === undefined) {
+            delete cleaned[key as keyof typeof cleaned];
+          }
+        });
+        
+        return cleaned;
       } catch (error) {
         logger.warn('⚠️ Error sanitizing source, skipping:', error);
         return null;
       }
     })
     .filter(source => source !== null); // Remove failed sanitizations
+  
+  // Apply deep sanitization as final pass to catch any edge cases
+  return sanitizeForJSON(sanitized) as any[] | undefined;
 }
 
 /**
@@ -1027,11 +1083,46 @@ export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
 export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | undefined {
   if (!matches) return matches;
   
-  return matches
+  // Limit documentMatches to prevent PostgreSQL JSONB size issues (max 500 matches)
+  const MAX_DOCUMENT_MATCHES = 750;
+  const matchesToProcess = matches.length > MAX_DOCUMENT_MATCHES 
+    ? matches.slice(0, MAX_DOCUMENT_MATCHES) 
+    : matches;
+  
+  if (matches.length > MAX_DOCUMENT_MATCHES) {
+    logger.warn(`⚠️ Limiting documentMatches from ${matches.length} to ${MAX_DOCUMENT_MATCHES} to prevent JSONB size issues`);
+  }
+  
+  const filtered = matchesToProcess
     .filter(match => match !== null && match !== undefined)
     .map(match => {
       try {
-        return {
+        // Limit topSnippets per match to prevent excessive nesting (max 10 snippets per match)
+        const MAX_SNIPPETS_PER_MATCH = 10;
+        const topSnippets = Array.isArray(match.topSnippets) 
+          ? match.topSnippets
+              .slice(0, MAX_SNIPPETS_PER_MATCH) // Limit snippets per match
+              .filter((snippet: any) => snippet !== null && snippet !== undefined)
+              .map((snippet: any) => {
+                const sanitized = {
+                  chunk_id: snippet.chunk_id ? String(snippet.chunk_id) : '',
+                  text: sanitizeSourceText(snippet.text),
+                  score: typeof snippet.score === 'number' ? snippet.score : undefined,
+                  page_number: typeof snippet.page_number === 'number' ? snippet.page_number : undefined,
+                  section_title: snippet.section_title ? String(snippet.section_title) : undefined,
+                  clause_number: snippet.clause_number ? String(snippet.clause_number) : undefined
+                };
+                // Remove undefined values
+                Object.keys(sanitized).forEach(key => {
+                  if (sanitized[key as keyof typeof sanitized] === undefined) {
+                    delete sanitized[key as keyof typeof sanitized];
+                  }
+                });
+                return sanitized;
+              })
+          : [];
+        
+        const sanitized = {
           doc_id: match.doc_id ? String(match.doc_id) : undefined,
           original_file_name: match.original_file_name ? String(match.original_file_name) : undefined,
           s3_url: match.s3_url ? String(match.s3_url) : undefined,
@@ -1041,24 +1132,25 @@ export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | und
           pageNumbers: Array.isArray(match.pageNumbers) 
             ? match.pageNumbers.filter((p: any) => typeof p === 'number').map((p: number) => Number(p))
             : [],
-          topSnippets: Array.isArray(match.topSnippets) 
-            ? match.topSnippets
-                .filter((snippet: any) => snippet !== null && snippet !== undefined)
-                .map((snippet: any) => ({
-                  chunk_id: snippet.chunk_id ? String(snippet.chunk_id) : '',
-                  text: sanitizeSourceText(snippet.text),
-                  score: typeof snippet.score === 'number' ? snippet.score : undefined,
-                  page_number: typeof snippet.page_number === 'number' ? snippet.page_number : undefined,
-                  section_title: snippet.section_title ? String(snippet.section_title) : undefined,
-                  clause_number: snippet.clause_number ? String(snippet.clause_number) : undefined
-                }))
-            : []
+          topSnippets
         };
+        
+        // Remove undefined values to reduce JSON size
+        Object.keys(sanitized).forEach(key => {
+          if (sanitized[key as keyof typeof sanitized] === undefined) {
+            delete sanitized[key as keyof typeof sanitized];
+          }
+        });
+        
+        return sanitized;
       } catch (error) {
         logger.warn('⚠️ Error sanitizing document match, skipping:', error);
         return null;
       }
     })
     .filter(match => match !== null);
+  
+  // Apply deep sanitization as final pass to catch any edge cases
+  return sanitizeForJSON(filtered) as any[] | undefined;
 }
 
