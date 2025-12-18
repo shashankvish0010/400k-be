@@ -188,6 +188,9 @@ export interface ChatJobResult {
   };
 }
 
+// Module-level lock to prevent concurrent cleanup calls
+const cleanupLock = { isRunning: false };
+
 /**
  * Handle Redis OOM errors gracefully
  * Wraps BullMQ operations to catch OOM errors and provide fallback behavior
@@ -196,7 +199,8 @@ function handleRedisOOMError(error: any, operation: string): void {
   const errorMessage = error?.message || String(error) || '';
   const isOOMError = errorMessage.includes('OOM') || 
                      errorMessage.includes('bigredis-max-ram') ||
-                     errorMessage.includes('command not allowed when used RAM');
+                     errorMessage.includes('command not allowed when used RAM') ||
+                     errorMessage.includes('maxmemory');
   
   if (isOOMError) {
     logger.error(`❌ Redis OOM error during ${operation}:`, {
@@ -205,10 +209,19 @@ function handleRedisOOMError(error: any, operation: string): void {
       suggestion: 'Redis memory limit reached. Consider: 1) Upgrading Redis plan, 2) Running cleanup, 3) Reducing job retention'
     });
     
-    // Trigger aggressive cleanup in background (don't await)
-    cleanupOldJobs().catch(err => {
-      logger.error('❌ Failed to trigger cleanup after OOM error:', err);
-    });
+    // Only trigger cleanup if we're not already in cleanup (prevent infinite loop)
+    // The cleanupLock check in cleanupOldJobs will prevent recursive calls
+    if (operation !== 'cleanupOldJobs') {
+      // Trigger cleanup in background (don't await - non-blocking)
+      // The cleanup function itself will prevent concurrent calls
+      cleanupOldJobs().catch(err => {
+        // Don't log error if it's another OOM (would create spam)
+        const errMsg = err?.message || String(err) || '';
+        if (!errMsg.includes('OOM') && !errMsg.includes('maxmemory')) {
+          logger.debug('Cleanup triggered after OOM failed (non-OOM error):', errMsg.substring(0, 100));
+        }
+      });
+    }
   }
 }
 
@@ -413,35 +426,94 @@ export async function getJobStatus(jobId: string): Promise<{
 /**
  * Clean up old jobs (aggressive cleanup for 1GB Redis)
  * Removes old completed/failed jobs to prevent OOM
+ * Handles OOM gracefully by trying smaller batches
  */
 export async function cleanupOldJobs(): Promise<{
   completedRemoved: number;
   failedRemoved: number;
   totalRemoved: number;
 }> {
+  // Prevent concurrent cleanup calls (thread-safe check)
+  if (cleanupLock.isRunning) {
+    logger.debug('⚠️ Cleanup already in progress, skipping duplicate call');
+    return { completedRemoved: 0, failedRemoved: 0, totalRemoved: 0 };
+  }
+  
+  cleanupLock.isRunning = true;
   let completedRemoved = 0;
   let failedRemoved = 0;
   
   try {
-    // Aggressive cleanup: Remove jobs older than 6 hours (completed) and 24 hours (failed)
-    // This is more aggressive than default to prevent OOM on 1GB Redis
-    const completedCleanup1 = await getChatQueue().clean(6 * 3600 * 1000, 500, 'completed');
-    const completedCleanup2 = await getPriorityChatQueue().clean(6 * 3600 * 1000, 500, 'completed');
-    const failedCleanup1 = await getChatQueue().clean(24 * 3600 * 1000, 100, 'failed');
-    const failedCleanup2 = await getPriorityChatQueue().clean(24 * 3600 * 1000, 100, 'failed');
-    
-    completedRemoved = (completedCleanup1?.length || 0) + (completedCleanup2?.length || 0);
-    failedRemoved = (failedCleanup1?.length || 0) + (failedCleanup2?.length || 0);
-    
-    logger.info('✅ Cleaned up old queue jobs:', {
-      completedRemoved,
-      failedRemoved,
-      totalRemoved: completedRemoved + failedRemoved
-    });
-  } catch (error: any) {
-    // Handle OOM errors during cleanup (ironic but possible)
-    handleRedisOOMError(error, 'cleanupOldJobs');
-    logger.error('❌ Failed to cleanup old jobs:', error);
+    // Try normal aggressive cleanup first
+    try {
+      const completedCleanup1 = await getChatQueue().clean(6 * 3600 * 1000, 500, 'completed');
+      const completedCleanup2 = await getPriorityChatQueue().clean(6 * 3600 * 1000, 500, 'completed');
+      const failedCleanup1 = await getChatQueue().clean(24 * 3600 * 1000, 100, 'failed');
+      const failedCleanup2 = await getPriorityChatQueue().clean(24 * 3600 * 1000, 100, 'failed');
+      
+      completedRemoved = (completedCleanup1?.length || 0) + (completedCleanup2?.length || 0);
+      failedRemoved = (failedCleanup1?.length || 0) + (failedCleanup2?.length || 0);
+      
+      if (completedRemoved + failedRemoved > 0) {
+        logger.info('✅ Cleaned up old queue jobs:', {
+          completedRemoved,
+          failedRemoved,
+          totalRemoved: completedRemoved + failedRemoved
+        });
+      }
+    } catch (error: any) {
+      const errorMessage = error?.message || String(error) || '';
+      const isOOMError = errorMessage.includes('OOM') || 
+                         errorMessage.includes('maxmemory') ||
+                         errorMessage.includes('command not allowed');
+      
+      if (isOOMError) {
+        // Redis is completely full - try ULTRA aggressive cleanup with smaller batches
+        logger.warn('⚠️ Redis OOM during cleanup - trying ultra-aggressive cleanup with smaller batches');
+        
+        try {
+          // Ultra-aggressive: Remove jobs older than 1 hour (completed) and 6 hours (failed)
+          // Use smaller batch sizes to avoid OOM during cleanup itself
+          const completedCleanup1 = await getChatQueue().clean(1 * 3600 * 1000, 100, 'completed');
+          const completedCleanup2 = await getPriorityChatQueue().clean(1 * 3600 * 1000, 100, 'completed');
+          const failedCleanup1 = await getChatQueue().clean(6 * 3600 * 1000, 50, 'failed');
+          const failedCleanup2 = await getPriorityChatQueue().clean(6 * 3600 * 1000, 50, 'failed');
+          
+          completedRemoved = (completedCleanup1?.length || 0) + (completedCleanup2?.length || 0);
+          failedRemoved = (failedCleanup1?.length || 0) + (failedCleanup2?.length || 0);
+          
+          if (completedRemoved + failedRemoved > 0) {
+            logger.warn('⚠️ Ultra-aggressive cleanup completed (Redis was OOM):', {
+              completedRemoved,
+              failedRemoved,
+              totalRemoved: completedRemoved + failedRemoved,
+              note: 'Consider upgrading Redis plan or reducing job retention further'
+            });
+          }
+        } catch (retryError: any) {
+          // Even ultra-aggressive cleanup failed - Redis is completely locked
+          const retryErrorMsg = retryError?.message || String(retryError) || '';
+          logger.error('❌ CRITICAL: Even ultra-aggressive cleanup failed - Redis is completely OOM:', {
+            error: retryErrorMsg,
+            recommendation: 'Immediate action required: 1) Upgrade Redis plan, 2) Manually clear Redis, 3) Reduce job retention to 1 hour'
+          });
+          
+          // Return zero - cleanup couldn't run, but don't throw (graceful degradation)
+          return { completedRemoved: 0, failedRemoved: 0, totalRemoved: 0 };
+        }
+      } else {
+        // Non-OOM error - log but don't throw (graceful degradation)
+        logger.error('❌ Failed to cleanup old jobs (non-OOM error):', {
+          error: errorMessage,
+          errorType: error?.name || 'Unknown'
+        });
+        // Return zero instead of throwing
+        return { completedRemoved: 0, failedRemoved: 0, totalRemoved: 0 };
+      }
+    }
+  } finally {
+    // Always clear the lock, even if there's an error
+    cleanupLock.isRunning = false;
   }
   
   return {

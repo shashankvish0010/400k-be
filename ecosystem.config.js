@@ -13,7 +13,10 @@ module.exports = {
       instances: 1,
       exec_mode: 'fork',
       env: {
-        NODE_ENV: 'production'
+        NODE_ENV: 'production',
+        // Increase Node.js heap size to prevent system OOM (8GB RAM server)
+        // Default is ~1.4GB, setting to 3GB gives more headroom for large JSON operations
+        NODE_OPTIONS: '--max-old-space-size=3072'
       },
       env_development: {
         NODE_ENV: 'development'
@@ -43,7 +46,10 @@ module.exports = {
       instances: 1,
       exec_mode: 'fork',
       env: {
-        NODE_ENV: 'production'
+        NODE_ENV: 'production',
+        // Increase Node.js heap size for workers (they process large JSON payloads)
+        // Workers handle sanitization of 500+ sources, so need more memory
+        NODE_OPTIONS: '--max-old-space-size=2048'
       },
       env_development: {
         NODE_ENV: 'development'

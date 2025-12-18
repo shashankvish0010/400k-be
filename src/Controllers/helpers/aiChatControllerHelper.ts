@@ -741,12 +741,19 @@ export async function saveMessages(
       });
 
       // Validate JSON serialization before database save (catch issues early)
+      // OPTIMIZATION: Combine into single stringify to reduce memory usage
+      // Instead of 5 separate stringify calls (creates 5 copies), do one combined check
       try {
-        JSON.stringify({ searchOptions: sanitizedSearchOptions });
-        JSON.stringify(sanitizedActiveDocuments);
-        JSON.stringify(sanitizedSources);
-        JSON.stringify(sanitizedDocumentMatches);
-        JSON.stringify({ usage: sanitizedUsage, llmContextChunkIds: sanitizedLlmContextChunkIds });
+        // Single combined validation to reduce memory footprint
+        const validationPayload = {
+          searchOptions: sanitizedSearchOptions,
+          activeDocuments: sanitizedActiveDocuments,
+          sources: sanitizedSources,
+          documentMatches: sanitizedDocumentMatches,
+          usage: sanitizedUsage,
+          llmContextChunkIds: sanitizedLlmContextChunkIds
+        };
+        JSON.stringify(validationPayload);
       } catch (jsonError: any) {
         logger.error('❌ JSON serialization test failed before database save:', {
           error: jsonError.message,
@@ -1093,9 +1100,11 @@ export function sanitizeActiveDocuments(docs: any[] | undefined): any[] | undefi
 export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
   if (!sources) return sources;
   
-  // Limit sources to prevent PostgreSQL JSONB size issues (max 1000 sources)
-  // PostgreSQL JSONB has practical limits, and 1000+ sources can cause issues
-  const MAX_SOURCES = 1500;
+  // Limit sources to prevent PostgreSQL JSONB size issues AND Node.js heap issues
+  // Reduced from 1500 to 500 to prevent system OOM on 8GB RAM server
+  // Each source can be 1-5KB, so 500 sources = ~2.5MB just for sources array
+  // With sanitization copies, this can easily become 10-15MB per request
+  const MAX_SOURCES = 500;
   const sourcesToProcess = sources.length > MAX_SOURCES 
     ? sources.slice(0, MAX_SOURCES) 
     : sources;
@@ -1166,8 +1175,11 @@ export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
 export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | undefined {
   if (!matches) return matches;
   
-  // Limit documentMatches to prevent PostgreSQL JSONB size issues (max 500 matches)
-  const MAX_DOCUMENT_MATCHES = 750;
+  // Limit documentMatches to prevent PostgreSQL JSONB size issues AND Node.js heap issues
+  // Reduced from 750 to 200 to prevent system OOM on 8GB RAM server
+  // Each match with snippets can be 2-10KB, so 200 matches = ~2MB
+  // With sanitization copies, this can easily become 8-10MB per request
+  const MAX_DOCUMENT_MATCHES = 200;
   const matchesToProcess = matches.length > MAX_DOCUMENT_MATCHES 
     ? matches.slice(0, MAX_DOCUMENT_MATCHES) 
     : matches;
@@ -1180,8 +1192,9 @@ export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | und
     .filter(match => match !== null && match !== undefined)
     .map(match => {
       try {
-        // Limit topSnippets per match to prevent excessive nesting (max 10 snippets per match)
-        const MAX_SNIPPETS_PER_MATCH = 10;
+        // Limit topSnippets per match to prevent excessive nesting AND memory usage
+        // Reduced from 10 to 5 to prevent system OOM on 8GB RAM server
+        const MAX_SNIPPETS_PER_MATCH = 5;
         const topSnippets = Array.isArray(match.topSnippets) 
           ? match.topSnippets
               .slice(0, MAX_SNIPPETS_PER_MATCH) // Limit snippets per match
