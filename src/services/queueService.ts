@@ -91,12 +91,13 @@ const getQueueOptions = (): QueueOptions => {
         type: 'exponential',
         delay: 2000
       },
+      // Aggressive cleanup for 1GB Redis: Reduce retention to prevent OOM
       removeOnComplete: {
-        age: 24 * 3600, // Keep completed jobs for 24 hours
-        count: 1000 // Keep last 1000 completed jobs
+        age: 6 * 3600, // Keep completed jobs for 6 hours (reduced from 24h)
+        count: 500 // Keep last 500 completed jobs (reduced from 1000)
       },
       removeOnFail: {
-        age: 7 * 24 * 3600 // Keep failed jobs for 7 days
+        age: 24 * 3600 // Keep failed jobs for 24 hours (reduced from 7 days)
       }
     }
     // Note: lockDuration, lockRenewTime, stalledInterval, maxStalledCount
@@ -188,6 +189,30 @@ export interface ChatJobResult {
 }
 
 /**
+ * Handle Redis OOM errors gracefully
+ * Wraps BullMQ operations to catch OOM errors and provide fallback behavior
+ */
+function handleRedisOOMError(error: any, operation: string): void {
+  const errorMessage = error?.message || String(error) || '';
+  const isOOMError = errorMessage.includes('OOM') || 
+                     errorMessage.includes('bigredis-max-ram') ||
+                     errorMessage.includes('command not allowed when used RAM');
+  
+  if (isOOMError) {
+    logger.error(`❌ Redis OOM error during ${operation}:`, {
+      error: errorMessage,
+      operation,
+      suggestion: 'Redis memory limit reached. Consider: 1) Upgrading Redis plan, 2) Running cleanup, 3) Reducing job retention'
+    });
+    
+    // Trigger aggressive cleanup in background (don't await)
+    cleanupOldJobs().catch(err => {
+      logger.error('❌ Failed to trigger cleanup after OOM error:', err);
+    });
+  }
+}
+
+/**
  * Enqueue a chat message for processing
  * 
  * Job ID format: sessionId-messageIndex
@@ -208,29 +233,35 @@ export async function enqueueChatMessage(
     : String(data.messageIndex);
   const jobId = `${data.sessionId}-${messageIndexStr}`;
   
-  const job = await queue.add(
-    'process-chat',
-    data,
-    {
-      jobId, // Use sessionId-messageIndex as unique job ID
-      priority: priority ? 10 : 1,
-      // Remove duplicate jobs if same jobId already exists (prevent duplicates)
-      removeOnComplete: {
-        age: 24 * 3600,
-        count: 1000
+  try {
+    const job = await queue.add(
+      'process-chat',
+      data,
+      {
+        jobId, // Use sessionId-messageIndex as unique job ID
+        priority: priority ? 10 : 1,
+        // Aggressive cleanup for 1GB Redis
+        removeOnComplete: {
+          age: 6 * 3600, // 6 hours (reduced from 24h)
+          count: 500 // 500 jobs (reduced from 1000)
+        }
       }
-    }
-  );
-  
-  logger.info('📥 Chat message enqueued:', {
-    jobId: job.id,
-    sessionId: data.sessionId,
-    messageIndex: data.messageIndex,
-    priority,
-    queue: priority ? 'priority' : 'standard'
-  });
-  
-  return job;
+    );
+    
+    logger.info('📥 Chat message enqueued:', {
+      jobId: job.id,
+      sessionId: data.sessionId,
+      messageIndex: data.messageIndex,
+      priority,
+      queue: priority ? 'priority' : 'standard'
+    });
+    
+    return job;
+  } catch (error: any) {
+    handleRedisOOMError(error, 'enqueueChatMessage');
+    // Re-throw to let caller handle (enqueue is critical, can't use fallback)
+    throw error;
+  }
 }
 
 /**
@@ -250,83 +281,116 @@ export async function getJobStatus(jobId: string): Promise<{
   waitTime?: number;
   estimatedCompletion?: Date;
 } | null> {
-  // Check both queues
-  let job = await getChatQueue().getJob(jobId);
-  let queue = getChatQueue();
-  if (!job) {
-    job = await getPriorityChatQueue().getJob(jobId);
-    queue = getPriorityChatQueue();
-  }
-  
-  if (!job) {
+  try {
+    // Check both queues
+    let job = await getChatQueue().getJob(jobId);
+    let queue = getChatQueue();
+    if (!job) {
+      job = await getPriorityChatQueue().getJob(jobId);
+      queue = getPriorityChatQueue();
+    }
+    
+    if (!job) {
+      return null;
+    }
+    
+    const state = await job.getState();
+    const progress = job.progress as number;
+    const result = job.returnvalue as ChatJobResult | undefined;
+    const failedReason = job.failedReason;
+    
+    // Check if job is stalled (active but hasn't updated in a while)
+    let stalled: boolean | undefined = undefined;
+    let waitTime: number | undefined;
+    let estimatedCompletion: Date | undefined;
+    
+    if (state === 'active' && job.processedOn) {
+      const timeSinceProcessed = Date.now() - job.processedOn;
+      const STALL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+      stalled = timeSinceProcessed > STALL_THRESHOLD_MS;
+      
+      if (stalled) {
+        logger.warn('Job appears stalled:', {
+          jobId,
+          timeSinceProcessed: Math.round(timeSinceProcessed / 1000),
+          progress
+        });
+      }
+    }
+    
+    if (state === 'waiting' || state === 'delayed') {
+      waitTime = Date.now() - job.timestamp;
+      
+      // Estimate completion based on average processing time (if we have metrics)
+      // Default estimate: 2 minutes for waiting jobs
+      const estimatedProcessingTime = 2 * 60 * 1000;
+      estimatedCompletion = new Date(Date.now() + estimatedProcessingTime);
+    }
+    
+    // Check if job is delayed (scheduled for future)
+    const delayed: boolean = state === 'delayed' || (!!job.opts?.delay && job.opts.delay > 0);
+    
+    return {
+      id: job.id!,
+      state,
+      progress,
+      result,
+      error: failedReason,
+      createdAt: new Date(job.timestamp),
+      processedAt: job.processedOn ? new Date(job.processedOn) : undefined,
+      finishedAt: job.finishedOn ? new Date(job.finishedOn) : undefined,
+      delayed,
+      stalled,
+      waitTime,
+      estimatedCompletion
+    };
+  } catch (error: any) {
+    handleRedisOOMError(error, 'getJobStatus');
+    // Return null on OOM (job status unavailable, but don't crash)
+    logger.warn('⚠️ Failed to get job status due to Redis error, returning null');
     return null;
   }
-  
-  const state = await job.getState();
-  const progress = job.progress as number;
-  const result = job.returnvalue as ChatJobResult | undefined;
-  const failedReason = job.failedReason;
-  
-  // Check if job is stalled (active but hasn't updated in a while)
-  let stalled: boolean | undefined = undefined;
-  let waitTime: number | undefined;
-  let estimatedCompletion: Date | undefined;
-  
-  if (state === 'active' && job.processedOn) {
-    const timeSinceProcessed = Date.now() - job.processedOn;
-    const STALL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
-    stalled = timeSinceProcessed > STALL_THRESHOLD_MS;
-    
-    if (stalled) {
-      logger.warn('Job appears stalled:', {
-        jobId,
-        timeSinceProcessed: Math.round(timeSinceProcessed / 1000),
-        progress
-      });
-    }
-  }
-  
-  if (state === 'waiting' || state === 'delayed') {
-    waitTime = Date.now() - job.timestamp;
-    
-    // Estimate completion based on average processing time (if we have metrics)
-    // Default estimate: 2 minutes for waiting jobs
-    const estimatedProcessingTime = 2 * 60 * 1000;
-    estimatedCompletion = new Date(Date.now() + estimatedProcessingTime);
-  }
-  
-  // Check if job is delayed (scheduled for future)
-  const delayed: boolean = state === 'delayed' || (!!job.opts?.delay && job.opts.delay > 0);
-  
-  return {
-    id: job.id!,
-    state,
-    progress,
-    result,
-    error: failedReason,
-    createdAt: new Date(job.timestamp),
-    processedAt: job.processedOn ? new Date(job.processedOn) : undefined,
-    finishedAt: job.finishedOn ? new Date(job.finishedOn) : undefined,
-    delayed,
-    stalled,
-    waitTime,
-    estimatedCompletion
-  };
 }
 
 /**
- * Clean up old jobs
+ * Clean up old jobs (aggressive cleanup for 1GB Redis)
+ * Removes old completed/failed jobs to prevent OOM
  */
-export async function cleanupOldJobs(): Promise<void> {
+export async function cleanupOldJobs(): Promise<{
+  completedRemoved: number;
+  failedRemoved: number;
+  totalRemoved: number;
+}> {
+  let completedRemoved = 0;
+  let failedRemoved = 0;
+  
   try {
-    await getChatQueue().clean(24 * 3600 * 1000, 1000, 'completed');
-    await getChatQueue().clean(7 * 24 * 3600 * 1000, 100, 'failed');
-    await getPriorityChatQueue().clean(24 * 3600 * 1000, 1000, 'completed');
-    await getPriorityChatQueue().clean(7 * 24 * 3600 * 1000, 100, 'failed');
-    logger.info('✅ Cleaned up old queue jobs');
-  } catch (error) {
+    // Aggressive cleanup: Remove jobs older than 6 hours (completed) and 24 hours (failed)
+    // This is more aggressive than default to prevent OOM on 1GB Redis
+    const completedCleanup1 = await getChatQueue().clean(6 * 3600 * 1000, 500, 'completed');
+    const completedCleanup2 = await getPriorityChatQueue().clean(6 * 3600 * 1000, 500, 'completed');
+    const failedCleanup1 = await getChatQueue().clean(24 * 3600 * 1000, 100, 'failed');
+    const failedCleanup2 = await getPriorityChatQueue().clean(24 * 3600 * 1000, 100, 'failed');
+    
+    completedRemoved = (completedCleanup1?.length || 0) + (completedCleanup2?.length || 0);
+    failedRemoved = (failedCleanup1?.length || 0) + (failedCleanup2?.length || 0);
+    
+    logger.info('✅ Cleaned up old queue jobs:', {
+      completedRemoved,
+      failedRemoved,
+      totalRemoved: completedRemoved + failedRemoved
+    });
+  } catch (error: any) {
+    // Handle OOM errors during cleanup (ironic but possible)
+    handleRedisOOMError(error, 'cleanupOldJobs');
     logger.error('❌ Failed to cleanup old jobs:', error);
   }
+  
+  return {
+    completedRemoved,
+    failedRemoved,
+    totalRemoved: completedRemoved + failedRemoved
+  };
 }
 
 /**

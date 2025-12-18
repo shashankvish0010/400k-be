@@ -11,12 +11,16 @@ import { s3DiscoveryWorker } from './workers/s3DiscoveryWorker';
 import { getSharedRedisClient } from './services/redisConnectionManager';
 import { startChatWorkers } from './workers/chatQueueWorker';
 import { startMemoryFlushCron } from './services/memoryFlushCron';
+import { startQueueCleanupCron } from './services/queueCleanupCron';
+import { startRedisMemoryMonitoring } from './services/redisMemoryMonitor';
 import { startAlertMonitoring } from './services/queueObservabilityService';
 import { isRedisAvailable } from './services/redisConnectionManager';
 import { getPersistenceHealth } from './services/redisPersistenceService';
 import { disconnectRedis } from './services/ragCacheService';
 import { stopChatWorkers } from './workers/chatQueueWorker';
 import { stopMemoryFlushCron } from './services/memoryFlushCron';
+import { stopQueueCleanupCron } from './services/queueCleanupCron';
+import { stopRedisMemoryMonitoring } from './services/redisMemoryMonitor';
 import { stopPersistenceMonitoring } from './services/redisPersistenceService';
 import { stopAlertMonitoring } from './services/queueObservabilityService';
 import { closeRedisMemory, redisClient } from './services/redisMemoryService';
@@ -97,6 +101,22 @@ AppDataSource.initialize()
       logger.info('✅ Memory flush cron job started');
     } catch (error) {
       logger.error('❌ Failed to start memory flush cron:', error);
+    }
+    
+    // Start queue cleanup cron job (prevents Redis OOM)
+    try {
+      startQueueCleanupCron();
+      logger.info('✅ Queue cleanup cron job started');
+    } catch (error) {
+      logger.error('❌ Failed to start queue cleanup cron:', error);
+    }
+    
+    // Start Redis memory monitoring (alerts before OOM)
+    try {
+      startRedisMemoryMonitoring();
+      logger.info('✅ Redis memory monitoring started');
+    } catch (error) {
+      logger.error('❌ Failed to start Redis memory monitoring:', error);
     }
     
     // Start queue observability monitoring
@@ -290,6 +310,22 @@ const gracefulShutdown = async (signal: string) => {
     logger.info('✅ Memory flush cron stopped');
   } catch (error) {
     logger.warn('⚠️ Error stopping memory flush cron:', error);
+  }
+  
+  // Stop queue cleanup cron
+  try {
+    stopQueueCleanupCron();
+    logger.info('✅ Queue cleanup cron stopped');
+  } catch (error) {
+    logger.warn('⚠️ Error stopping queue cleanup cron:', error);
+  }
+  
+  // Stop Redis memory monitoring
+  try {
+    stopRedisMemoryMonitoring();
+    logger.info('✅ Redis memory monitoring stopped');
+  } catch (error) {
+    logger.warn('⚠️ Error stopping Redis memory monitoring:', error);
   }
   
   // Stop Redis persistence monitoring

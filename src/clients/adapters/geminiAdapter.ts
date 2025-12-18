@@ -165,6 +165,11 @@ export function createGeminiAdapter(): AIProviderAdapter {
             }
             return response;
           })();
+          
+          // Log retry attempt for visibility (helps with progress tracking)
+          if (attempt > 0) {
+            logger.info(`🔄 Gemini retry attempt ${attempt + 1}/${MAX_RETRIES + 1} for model ${model}`);
+          }
 
           const response = await Promise.race([apiCall, timeoutPromise]);
 
