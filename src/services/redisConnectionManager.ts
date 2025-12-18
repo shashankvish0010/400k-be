@@ -272,9 +272,8 @@ export async function closeSharedRedisConnection(): Promise<void> {
 }
 
 /**
- * Execute a Redis command with automatic retry and error handling
- * Never throws - returns null on error to prevent breaking requests
- * Handles OOM errors gracefully and triggers cleanup
+ * Execute a Redis command with error handling
+ * Returns fallback value on error to prevent breaking requests
  */
 export async function executeRedisCommand<T>(
   command: (client: RedisClientType) => Promise<T>,
@@ -289,37 +288,10 @@ export async function executeRedisCommand<T>(
 
     return await command(client);
   } catch (error: any) {
-    const errorMessage = error?.message || String(error) || '';
-    const isOOMError = errorMessage.includes('OOM') || 
-                       errorMessage.includes('bigredis-max-ram') ||
-                       errorMessage.includes('command not allowed when used RAM');
-    
-    if (isOOMError) {
-      // OOM error - log at info level (expected during high memory usage)
-      // Cache operations have fallbacks, so this is non-critical
-      logger.info('⚠️ Redis OOM during cache operation (using fallback):', {
-        error: errorMessage,
-        fallback: fallbackValue !== null,
-        note: 'Cache operations fall back to in-memory cache automatically'
-      });
-      
-      // Trigger cleanup in background (don't await - non-blocking)
-      // Import dynamically to avoid circular dependencies
-      import('./queueService').then(({ cleanupOldJobs }) => {
-        cleanupOldJobs().catch(err => {
-          logger.debug('Background cleanup after OOM failed:', err);
-        });
-      }).catch(() => {
-        // Ignore import errors (queueService might not be available)
-      });
-    } else {
-      // Non-OOM error - log at warn level
-      logger.warn('Redis command failed, using fallback:', {
-        error: errorMessage,
-        fallback: fallbackValue !== null
-      });
-    }
-    
+    logger.debug('Redis command failed, using fallback:', {
+      error: error?.message || String(error),
+      fallback: fallbackValue !== null
+    });
     return fallbackValue;
   }
 }

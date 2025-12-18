@@ -312,14 +312,40 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
     memoryData.lastUpdated = new Date().toISOString();
     
     // Save to Redis
-    await executeRedisCommand(
+    const redisResult = await executeRedisCommand(
       (c) => c.set(memoryKey, JSON.stringify(memoryData)),
       undefined
     );
+    
+    // Check if Redis save succeeded
+    // If executeRedisCommand returns undefined, Redis operation failed (OOM or other error)
+    if (redisResult === undefined) {
+      // Redis save failed - fallback to DB
+      logger.warn('⚠️ Redis save failed, falling back to database', { sessionId });
+      await executeWithDbRetry(async () => {
+        const memoryRepo = AppDataSource.getRepository(ChatMemory);
+        const memory = await getOrCreateMemory(sessionId);
+        
+        if (updates.documents !== undefined) {
+          memory.documents = updates.documents;
+        }
+        if (updates.conversationSummary !== undefined) {
+          memory.conversationSummary = updates.conversationSummary;
+        }
+        if (updates.queryHistory !== undefined) {
+          memory.queryHistory = updates.queryHistory;
+        }
+        memory.lastUpdated = new Date();
+        await memoryRepo.save(memory);
+        logger.info('✅ Fallback: Saved memory to database', { sessionId });
+      });
+      return;
+    }
+    
     logger.debug('💾 Updated memory in Redis', { sessionId });
   } catch (error) {
     logger.error('❌ Failed to update memory in Redis:', error);
-    // Don't throw - fallback to DB instead
+    // Fallback to DB on exception
     try {
       await executeWithDbRetry(async () => {
         const memoryRepo = AppDataSource.getRepository(ChatMemory);
@@ -336,6 +362,7 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
         }
         memory.lastUpdated = new Date();
         await memoryRepo.save(memory);
+        logger.info('✅ Fallback: Saved memory to database after exception', { sessionId });
       });
     } catch (dbError) {
       logger.error('❌ Failed to fallback to DB after Redis error:', dbError);
