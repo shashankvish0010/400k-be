@@ -387,7 +387,11 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
         }
       }
       
-      if (jobStatus.state === 'completed' && jobStatus.result) {
+      // CRITICAL FIX: Check for result even if state is "active" (handles Redis OOM cases)
+      if (jobStatus.result && (jobStatus.state === 'completed' || jobStatus.result.success)) {
+        // Job has a result - treat as completed even if state says "active"
+        response.data.status = 'completed'; // Force status to completed
+        response.data.progress = 100; // Force progress to 100%
         response.data.result = jobStatus.result;
         if (jobStatus.result.success && jobStatus.result.response) {
           response.data.response = jobStatus.result.response.text;
@@ -405,6 +409,9 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
         response.data.message = jobStatus.stalled 
           ? 'Job appears to be stalled. Workers may not be processing jobs.'
           : 'Job is queued and waiting for processing.';
+      } else if (jobStatus.state === 'active' && jobStatus.stalled) {
+        // Active but stalled - provide helpful message
+        response.data.message = 'Job is processing but appears to be taking longer than expected. Please wait...';
       }
       
       return res.json(response);

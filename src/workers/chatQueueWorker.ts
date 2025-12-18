@@ -528,18 +528,9 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       searchOptions
     );
     
-    await safeUpdateProgress(job, 100, 'complete');
-    
-    const processingTime = Date.now() - startTime;
-    logger.info('✅ Chat job completed:', {
-      jobId: job.id,
-      sessionId,
-      messageIndex,
-      processingTime
-    });
-    
-    // Return result
-    return {
+    // CRITICAL: Build result BEFORE final progress update
+    // This ensures result is available even if progress update fails
+    const jobResult: ChatJobResult = {
       success: true,
       response: {
         text: response.text,
@@ -556,6 +547,30 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         ? querySpec.routing_decision 
         : (querySpec.routing_decision?.reasoning || JSON.stringify(querySpec.routing_decision) || 'RAG')
     };
+    
+    // Try to update progress to 100%, but don't let failure prevent completion
+    try {
+      await safeUpdateProgress(job, 100, 'complete');
+    } catch (progressError: any) {
+      // Log but don't throw - job result is ready, completion is more important than progress
+      logger.warn('⚠️ Failed to update progress to 100%, but job is complete:', {
+        jobId: job.id,
+        error: progressError?.message || String(progressError)
+      });
+    }
+    
+    const processingTime = Date.now() - startTime;
+    logger.info('✅ Chat job completed:', {
+      jobId: job.id,
+      sessionId,
+      messageIndex,
+      processingTime,
+      hasResult: !!jobResult
+    });
+    
+    // CRITICAL: Always return result, even if progress update failed
+    // BullMQ will mark job as completed when this return executes
+    return jobResult;
   } catch (error: any) {
     const processingTime = Date.now() - startTime;
     logger.error('❌ Chat job failed:', {

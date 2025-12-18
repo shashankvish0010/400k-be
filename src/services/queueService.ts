@@ -296,8 +296,34 @@ export async function getJobStatus(jobId: string): Promise<{
     
     const state = await job.getState();
     const progress = job.progress as number;
-    const result = job.returnvalue as ChatJobResult | undefined;
+    let result = job.returnvalue as ChatJobResult | undefined;
     const failedReason = job.failedReason;
+    
+    // CRITICAL FIX: If job is "active" but has a result, treat it as completed
+    // This handles cases where Redis OOM prevents state update but job actually completed
+    if (state === 'active' && result && result.success) {
+      logger.warn('⚠️ Job has result but state is still "active" - treating as completed (likely Redis OOM prevented state update)', {
+        jobId,
+        hasResult: !!result,
+        resultSuccess: result.success
+      });
+      // Force state to "completed" for response
+      const finalState = 'completed';
+      return {
+        id: job.id!,
+        state: finalState,
+        progress: 100, // Force to 100% since it has a result
+        result,
+        error: undefined,
+        createdAt: new Date(job.timestamp),
+        processedAt: job.processedOn ? new Date(job.processedOn) : undefined,
+        finishedAt: job.finishedOn ? new Date(job.finishedOn) : new Date(), // Use current time if finishedOn missing
+        delayed: false,
+        stalled: false,
+        waitTime: undefined,
+        estimatedCompletion: undefined
+      };
+    }
     
     // Check if job is stalled (active but hasn't updated in a while)
     let stalled: boolean | undefined = undefined;
@@ -308,6 +334,38 @@ export async function getJobStatus(jobId: string): Promise<{
       const timeSinceProcessed = Date.now() - job.processedOn;
       const STALL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
       stalled = timeSinceProcessed > STALL_THRESHOLD_MS;
+      
+      // CRITICAL FIX: If job has been active for a long time, check if result exists in DB
+      // This handles cases where job completed but Redis state wasn't updated
+      if (stalled && timeSinceProcessed > 10 * 60 * 1000) { // 10 minutes
+        try {
+          // Try to get result from job.returnvalue (might be available even if state is wrong)
+          const staleResult = job.returnvalue as ChatJobResult | undefined;
+          if (staleResult && staleResult.success) {
+            logger.warn('⚠️ Stalled job has result - treating as completed (Redis state sync issue)', {
+              jobId,
+              timeSinceProcessed: Math.round(timeSinceProcessed / 1000),
+              hasResult: !!staleResult
+            });
+            return {
+              id: job.id!,
+              state: 'completed',
+              progress: 100,
+              result: staleResult,
+              error: undefined,
+              createdAt: new Date(job.timestamp),
+              processedAt: job.processedOn ? new Date(job.processedOn) : undefined,
+              finishedAt: new Date(),
+              delayed: false,
+              stalled: false,
+              waitTime: undefined,
+              estimatedCompletion: undefined
+            };
+          }
+        } catch (checkError) {
+          logger.debug('Could not check stale result:', checkError);
+        }
+      }
       
       if (stalled) {
         logger.warn('Job appears stalled:', {
