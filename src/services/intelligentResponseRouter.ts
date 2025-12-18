@@ -32,6 +32,24 @@ export async function routeToResponseWorkflow(
   ragContext: CleanRAGContext,
   querySpec: QuerySpec
 ): Promise<RoutingDecision> {
+  // ✅ FORCE MASTER_SLAVE if environment variable is set
+  const FORCE_MASTER_SLAVE = process.env.FORCE_MASTER_SLAVE === 'true';
+  if (FORCE_MASTER_SLAVE) {
+    logger.info('🎯 FORCE_MASTER_SLAVE=true: Overriding routing decision to MASTER_SLAVE', {
+      query: userQuery.substring(0, 100),
+      chunkCount: ragContext.chunks.length,
+      documentCount: ragContext.documents.length,
+      intent: querySpec.intent,
+      taskType: querySpec.taskType
+    });
+    return {
+      workflow: 'MASTER_SLAVE',
+      confidence: 1.0,
+      reasoning: 'FORCE_MASTER_SLAVE environment variable is set to true - forcing MASTER_SLAVE workflow (will use Gemini via FORCE_GEMINI_FOR_MASTERSLAVE)',
+      metadata: { complexityScore: 1.0 }
+    };
+  }
+
   logger.info('🧠 Intelligent routing: Analyzing query semantics for workflow selection', {
     query: userQuery.substring(0, 100),
     chunkCount: ragContext.chunks.length,
