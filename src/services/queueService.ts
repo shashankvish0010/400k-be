@@ -195,17 +195,37 @@ const cleanupLock = { isRunning: false };
  * Handle Redis OOM errors gracefully
  * Wraps BullMQ operations to catch OOM errors and provide fallback behavior
  */
-function handleRedisOOMError(error: any, operation: string): void {
+async function handleRedisOOMError(error: any, operation: string): Promise<void> {
   const errorMessage = error?.message || String(error) || '';
+  // Only check for actual OOM error patterns - 'maxmemory' check was too broad and caused false positives
   const isOOMError = errorMessage.includes('OOM') || 
                      errorMessage.includes('bigredis-max-ram') ||
-                     errorMessage.includes('command not allowed when used RAM') ||
-                     errorMessage.includes('maxmemory');
+                     errorMessage.includes('command not allowed when used RAM');
   
   if (isOOMError) {
+    // Get current memory info to log actual values when OOM occurs
+    let memoryInfo = null;
+    try {
+      const { getRedisMemoryInfo } = await import('./redisMemoryMonitor');
+      memoryInfo = await getRedisMemoryInfo();
+    } catch (importError) {
+      // Ignore import errors
+    }
+    
     logger.error(`❌ Redis OOM error during ${operation}:`, {
       error: errorMessage,
       operation,
+      ...(memoryInfo ? {
+        memoryDetails: {
+          usedMemory: memoryInfo.usedMemoryHuman,
+          usedMemoryRss: memoryInfo.usedMemoryRssHuman,
+          maxMemory: memoryInfo.maxMemoryHuman,
+          usagePercent: `${memoryInfo.usagePercent.toFixed(1)}%`,
+          usagePercentRss: `${memoryInfo.usagePercentRss.toFixed(1)}%`,
+          memFragmentationRatio: memoryInfo.memFragmentationRatio?.toFixed(2),
+          peakMemory: memoryInfo.usedMemoryPeakHuman
+        }
+      } : {}),
       suggestion: 'Redis memory limit reached. Consider: 1) Upgrading Redis plan, 2) Running cleanup, 3) Reducing job retention'
     });
     
@@ -217,7 +237,11 @@ function handleRedisOOMError(error: any, operation: string): void {
       cleanupOldJobs().catch(err => {
         // Don't log error if it's another OOM (would create spam)
         const errMsg = err?.message || String(err) || '';
-        if (!errMsg.includes('OOM') && !errMsg.includes('maxmemory')) {
+        // Only check for actual OOM patterns - removed 'maxmemory' check to prevent false positives
+        const isOOM = errMsg.includes('OOM') || 
+                      errMsg.includes('bigredis-max-ram') ||
+                      errMsg.includes('command not allowed when used RAM');
+        if (!isOOM) {
           logger.debug('Cleanup triggered after OOM failed (non-OOM error):', errMsg.substring(0, 100));
         }
       });
@@ -271,7 +295,10 @@ export async function enqueueChatMessage(
     
     return job;
   } catch (error: any) {
-    handleRedisOOMError(error, 'enqueueChatMessage');
+    // Don't await - log OOM error in background, but don't delay the error throw
+    handleRedisOOMError(error, 'enqueueChatMessage').catch(() => {
+      // Ignore errors in OOM logging
+    });
     // Re-throw to let caller handle (enqueue is critical, can't use fallback)
     throw error;
   }
@@ -416,7 +443,10 @@ export async function getJobStatus(jobId: string): Promise<{
       estimatedCompletion
     };
   } catch (error: any) {
-    handleRedisOOMError(error, 'getJobStatus');
+    // Don't await - log OOM error in background, but don't delay the response
+    handleRedisOOMError(error, 'getJobStatus').catch(() => {
+      // Ignore errors in OOM logging
+    });
     // Return null on OOM (job status unavailable, but don't crash)
     logger.warn('⚠️ Failed to get job status due to Redis error, returning null');
     return null;
@@ -463,9 +493,10 @@ export async function cleanupOldJobs(): Promise<{
       }
     } catch (error: any) {
       const errorMessage = error?.message || String(error) || '';
+      // Only check for actual OOM error patterns - 'maxmemory' check was too broad and caused false positives
       const isOOMError = errorMessage.includes('OOM') || 
-                         errorMessage.includes('maxmemory') ||
-                         errorMessage.includes('command not allowed');
+                         errorMessage.includes('bigredis-max-ram') ||
+                         errorMessage.includes('command not allowed when used RAM');
       
       if (isOOMError) {
         // Redis is completely full - try ULTRA aggressive cleanup with smaller batches
