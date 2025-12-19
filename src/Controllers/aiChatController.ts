@@ -343,6 +343,14 @@ export const testAiService = async (req: AuthenticatedRequest, res: Response): P
  */
 export const getProcessingStatus = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
+    // CRITICAL: Disable caching for status endpoint to prevent 304 responses
+    // Status can change even if ETag matches (e.g., job completes but state update fails)
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    // Disable ETag to prevent 304 responses
+    res.removeHeader('ETag');
+    
     const { processingId } = req.params;
     const userId = req.user?.userId || req.user?.id;
     

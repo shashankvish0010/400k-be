@@ -405,7 +405,7 @@ export async function getJobStatus(jobId: string): Promise<{
 /**
  * Clean up old jobs (aggressive cleanup for 1GB Redis)
  * Removes old completed/failed jobs to prevent OOM
- * Handles OOM gracefully by trying smaller batches
+ * Handles OOM gracefully by checking memory first and trying smaller batches
  */
 export async function cleanupOldJobs(): Promise<{
   completedRemoved: number;
@@ -423,13 +423,72 @@ export async function cleanupOldJobs(): Promise<{
   let failedRemoved = 0;
   
   try {
-    const completedCleanup1 = await getChatQueue().clean(6 * 3600 * 1000, 500, 'completed');
-    const completedCleanup2 = await getPriorityChatQueue().clean(6 * 3600 * 1000, 500, 'completed');
-    const failedCleanup1 = await getChatQueue().clean(24 * 3600 * 1000, 100, 'failed');
-    const failedCleanup2 = await getPriorityChatQueue().clean(24 * 3600 * 1000, 100, 'failed');
+    // CRITICAL: Check memory before attempting cleanup
+    const { getRedisMemoryInfo } = await import('./redisMemoryMonitor');
+    const memoryInfo = await getRedisMemoryInfo();
     
-    completedRemoved = (completedCleanup1?.length || 0) + (completedCleanup2?.length || 0);
-    failedRemoved = (failedCleanup1?.length || 0) + (failedCleanup2?.length || 0);
+    if (memoryInfo) {
+      // Skip cleanup if memory is critical (>= 90%) - cleanup script will fail with OOM
+      if (memoryInfo.status === 'critical' || memoryInfo.usagePercentRss >= 90) {
+        logger.warn('⚠️ Skipping cleanup - Redis memory is critical. Flush memory to DB first or upgrade Redis.', {
+          usagePercent: `${memoryInfo.usagePercentRss.toFixed(1)}%`,
+          usedMemory: memoryInfo.usedMemoryHuman,
+          maxMemory: memoryInfo.maxMemoryHuman
+        });
+        return { completedRemoved: 0, failedRemoved: 0, totalRemoved: 0 };
+      }
+      
+      // Use smaller batches if memory is high (>= 80%)
+      const useSmallBatches = memoryInfo.status === 'warning' || memoryInfo.usagePercentRss >= 80;
+      const completedBatchSize = useSmallBatches ? 100 : 500;
+      const failedBatchSize = useSmallBatches ? 50 : 100;
+      const completedAge = useSmallBatches ? 2 * 3600 * 1000 : 6 * 3600 * 1000; // 2 hours if high memory, 6 hours otherwise
+      const failedAge = useSmallBatches ? 6 * 3600 * 1000 : 24 * 3600 * 1000; // 6 hours if high memory, 24 hours otherwise
+      
+      if (useSmallBatches) {
+        logger.info('⚠️ Using smaller cleanup batches due to high memory usage', {
+          usagePercent: `${memoryInfo.usagePercentRss.toFixed(1)}%`,
+          completedBatchSize,
+          failedBatchSize
+        });
+      }
+      
+      try {
+        const completedCleanup1 = await getChatQueue().clean(completedAge, completedBatchSize, 'completed');
+        const completedCleanup2 = await getPriorityChatQueue().clean(completedAge, completedBatchSize, 'completed');
+        const failedCleanup1 = await getChatQueue().clean(failedAge, failedBatchSize, 'failed');
+        const failedCleanup2 = await getPriorityChatQueue().clean(failedAge, failedBatchSize, 'failed');
+        
+        completedRemoved = (completedCleanup1?.length || 0) + (completedCleanup2?.length || 0);
+        failedRemoved = (failedCleanup1?.length || 0) + (failedCleanup2?.length || 0);
+      } catch (cleanupError: any) {
+        const errorMessage = cleanupError?.message || String(cleanupError) || '';
+        const isOOMError = errorMessage.includes('OOM') || 
+                          errorMessage.includes('bigredis-max-ram') ||
+                          errorMessage.includes('command not allowed when used RAM');
+        
+        if (isOOMError) {
+          logger.error('❌ Redis OOM during cleanup - memory too high to execute cleanup script', {
+            error: errorMessage,
+            usagePercent: `${memoryInfo.usagePercentRss.toFixed(1)}%`,
+            usedMemory: memoryInfo.usedMemoryHuman,
+            recommendation: 'Memory flush to DB or manual Redis cleanup required'
+          });
+          return { completedRemoved: 0, failedRemoved: 0, totalRemoved: 0 };
+        }
+        throw cleanupError; // Re-throw non-OOM errors
+      }
+    } else {
+      // Fallback if memory info unavailable - use conservative settings
+      logger.warn('⚠️ Could not get Redis memory info, using conservative cleanup settings');
+      const completedCleanup1 = await getChatQueue().clean(2 * 3600 * 1000, 100, 'completed');
+      const completedCleanup2 = await getPriorityChatQueue().clean(2 * 3600 * 1000, 100, 'completed');
+      const failedCleanup1 = await getChatQueue().clean(6 * 3600 * 1000, 50, 'failed');
+      const failedCleanup2 = await getPriorityChatQueue().clean(6 * 3600 * 1000, 50, 'failed');
+      
+      completedRemoved = (completedCleanup1?.length || 0) + (completedCleanup2?.length || 0);
+      failedRemoved = (failedCleanup1?.length || 0) + (failedCleanup2?.length || 0);
+    }
     
     if (completedRemoved + failedRemoved > 0) {
       logger.info('✅ Cleaned up old queue jobs:', {
