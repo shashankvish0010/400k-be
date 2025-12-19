@@ -26,6 +26,10 @@ import { logQueryTransformation } from '../services/queryTransformationService';
 import { validateQuery } from '../services/queryValidationService';
 import { getDefaultModel } from '../utils/modelUtils';
 import { ChatSession } from '../Database/models/ChatSession';
+import { createProgressCallback, forceFlushProgress, cleanupProgressTracking } from '../services/progressManager';
+import { ProgressStep } from '../types/progressTypes';
+import { cleanupOldJobs } from '../services/queueService';
+import { clearAllCache } from '../services/ragCacheService';
 
 /**
  * Safely update job progress with OOM error handling
@@ -173,9 +177,18 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
     messagePreview: message.substring(0, 100)
   });
   
+  // Create progress callback for structured progress updates
+  const updateProgress = createProgressCallback(job);
+  const jobId = job.id;
+  
   try {
-    // Update job progress (with OOM error handling)
-    await safeUpdateProgress(job, 10, 'initial');
+    // Step 1: Analyzing query
+    await updateProgress({
+      percentage: 10,
+      step: ProgressStep.ANALYZING,
+      message: 'Understanding your question...',
+      details: 'Analyzing query intent and extracting key terms'
+    });
     
     // Step 1: Get or create session
     const session = await getOrCreateSession(userId, sessionId, message);
@@ -183,14 +196,25 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       throw new Error('Session not found or could not be created');
     }
     
-    await safeUpdateProgress(job, 20, 'session-created');
+    // Step 2: Loading context
+    await updateProgress({
+      percentage: 15,
+      step: ProgressStep.CONTEXT,
+      message: 'Loading conversation context...',
+      details: 'Retrieving previous messages and session data'
+    });
     
     // Step 2: Get conversation context
     const { conversationContext, conversationHistory } = await getConversationContext(sessionId, session);
     
-    await safeUpdateProgress(job, 25, 'context-loaded');
-    
     // Step 2.5: Validate query (gatekeeper)
+    await updateProgress({
+      percentage: 20,
+      step: ProgressStep.ANALYZING,
+      message: 'Validating query...',
+      details: 'Checking query validity and permissions'
+    });
+    
     const validationResult = await validateQuery(message);
     if (!validationResult.isValid) {
       logger.info('🚫 Query validation failed, returning validation response:', {
@@ -200,7 +224,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       
       // Return validation response without processing
       const validationResponse = {
-        text: validationResult.response || 'I can’t do that in this workspace.',
+        text: validationResult.response || 'I can\'t do that in this workspace.',
         model: getDefaultModel(),
         usage: {
           inputTokens: 0,
@@ -233,7 +257,13 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       };
     }
     
-    await safeUpdateProgress(job, 30, 'query-validated');
+    // Step 3: Query Analysis
+    await updateProgress({
+      percentage: 25,
+      step: ProgressStep.QUERY_ANALYSIS,
+      message: 'Analyzing query requirements...',
+      details: 'Determining search strategy and routing decision'
+    });
     
     // Step 3: Query Analysis (Layer 1)
     const { routingDecision, querySpec } = await analyzeQuery(
@@ -242,8 +272,6 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       conversationContext,
       conversationHistory
     );
-    
-    await safeUpdateProgress(job, 40, 'query-analyzed');
     
     logger.debug('QuerySpec generated:', {
       intent: querySpec.intent,
@@ -256,9 +284,14 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
     let usedRAG = false;
     let retrievedDocIds: string[] = [];
     
-    await safeUpdateProgress(job, 50, 'routing-complete');
-    
     if (searchMode === 'web') {
+      await updateProgress({
+        percentage: 30,
+        step: ProgressStep.WEB_SEARCH,
+        message: 'Searching the web...',
+        details: 'Querying external search engines'
+      });
+      
       logger.info('Using web search (explicitly requested)');
       response = await handleWebSearch(
         message,
@@ -269,6 +302,13 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       );
     } else if (routingDecision.useMemory && !routingDecision.needsExternalRAG) {
       // Memory-based response
+      await updateProgress({
+        percentage: 30,
+        step: ProgressStep.MEMORY,
+        message: 'Retrieving from memory...',
+        details: 'Searching conversation history and stored context'
+      });
+      
       response = await handleMemoryResponse(
         message,
         sessionId,
@@ -282,138 +322,33 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       // RAG-based response
       usedRAG = true;
       
-      // Production-grade heartbeat progress updates during RAG response
-      // Prevents progress bar from appearing stuck during Gemini retries
-      const ragStartTime = Date.now();
-      const HEARTBEAT_INTERVAL_MS = 12000; // Update every 12 seconds
-      const INITIAL_PROGRESS = 50;
-      const TARGET_PROGRESS = 70;
-      const MAX_DURATION_MS = 10 * 60 * 1000; // Maximum 10 minutes (safety limit)
-      const INITIAL_DELAY_MS = 15000; // Start updates after 15 seconds
+      await updateProgress({
+        percentage: 25,
+        step: ProgressStep.RAG_INIT,
+        message: 'Initializing document search...',
+        details: 'Preparing retrieval strategy'
+      });
       
-      let heartbeatInterval: NodeJS.Timeout | null = null;
-      let heartbeatCount = 0;
-      let isCleanedUp = false;
-      let lastProgressUpdate = INITIAL_PROGRESS;
-      let consecutiveFailures = 0;
-      const MAX_CONSECUTIVE_FAILURES = 3; // Stop heartbeat if Redis fails 3 times
-      
-      // Cleanup function to prevent memory leaks
-      const cleanupHeartbeat = () => {
-        if (!isCleanedUp && heartbeatInterval) {
-          clearInterval(heartbeatInterval);
-          heartbeatInterval = null;
-          isCleanedUp = true;
-          
-          const ragDuration = Date.now() - ragStartTime;
-          if (ragDuration > 30000) {
-            logger.info(`⏱️ RAG response took ${Math.round(ragDuration / 1000)}s (${heartbeatCount} heartbeat updates sent)`);
-          }
-        }
-      };
-      
-      // Start heartbeat updates after initial delay
-      heartbeatInterval = setInterval(async () => {
-        // Safety check: Stop if maximum duration exceeded
-        const elapsed = Date.now() - ragStartTime;
-        if (elapsed > MAX_DURATION_MS) {
-          logger.warn(`⚠️ RAG heartbeat exceeded max duration (${MAX_DURATION_MS}ms), stopping updates`);
-          cleanupHeartbeat();
-          return;
-        }
-        
-        // Only start updating after initial delay
-        if (elapsed < INITIAL_DELAY_MS) {
-          return;
-        }
-        
-        heartbeatCount++;
-        
-        // Gradually increase progress from 50% to 70% over time
-        // Formula: 50 + (20 * min(1, (elapsed - INITIAL_DELAY) / 120000))
-        // Reaches 70% after ~2 minutes, but continues updating to show activity
-        const progressIncrement = Math.min(20, Math.floor((elapsed - INITIAL_DELAY_MS) / 6000)); // 1% every 6 seconds
-        const currentProgress = Math.min(
-          TARGET_PROGRESS, 
-          INITIAL_PROGRESS + Math.max(0, progressIncrement)
-        );
-        
-        // Only update if progress actually changed (avoid unnecessary Redis calls)
-        if (currentProgress !== lastProgressUpdate) {
-          try {
-            // Check if job is still active (prevent updates on cancelled/failed jobs)
-            const jobState = await job.getState();
-            if (jobState !== 'active') {
-              logger.debug(`💓 Job no longer active (${jobState}), stopping heartbeat`);
-              cleanupHeartbeat();
-              return;
-            }
-            
-            // Wrap updateProgress with OOM error handling
-            try {
-              await job.updateProgress(currentProgress);
-              lastProgressUpdate = currentProgress;
-              consecutiveFailures = 0; // Reset failure counter on success
-            } catch (updateError: any) {
-              const errorMessage = updateError?.message || String(updateError) || '';
-              const isOOMError = errorMessage.includes('OOM') || 
-                                 errorMessage.includes('bigredis-max-ram') ||
-                                 errorMessage.includes('command not allowed when used RAM');
-              
-              if (isOOMError) {
-                logger.error('❌ Redis OOM during heartbeat progress update:', {
-                  error: errorMessage,
-                  currentProgress,
-                  elapsed: Math.round(elapsed / 1000)
-                });
-                // Stop heartbeat on OOM (can't update progress anyway)
-                cleanupHeartbeat();
-                return;
-              }
-              // Re-throw non-OOM errors
-              throw updateError;
-            }
-            
-            logger.debug(`💓 RAG heartbeat: ${currentProgress}% (elapsed: ${Math.round(elapsed / 1000)}s)`);
-          } catch (error: any) {
-            consecutiveFailures++;
-            logger.warn(`⚠️ Heartbeat progress update failed (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}):`, {
-              error: error?.message || String(error),
-              currentProgress,
-              elapsed: Math.round(elapsed / 1000)
-            });
-            
-            // Stop heartbeat if too many consecutive failures (likely Redis issue)
-            if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-              logger.error('❌ Too many heartbeat failures, stopping updates to prevent spam');
-              cleanupHeartbeat();
-            }
-          }
-        }
-      }, HEARTBEAT_INTERVAL_MS);
-      
-      try {
-        response = await handleRAGResponse(
-          message,
-          querySpec,
-          routingDecision,
-          session,
-          conversationHistory || [],
-          { userId, tenantId },
-          searchOptions,
-          searchMode
-        );
-        retrievedDocIds = response.documentMatches?.map((d: any) => d.doc_id || '').filter(Boolean) || [];
-      } catch (error) {
-        // Re-throw error but ensure cleanup happens
-        throw error;
-      } finally {
-        // Always cleanup heartbeat interval (prevents memory leaks)
-        cleanupHeartbeat();
-      }
+      response = await handleRAGResponse(
+        message,
+        querySpec,
+        routingDecision,
+        session,
+        conversationHistory || [],
+        { userId, tenantId },
+        searchOptions,
+        searchMode,
+        updateProgress // Pass progress callback
+      );
+      retrievedDocIds = response.documentMatches?.map((d: any) => d.doc_id || '').filter(Boolean) || [];
     }
     
-    await safeUpdateProgress(job, 70, 'rag-complete');
+    await updateProgress({
+      percentage: 85,
+      step: ProgressStep.FINALIZING,
+      message: 'Finalizing response...',
+      details: 'Saving results and updating memory'
+    });
     
     // Step 5: Update query history in memory
     if (sessionId) {
@@ -498,9 +433,15 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       }
     }
     
-    await safeUpdateProgress(job, 80, 'history-updated');
+    await updateProgress({
+      percentage: 90,
+      step: ProgressStep.SAVING,
+      message: 'Saving conversation...',
+      details: 'Storing messages and updating session'
+    });
     
-    // Step 6: Log query transformation
+    // Step 6: Log query transformation (non-blocking)
+    try {
     const topDocIds = (response.sources || []).slice(0, 5).map((s: any) => s.doc_id).filter(Boolean) || [];
     const topDocNames = (response.sources || []).slice(0, 5).map((s: any) => s.original_file_name || 'Unknown') || [];
     
@@ -516,17 +457,44 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         top_doc_names: topDocNames
       }
     });
+    } catch (error) {
+      logger.warn('Failed to log query transformation:', error);
+      // Don't throw - this is non-critical
+    }
     
-    await safeUpdateProgress(job, 90, 'query-logged');
+    // Step 7: Save messages to database with timeout to prevent hanging
+    const SAVE_MESSAGES_TIMEOUT = 30 * 1000; // 30 seconds
     
-    // Step 7: Save messages to database
-    await saveMessages(
+    try {
+      await Promise.race([
+        saveMessages(
       session,
       message,
       response,
       userId,
       searchOptions
-    );
+        ),
+        new Promise((_, reject) => 
+          setTimeout(() => reject(new Error('saveMessages timeout after 30s')), SAVE_MESSAGES_TIMEOUT)
+        )
+      ]);
+      
+      logger.info('✅ Messages saved successfully', {
+        jobId: job.id,
+        sessionId: session.id
+      });
+    } catch (error: any) {
+      logger.error('❌ Failed to save messages:', {
+        jobId: job.id,
+        error: error.message,
+        sessionId: session.id,
+        isTimeout: error.message?.includes('timeout')
+      });
+      
+      // ✅ Don't fail the entire job if saving fails - log and continue
+      // The response is already generated, so we can still return it
+      // The user will see the response even if saving failed
+    }
     
     // CRITICAL: Build result BEFORE final progress update
     // This ensures result is available even if progress update fails
@@ -548,9 +516,24 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         : (querySpec.routing_decision?.reasoning || JSON.stringify(querySpec.routing_decision) || 'RAG')
     };
     
+    // Force flush any pending progress updates before completion
+    if (jobId) {
+      try {
+        await forceFlushProgress(jobId, job);
+      } catch (error) {
+        logger.warn('Failed to force flush progress:', error);
+        // Don't throw - progress flushing is best effort
+      }
+    }
+    
     // Try to update progress to 100%, but don't let failure prevent completion
     try {
-      await safeUpdateProgress(job, 100, 'complete');
+      await updateProgress({
+        percentage: 100,
+        step: ProgressStep.COMPLETE,
+        message: 'Response ready!',
+        details: 'Processing complete'
+      });
     } catch (progressError: any) {
       // Log but don't throw - job result is ready, completion is more important than progress
       logger.warn('⚠️ Failed to update progress to 100%, but job is complete:', {
@@ -581,6 +564,11 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       stack: error.stack,
       processingTime
     });
+    
+    // Clean up progress tracking on error
+    if (jobId) {
+      cleanupProgressTracking(jobId);
+    }
     
     return {
       success: false,
@@ -652,6 +640,26 @@ function setupWorkerEventHandlers() {
       
       const errorMessage = err?.message || err?.toString() || 'Unknown error';
       const errorStack = err?.stack;
+      
+      // ✅ Handle Redis OOM errors
+      if (errorMessage.includes('OOM') || errorMessage.includes('maxmemory')) {
+        logger.error('❌ Redis OOM detected - triggering emergency cleanup:', {
+          error: errorMessage,
+          action: 'Cleaning old jobs and cache entries'
+        });
+        
+        // Trigger cleanup of old jobs (non-blocking)
+        cleanupOldJobs().catch(cleanupError => {
+          logger.error('Failed to cleanup jobs after OOM:', cleanupError);
+        });
+        
+        // Clear old cache entries (non-blocking, non-critical)
+        try {
+          clearAllCache();
+        } catch (cacheError) {
+          logger.warn('Failed to clear cache after OOM:', cacheError);
+        }
+      }
       
       logger.error(`❌ Standard worker error: ${errorMessage}`, {
         error: errorMessage,
@@ -787,6 +795,26 @@ function setupWorkerEventHandlers() {
         timestamp: new Date().toISOString()
       };
 
+      // ✅ Handle Redis OOM errors
+      if (errorMessage.includes('OOM') || errorMessage.includes('maxmemory')) {
+        logger.error('❌ Redis OOM detected - triggering emergency cleanup:', {
+          error: errorMessage,
+          action: 'Cleaning old jobs and cache entries'
+        });
+        
+        // Trigger cleanup of old jobs (non-blocking)
+        cleanupOldJobs().catch(cleanupError => {
+          logger.error('Failed to cleanup jobs after OOM:', cleanupError);
+        });
+        
+        // Clear old cache entries (non-blocking, non-critical)
+        try {
+          clearAllCache();
+        } catch (cacheError) {
+          logger.warn('Failed to clear cache after OOM:', cacheError);
+        }
+      }
+      
       logger.error(`❌ Priority worker error: ${errorMessage} (${errorName})`, errorInfo);
     });
 

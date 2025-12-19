@@ -7,6 +7,7 @@
 
 import { Queue, QueueOptions, Job, ConnectionOptions } from 'bullmq';
 import logger from '../utils/logger';
+import { ChainOfThoughtProgress, isStructuredProgress } from '../types/progressTypes';
 
 // Redis connection configuration
 // BullMQ requires connection options (ioredis style). Always return an object.
@@ -93,11 +94,11 @@ const getQueueOptions = (): QueueOptions => {
       },
       // Aggressive cleanup for 1GB Redis: Reduce retention to prevent OOM
       removeOnComplete: {
-        age: 6 * 3600, // Keep completed jobs for 6 hours (reduced from 24h)
-        count: 500 // Keep last 500 completed jobs (reduced from 1000)
+        age: 2 * 3600, // ✅ Reduced from 24 hours to 2 hours to prevent memory buildup
+        count: 500 // ✅ Reduced from 1000 to 500 to prevent memory buildup
       },
       removeOnFail: {
-        age: 24 * 3600 // Keep failed jobs for 24 hours (reduced from 7 days)
+        age: 24 * 3600 // ✅ Reduced from 7 days to 24 hours to prevent memory buildup
       }
     }
     // Note: lockDuration, lockRenewTime, stalledInterval, maxStalledCount
@@ -246,11 +247,12 @@ export async function enqueueChatMessage(
 
 /**
  * Get job status with enhanced error handling and stall detection
+ * Supports both legacy (number) and new (ChainOfThoughtProgress) progress formats
  */
 export async function getJobStatus(jobId: string): Promise<{
   id: string;
   state: string;
-  progress?: number;
+  progress?: number | ChainOfThoughtProgress;
   result?: ChatJobResult;
   error?: string;
   createdAt?: Date;
@@ -275,7 +277,73 @@ export async function getJobStatus(jobId: string): Promise<{
     }
     
     const state = await job.getState();
-    const progress = job.progress as number;
+    // Support both number (legacy) and ChainOfThoughtProgress (new) formats
+    // BullMQ stores progress as JSON, so we need to handle both raw values and parsed objects
+    let progress: number | ChainOfThoughtProgress | undefined = job.progress as any;
+    
+    // If progress is a string (JSON), parse it
+    if (progress && typeof progress === 'string') {
+      const progressStr = progress; // Store string value for catch block
+      try {
+        const parsed = JSON.parse(progressStr);
+        progress = parsed;
+      } catch (error) {
+        logger.warn(`Failed to parse progress JSON for job ${jobId}:`, error);
+        // Fallback: try to parse as number
+        const numProgress = parseFloat(progressStr);
+        if (!isNaN(numProgress)) {
+          progress = numProgress;
+        } else {
+          progress = undefined;
+        }
+      }
+    }
+    
+    // Ensure progress object structure is complete (BullMQ might lose nested properties)
+    if (progress && typeof progress === 'object' && !Array.isArray(progress)) {
+      const progressObj = progress as any;
+      
+      // Log progress structure for debugging (only for important updates to reduce log noise)
+      if (progressObj.percentage >= 50 || progressObj.step?.includes('iteration') || progressObj.metadata?.masterAnalysis) {
+        logger.info('📥 Retrieved job progress structure:', {
+          jobId,
+          percentage: progressObj.percentage,
+          step: progressObj.step,
+          message: progressObj.message,
+          hasMetadata: 'metadata' in progressObj,
+          hasDetails: 'details' in progressObj,
+          metadataKeys: progressObj.metadata ? Object.keys(progressObj.metadata) : [],
+          hasMasterAnalysis: !!progressObj.metadata?.masterAnalysis,
+          iteration: progressObj.metadata?.iteration
+        });
+        
+        // If metadata exists, log master analysis details
+        if (progressObj.metadata?.masterAnalysis) {
+          logger.info('👑 Master analysis found in retrieved progress:', {
+            jobId,
+            iteration: progressObj.metadata.iteration,
+            confidence: progressObj.metadata.masterAnalysis.confidence,
+            completeness: progressObj.metadata.masterAnalysis.completeness,
+            hasReasoning: !!progressObj.metadata.masterAnalysis.reasoning,
+            reasoningLength: progressObj.metadata.masterAnalysis.reasoning?.length || 0
+          });
+        }
+      }
+      
+      // Ensure metadata structure is preserved
+      if (progressObj.metadata && typeof progressObj.metadata === 'object') {
+        // Metadata exists - ensure it's properly structured
+        const metadata = progressObj.metadata;
+        if (metadata.masterAnalysis && typeof metadata.masterAnalysis !== 'object') {
+          // If masterAnalysis is not an object, it might have been corrupted during serialization
+          logger.warn('⚠️ Master analysis structure corrupted in retrieved progress:', {
+            jobId,
+            masterAnalysisType: typeof metadata.masterAnalysis
+          });
+        }
+      }
+    }
+    
     let result = job.returnvalue as ChatJobResult | undefined;
     const failedReason = job.failedReason;
     
@@ -289,10 +357,11 @@ export async function getJobStatus(jobId: string): Promise<{
       });
       // Force state to "completed" for response
       const finalState = 'completed';
+      const finalProgress = isStructuredProgress(progress) ? 100 : (typeof progress === 'number' ? 100 : 100);
       return {
         id: job.id!,
         state: finalState,
-        progress: 100, // Force to 100% since it has a result
+        progress: finalProgress,
         result,
         error: undefined,
         createdAt: new Date(job.timestamp),
@@ -315,8 +384,10 @@ export async function getJobStatus(jobId: string): Promise<{
       if (result && result.success) {
         stalled = false;
       } else {
-        // Validate progress is a number
-        const progressValue = typeof progress === 'number' && !isNaN(progress) ? progress : 0;
+        // Validate progress - handle both number and ChainOfThoughtProgress
+        const progressValue = isStructuredProgress(progress) 
+          ? progress.percentage 
+          : (typeof progress === 'number' && !isNaN(progress) ? progress : 0);
         
         // Don't mark as stalled if progress is 100 - job is completed
         if (progressValue < 100) {
@@ -385,7 +456,7 @@ export async function getJobStatus(jobId: string): Promise<{
     return {
       id: job.id!,
       state,
-      progress,
+      progress, // Can be number or ChainOfThoughtProgress
       result,
       error: failedReason,
       createdAt: new Date(job.timestamp),

@@ -5,6 +5,7 @@ import aiService from './aiService';
 import { countTokens, calculateAvailableTokens } from '../utils/contextWindowManager';
 import { getDefaultModel } from '../utils/modelUtils';
 import { calculateCostEstimateDetailed } from './monitoringService';
+import { ProgressCallback, MasterAnalysisSummary, ChainOfThoughtProgress } from '../types/progressTypes';
 // ✅ Import constants from config
 import { SLAVE_DISTRIBUTION, HYBRID_MODEL_CONFIG } from '../config/retrievalConfig';
 import { 
@@ -256,7 +257,8 @@ export async function processWithMasterSlave(
     tenantId?: string;
     maxIterations?: number; // Deprecated: Now used only as safety cap
     chunksPerSlave?: number;
-  } = {}
+  } = {},
+  updateProgress?: ProgressCallback
 ): Promise<MasterSlaveRAGResult> {
   // Master-driven iteration: No hard limit, but safety caps apply
   const safetyMaxIterations = options.maxIterations || MAX_SAFETY_ITERATIONS;
@@ -512,6 +514,106 @@ export async function processWithMasterSlave(
       confidence: masterAnalysis.quality.confidence,
       activeSlaves: activeSlaves.length
     });
+
+    // Report master analysis to progress callback
+    if (updateProgress) {
+      const progressPercentage = 50 + Math.min(40, (iteration / MAX_SAFETY_ITERATIONS) * 40);
+      const chunksProcessed = chunksProcessedSoFar;
+      const totalChunks = sortedChunks.length;
+      
+      // Extract first few lines from aggregated response for reasoning preview
+      // Clean up the response text for better display
+      let reasoningPreview = '';
+      if (aggregatedResponse) {
+        // Get first 3 lines, clean up markdown and extra whitespace
+        const lines = aggregatedResponse
+          .split('\n')
+          .map(line => line.trim())
+          .filter(line => line.length > 0 && !line.startsWith('#') && !line.startsWith('*'))
+          .slice(0, 3);
+        reasoningPreview = lines.join(' ').substring(0, 300);
+      }
+      
+      // Create lightweight master analysis summary
+      const masterAnalysisSummary: MasterAnalysisSummary = {
+        confidence: masterAnalysis.quality.confidence,
+        completeness: masterAnalysis.completeness.isComplete,
+        gaps: masterAnalysis.completeness.gaps,
+        issues: masterAnalysis.quality.issues,
+        needsMoreData: masterAnalysis.needsMoreData,
+        reasoning: reasoningPreview || 
+                   `Quality: ${(masterAnalysis.quality.confidence * 100).toFixed(0)}% confidence. ` +
+                   `${masterAnalysis.completeness.isComplete ? 'All required information found' : 'More data needed'}. ` +
+                   `${masterAnalysis.quality.issues.length > 0 ? `Issues: ${masterAnalysis.quality.issues.slice(0, 2).join(', ')}` : 'No issues detected'}.`
+      };
+      
+      // Limit reasoning to 300 characters for preview
+      if (masterAnalysisSummary.reasoning && masterAnalysisSummary.reasoning.length > 300) {
+        masterAnalysisSummary.reasoning = masterAnalysisSummary.reasoning.substring(0, 297) + '...';
+      }
+      
+      // Count unique documents from slave contexts
+      const uniqueDocIds = new Set(
+        slaveContexts.flatMap(s => s.metadata.documentIds)
+      );
+      
+      // Ensure all properties are properly defined and serializable
+      const progressUpdate: ChainOfThoughtProgress = {
+        percentage: Math.round(progressPercentage),
+        step: `iteration-${iteration}`,
+        message: `Iteration ${iteration}: Reviewing findings...`,
+        details: `Confidence: ${(masterAnalysis.quality.confidence * 100).toFixed(0)}% | ` +
+                 `Processed: ${chunksProcessed}/${totalChunks} segments | ` +
+                 `Complete: ${masterAnalysis.completeness.isComplete ? 'Yes' : 'No'}`,
+        metadata: {
+          documentsRetrieved: uniqueDocIds.size,
+          chunksProcessed,
+          totalChunks,
+          iteration,
+          masterAnalysis: {
+            confidence: masterAnalysisSummary.confidence,
+            completeness: masterAnalysisSummary.completeness,
+            gaps: masterAnalysisSummary.gaps || [],
+            issues: masterAnalysisSummary.issues || [],
+            needsMoreData: masterAnalysisSummary.needsMoreData || false,
+            reasoning: masterAnalysisSummary.reasoning || ''
+          }
+        }
+      };
+      
+      // Validate the structure before sending
+      if (!progressUpdate.metadata || !progressUpdate.metadata.masterAnalysis) {
+        logger.error('❌ CRITICAL: Progress update missing metadata or masterAnalysis!', {
+          iteration,
+          hasMetadata: !!progressUpdate.metadata,
+          hasMasterAnalysis: !!progressUpdate.metadata?.masterAnalysis
+        });
+      }
+      
+      // Log the progress update structure before sending
+      logger.info('📊 Sending master-slave iteration progress:', {
+        iteration,
+        percentage: progressUpdate.percentage,
+        step: progressUpdate.step,
+        hasMetadata: !!progressUpdate.metadata,
+        hasMasterAnalysis: !!progressUpdate.metadata?.masterAnalysis,
+        confidence: progressUpdate.metadata?.masterAnalysis?.confidence,
+        completeness: progressUpdate.metadata?.masterAnalysis?.completeness,
+        hasReasoning: !!progressUpdate.metadata?.masterAnalysis?.reasoning,
+        reasoningPreview: progressUpdate.metadata?.masterAnalysis?.reasoning?.substring(0, 50),
+        metadataStructure: JSON.stringify(progressUpdate.metadata).substring(0, 200)
+      });
+      
+      // Force immediate update for iteration progress (bypass throttling)
+      await updateProgress(progressUpdate);
+      
+      // Log after update to verify it was sent
+      logger.info('✅ Master-slave iteration progress sent and stored', {
+        iteration,
+        percentage: progressUpdate.percentage,
+        step: progressUpdate.step
+      });
+    }
 
     aggregationHistory.push({
       iteration,
@@ -2504,7 +2606,20 @@ async function persistSlaveResponsesToRedis(
     });
 
     await redisClient.quit();
-  } catch (error) {
+  } catch (error: any) {
+    const errorMessage = error?.message || String(error) || 'Unknown error';
+    
+    // ✅ Check if it's OOM error - skip retry and don't log as warning
+    if (errorMessage.includes('OOM') || errorMessage.includes('maxmemory')) {
+      logger.debug('⚠️ Redis OOM - skipping slave response persistence (non-critical):', {
+        sessionId,
+        iteration,
+        error: errorMessage
+      });
+      // Don't retry on OOM - it will fail again
+      return;
+    }
+    
     // Non-critical: Log but don't fail the process
     logger.warn('⚠️ Failed to persist slave responses to Redis (non-critical):', error);
   }

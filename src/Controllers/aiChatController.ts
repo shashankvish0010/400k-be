@@ -350,24 +350,61 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
       return res.status(401).json({ success: false, message: 'User not authenticated' });
     }
 
+    // ✅ FIX: Add cache-control headers to prevent HTTP caching (fixes 304 responses)
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+
     // Try queue-based job first
     const jobStatus = await getJobStatus(processingId);
     
     if (jobStatus) {
       // Queue-based job
+      // Ensure progress is properly structured
+      let progressData = jobStatus.progress;
+      
+      // If progress is an object, ensure it's properly formatted
+      if (progressData && typeof progressData === 'object' && !Array.isArray(progressData)) {
+        // Log progress structure for debugging
+        logger.debug('Job progress structure:', {
+          hasPercentage: 'percentage' in progressData,
+          hasStep: 'step' in progressData,
+          hasMessage: 'message' in progressData,
+          hasMetadata: 'metadata' in progressData,
+          metadata: (progressData as any).metadata,
+          masterAnalysis: (progressData as any).metadata?.masterAnalysis
+        });
+        
+        // Ensure metadata structure is correct
+        if ((progressData as any).metadata && typeof (progressData as any).metadata === 'object') {
+          // Metadata exists, ensure masterAnalysis is properly structured if present
+          const metadata = (progressData as any).metadata;
+          if (metadata.masterAnalysis && typeof metadata.masterAnalysis === 'object') {
+            // Master analysis exists - log it for debugging
+            logger.debug('Master analysis found in progress:', {
+              hasConfidence: 'confidence' in metadata.masterAnalysis,
+              hasCompleteness: 'completeness' in metadata.masterAnalysis,
+              hasReasoning: 'reasoning' in metadata.masterAnalysis,
+              reasoning: metadata.masterAnalysis.reasoning?.substring(0, 100)
+            });
+          }
+        }
+      }
+      
       const response: any = {
         success: true,
         data: {
           id: jobStatus.id,
           status: jobStatus.state,
-          progress: jobStatus.progress,
-          createdAt: jobStatus.createdAt,
-          processedAt: jobStatus.processedAt,
-          finishedAt: jobStatus.finishedAt,
+          progress: progressData, // This should be number | ChainOfThoughtProgress
+          timestamp: new Date().toISOString(), // ✅ Add timestamp to break cache
+          createdAt: jobStatus.createdAt?.toISOString(),
+          processedAt: jobStatus.processedAt?.toISOString(),
+          finishedAt: jobStatus.finishedAt?.toISOString(),
           delayed: jobStatus.delayed,
           stalled: jobStatus.stalled,
           waitTime: jobStatus.waitTime,
-          estimatedCompletion: jobStatus.estimatedCompletion
+          estimatedCompletion: jobStatus.estimatedCompletion?.toISOString()
         }
       };
       
