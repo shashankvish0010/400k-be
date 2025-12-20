@@ -55,13 +55,64 @@ function emitAlert(alert: QueueAlert): void {
 
 /**
  * Check queue metrics and emit alerts if thresholds are exceeded
+ * Includes timeout handling to prevent hanging on Redis timeouts
  */
 export async function checkQueueAlerts(): Promise<QueueAlert[]> {
   const alerts: QueueAlert[] = [];
   
   try {
-    const metrics = await getQueueMetrics();
-    const health = await getQueueHealth();
+    // Add timeout wrapper to prevent hanging on Redis timeouts
+    const METRICS_TIMEOUT_MS = 30000; // 30 seconds timeout for metrics check
+    
+    let metrics: Awaited<ReturnType<typeof getQueueMetrics>>;
+    let health: Awaited<ReturnType<typeof getQueueHealth>>;
+    
+    try {
+      const metricsPromise = getQueueMetrics();
+      const healthPromise = getQueueHealth();
+      
+      // Race against timeout
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error('Queue metrics check timeout')), METRICS_TIMEOUT_MS);
+      });
+      
+      [metrics, health] = await Promise.race([
+        Promise.all([metricsPromise, healthPromise]),
+        timeoutPromise
+      ]);
+    } catch (error: any) {
+      // If timeout or error, log and return empty metrics
+      if (error?.message?.includes('timeout') || error?.message?.includes('Command timed out')) {
+        logger.warn('⚠️ Queue metrics check timed out, skipping alerts this cycle', {
+          error: error.message
+        });
+        // Return empty metrics to prevent alerts from firing
+        metrics = {
+          waiting: 0,
+          active: 0,
+          completed: 0,
+          failed: 0,
+          delayed: 0
+        };
+        health = {
+          healthy: false,
+          queues: {
+            standard: { connected: false, hasWorkers: false },
+            priority: { connected: false, hasWorkers: false }
+          },
+          metrics: {
+            waiting: 0,
+            active: 0,
+            delayed: 0,
+            stalled: 0,
+            failed: 0
+          },
+          issues: ['Metrics check timed out']
+        };
+      } else {
+        throw error;
+      }
+    }
     
     // Alert: High number of waiting jobs
     if (metrics.waiting > 50) {

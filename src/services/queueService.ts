@@ -5,86 +5,16 @@
  * Uses Redis for queue storage and job management
  */
 
-import { Queue, QueueOptions, Job, ConnectionOptions } from 'bullmq';
+import { Queue, QueueOptions, Job } from 'bullmq';
 import logger from '../utils/logger';
+import { getBullMQConnection } from './redisConnectionFactory';
 
-// Redis connection configuration
-// BullMQ requires connection options (ioredis style). Always return an object.
-function getRedisConnection(): { host: string; port: number; password?: string; username?: string; tls?: Record<string, unknown> } {
-  const redisUrl = process.env.REDIS_URL;
-  const useTlsFlag = (process.env.REDIS_TLS || '').toLowerCase() === 'true';
-
-  // Parse URL into connection options so we control TLS explicitly
-  const buildConnectionFromUrl = (urlStr: string) => {
-    const url = new URL(urlStr);
-    const isRediss = url.protocol === 'rediss:';
-    const useTls = useTlsFlag || isRediss;
-    return {
-      host: url.hostname,
-      port: url.port ? parseInt(url.port, 10) : 6379,
-      username: url.username || undefined,
-      password: url.password || undefined,
-      tls: useTls ? {} : undefined
-    };
-  };
-
-  if (redisUrl) {
-    try {
-      const conn = buildConnectionFromUrl(redisUrl);
-      logger.debug('Using REDIS_URL for BullMQ connection', {
-        host: conn.host,
-        port: conn.port,
-        tls: !!conn.tls
-      });
-      return conn;
-    } catch (err) {
-      logger.warn('⚠️ Failed to parse REDIS_URL; falling back to env host/port', err);
-    }
-  }
-  
-  logger.warn('⚠️ REDIS_URL not set, falling back to REDIS_HOST/REDIS_PORT');
-  const connection: { host: string; port: number; password?: string; username?: string; tls?: Record<string, unknown> } = {
-    host: process.env.REDIS_HOST || 'localhost',
-    port: parseInt(process.env.REDIS_PORT || '6379', 10)
-  };
-  
-  if (process.env.REDIS_PASSWORD) {
-    connection.password = process.env.REDIS_PASSWORD;
-  }
-  if (process.env.REDIS_USERNAME) {
-    connection.username = process.env.REDIS_USERNAME;
-  }
-  if (useTlsFlag) {
-    connection.tls = {};
-  }
-  
-  return connection;
-}
-
-// Lazy initialization - get connection when needed
-let redisConnection: string | { host: string; port: number; password?: string } | null = null;
-
-function getRedisConnectionLazy() {
-  if (!redisConnection) {
-    redisConnection = getRedisConnection();
-    logger.info('🔌 BullMQ Redis connection configured', {
-      hasUrl: !!process.env.REDIS_URL,
-      hasHost: !!process.env.REDIS_HOST
-    });
-  }
-  return redisConnection;
-}
-
-// Queue options - use lazy initialization with optimized connection settings
+// Queue options - use connection factory for proper ioredis configuration
 const getQueueOptions = (): QueueOptions => {
-  const connection = getRedisConnectionLazy();
-  
-  // BullMQ ConnectionOptions accepts string (URL) or object with basic Redis connection properties
-  // Advanced ioredis options are handled internally by BullMQ
-  const connectionOptions: ConnectionOptions = connection as ConnectionOptions;
+  const connection = getBullMQConnection();
   
   return {
-    connection: connectionOptions,
+    connection,
     defaultJobOptions: {
       attempts: 3,
       backoff: {

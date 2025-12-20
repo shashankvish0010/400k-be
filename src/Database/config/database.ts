@@ -32,12 +32,14 @@ export const AppDataSource = new DataSource({
   ],
   migrations: ['src/Database/migrations/**/*.ts'],
   subscribers: ['src/Database/subscribers/**/*.ts'],
-  // Connection pool settings optimized for memory constraints
+  // Connection pool settings optimized for memory constraints and remote connections
   extra: {
     max: 5, // Reduced from 20 to save memory
     min: 1, // Reduced from 2
     idleTimeoutMillis: 30000, // 30 seconds - reduced from 5 minutes
-    connectionTimeoutMillis: 10000, // 10 seconds - reduced from 1 minute
+    // Increased connection timeout for remote databases (30 seconds)
+    // This accounts for network latency and SSL handshake time
+    connectionTimeoutMillis: parseInt(process.env.DB_CONNECTION_TIMEOUT || '30000', 10),
     // Additional settings for better connection management
     keepAlive: true,
     keepAliveInitialDelayMillis: 10000, // 10 seconds

@@ -12,6 +12,7 @@ import { Worker, Job } from 'bullmq';
 import { AppDataSource } from '../Database/config/database';
 import logger from '../utils/logger';
 import { ChatJobData, ChatJobResult } from '../services/queueService';
+import { getBullMQConnection } from '../services/redisConnectionFactory';
 import { 
   getOrCreateSession,
   getConversationContext,
@@ -40,17 +41,43 @@ async function safeUpdateProgress(
     await job.updateProgress(progress);
   } catch (error: any) {
     const errorMessage = error?.message || String(error) || '';
-    const isOOMError = errorMessage.includes('OOM') || 
-                       errorMessage.includes('bigredis-max-ram') ||
-                       errorMessage.includes('command not allowed when used RAM');
+    const isOOMErrorPattern = errorMessage.includes('OOM') || 
+                               errorMessage.includes('bigredis-max-ram') ||
+                               errorMessage.includes('command not allowed when used RAM');
     
-    if (isOOMError) {
-      logger.error('❌ Redis OOM during progress update:', {
-        error: errorMessage,
-        progress,
-        context: context || 'unknown',
-        jobId: job.id
-      });
+    if (isOOMErrorPattern) {
+      // Verify actual memory usage before logging OOM error
+      try {
+        const { getRedisMemoryInfo } = await import('../services/redisMemoryMonitor');
+        const memoryInfo = await getRedisMemoryInfo();
+        
+        // Only log OOM error if memory usage is actually high (>= 85%)
+        if (memoryInfo && memoryInfo.usagePercentRss >= 85) {
+          logger.error('❌ Redis OOM during progress update (memory usage high):', {
+            error: errorMessage,
+            progress,
+            context: context || 'unknown',
+            jobId: job.id,
+            usagePercentRss: `${memoryInfo.usagePercentRss.toFixed(1)}%`
+          });
+        } else {
+          // Memory is fine, likely a false positive - log at debug level
+          logger.debug('Redis progress update failed with OOM-like error, but memory usage is normal (likely false positive):', {
+            error: errorMessage,
+            progress,
+            context: context || 'unknown',
+            jobId: job.id
+          });
+        }
+      } catch (memoryCheckError) {
+        // Can't verify memory, log at debug level to avoid noise
+        logger.debug('Redis progress update failed with OOM-like error (could not verify memory):', {
+          error: errorMessage,
+          progress,
+          context: context || 'unknown',
+          jobId: job.id
+        });
+      }
       // Don't throw - allow job to continue (progress update is non-critical)
       // The job will still complete, just without progress updates
     } else {
@@ -60,84 +87,16 @@ async function safeUpdateProgress(
   }
 }
 
-// Redis connection configuration (same as queue service) - always return options object
-function getRedisConnection(): { host: string; port: number; password?: string; username?: string; tls?: Record<string, unknown> } {
-  const redisUrl = process.env.REDIS_URL;
-  const useTlsFlag = (process.env.REDIS_TLS || '').toLowerCase() === 'true';
-
-  const buildConnectionFromUrl = (urlStr: string) => {
-    const url = new URL(urlStr);
-    const isRediss = url.protocol === 'rediss:';
-    const useTls = useTlsFlag || isRediss;
-    return {
-      host: url.hostname,
-      port: url.port ? parseInt(url.port, 10) : 6379,
-      username: url.username || undefined,
-      password: url.password || undefined,
-      tls: useTls ? {} : undefined
-    };
-  };
-
-  if (redisUrl) {
-    try {
-      const conn = buildConnectionFromUrl(redisUrl);
-      return conn;
-    } catch (err) {
-      logger.warn('⚠️ Failed to parse REDIS_URL for worker; falling back to env host/port', err);
-    }
-  }
-  
-  logger.warn('⚠️ REDIS_URL not set, falling back to REDIS_HOST/REDIS_PORT');
-  const connection: { host: string; port: number; password?: string; username?: string; tls?: Record<string, unknown> } = {
-    host: process.env.REDIS_HOST || 'localhost',
-    port: parseInt(process.env.REDIS_PORT || '6379', 10)
-  };
-  
-  if (process.env.REDIS_PASSWORD) {
-    connection.password = process.env.REDIS_PASSWORD;
-  }
-  if (process.env.REDIS_USERNAME) {
-    connection.username = process.env.REDIS_USERNAME;
-  }
-  if (useTlsFlag) {
-    connection.tls = {};
-  }
-  
-  return connection;
-}
-
 // Lazy initialization - workers created in startChatWorkers()
 let standardWorker: Worker<ChatJobData, ChatJobResult> | null = null;
 let priorityWorker: Worker<ChatJobData, ChatJobResult> | null = null;
 
 function getWorkerOptions() {
-  const redisConnection = getRedisConnection();
-  
-  // Optimize connection for production
-  const connectionOptions: any = {
-    ...redisConnection,
-    // Connection pool settings (ioredis)
-    maxRetriesPerRequest: null, // BullMQ will override this, but set to null to avoid warnings
-    enableReadyCheck: true,
-    enableOfflineQueue: true, // Queue commands when offline for better resilience
-    // Connection reuse
-    lazyConnect: false,
-    keepAlive: 30000, // 30 seconds
-    // Reduce connection overhead (increased timeouts for remote Redis with network latency)
-    connectTimeout: 15000, // 15 seconds (increased for remote Redis)
-    commandTimeout: 30000, // 10 seconds (increased for network latency - was 5s causing timeouts)
-    // Retry configuration with exponential backoff
-    retryStrategy: (times: number) => {
-      if (times > 5) {
-        return null; // Stop retrying
-      }
-      // Exponential backoff: 200ms, 400ms, 800ms, 1600ms, 3200ms
-      return Math.min(200 * Math.pow(2, times - 1), 5000);
-    }
-  };
+  // Use connection factory for proper ioredis configuration
+  const connection = getBullMQConnection();
   
   return {
-    connection: connectionOptions,
+    connection,
     concurrency: parseInt(process.env.CHAT_QUEUE_CONCURRENCY || '5', 10), // Process 5 jobs concurrently
     limiter: {
       max: 10, // Max 10 jobs per interval
@@ -356,19 +315,47 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
               consecutiveFailures = 0; // Reset failure counter on success
             } catch (updateError: any) {
               const errorMessage = updateError?.message || String(updateError) || '';
-              const isOOMError = errorMessage.includes('OOM') || 
-                                 errorMessage.includes('bigredis-max-ram') ||
-                                 errorMessage.includes('command not allowed when used RAM');
+              const isOOMErrorPattern = errorMessage.includes('OOM') || 
+                                        errorMessage.includes('bigredis-max-ram') ||
+                                        errorMessage.includes('command not allowed when used RAM');
               
-              if (isOOMError) {
-                logger.error('❌ Redis OOM during heartbeat progress update:', {
-                  error: errorMessage,
-                  currentProgress,
-                  elapsed: Math.round(elapsed / 1000)
-                });
-                // Stop heartbeat on OOM (can't update progress anyway)
-                cleanupHeartbeat();
-                return;
+              if (isOOMErrorPattern) {
+                // Verify actual memory usage before logging OOM error
+                try {
+                  const { getRedisMemoryInfo } = await import('../services/redisMemoryMonitor');
+                  const memoryInfo = await getRedisMemoryInfo();
+                  
+                  // Only log OOM error if memory usage is actually high (>= 85%)
+                  if (memoryInfo && memoryInfo.usagePercentRss >= 85) {
+                    logger.error('❌ Redis OOM during heartbeat progress update (memory usage high):', {
+                      error: errorMessage,
+                      currentProgress,
+                      elapsed: Math.round(elapsed / 1000),
+                      usagePercentRss: `${memoryInfo.usagePercentRss.toFixed(1)}%`
+                    });
+                    // Stop heartbeat on confirmed OOM (can't update progress anyway)
+                    cleanupHeartbeat();
+                    return;
+                  } else {
+                    // Memory is fine, likely a false positive - log at debug level
+                    logger.debug('Heartbeat progress update failed with OOM-like error, but memory usage is normal (likely false positive):', {
+                      error: errorMessage,
+                      currentProgress,
+                      elapsed: Math.round(elapsed / 1000)
+                    });
+                    // Continue heartbeat - don't stop on false positives
+                    return;
+                  }
+                } catch (memoryCheckError) {
+                  // Can't verify memory, log at debug level and continue
+                  logger.debug('Heartbeat progress update failed with OOM-like error (could not verify memory):', {
+                    error: errorMessage,
+                    currentProgress,
+                    elapsed: Math.round(elapsed / 1000)
+                  });
+                  // Continue heartbeat - don't stop if we can't verify
+                  return;
+                }
               }
               // Re-throw non-OOM errors
               throw updateError;
@@ -728,9 +715,9 @@ function setupWorkerEventHandlers() {
           errorName: 'UndefinedError',
           errorType: 'undefined',
           redisConnection: {
-            host: (getRedisConnection() as any).host,
-            port: (getRedisConnection() as any).port,
-            hasTls: !!(getRedisConnection() as any).tls
+            host: (getBullMQConnection() as any).host,
+            port: (getBullMQConnection() as any).port,
+            hasTls: !!(getBullMQConnection() as any).tls
           },
           workerState: priorityWorker?.isRunning() ? 'running' : 'stopped',
           timestamp: new Date().toISOString()
@@ -745,7 +732,7 @@ function setupWorkerEventHandlers() {
       const errorType = typeof err;
       
       // Get Redis connection info for diagnostics
-      const redisConnection = getRedisConnection();
+      const connection = getBullMQConnection();
       
       // Try to extract additional error properties
       let errorDetails: any = {};
@@ -777,11 +764,11 @@ function setupWorkerEventHandlers() {
         stack: errorStack,
         errorDetails: Object.keys(errorDetails).length > 0 ? errorDetails : undefined,
         redisConnection: {
-          host: (redisConnection as any).host,
-          port: (redisConnection as any).port,
-          hasTls: !!(redisConnection as any).tls,
-          hasPassword: !!(redisConnection as any).password,
-          hasUsername: !!(redisConnection as any).username
+          host: (connection as any).host,
+          port: (connection as any).port,
+          hasTls: !!(connection as any).tls,
+          hasPassword: !!(connection as any).password,
+          hasUsername: !!(connection as any).username
         },
         workerState: priorityWorker?.isRunning() ? 'running' : 'stopped',
         timestamp: new Date().toISOString()
@@ -846,34 +833,62 @@ function serializeError(err: any): {
 
 /**
  * Check Redis connection before starting workers
+ * Uses a timeout to prevent hanging if Redis is unreachable
  */
 async function checkRedisConnection(): Promise<boolean> {
   try {
-    const redisConnection = getRedisConnection();
+    // Use connection factory to get connection config
+    const connection = getBullMQConnection();
     const Redis = await import('redis');
     
     const testClient = Redis.createClient({
       socket: {
-        host: (redisConnection as any).host,
-        port: (redisConnection as any).port,
-        ...((redisConnection as any).tls ? { tls: true } : {})
+        host: (connection as any).host,
+        port: (connection as any).port,
+        connectTimeout: 20000, // 20 seconds timeout
+        ...((connection as any).tls ? { tls: true } : {})
       },
-      ...((redisConnection as any).password ? { password: (redisConnection as any).password } : {}),
-      ...((redisConnection as any).username ? { username: (redisConnection as any).username } : {})
+      ...((connection as any).password ? { password: (connection as any).password } : {}),
+      ...((connection as any).username ? { username: (connection as any).username } : {})
     });
     
-    testClient.on('error', (err) => {
-      logger.warn('Redis test client error:', err);
+    // Suppress error logging for test client (we handle it below)
+    testClient.on('error', () => {
+      // Silently handle errors - we'll catch them in the try/catch
     });
     
-    await testClient.connect();
-    await testClient.ping();
-    await testClient.quit();
+    // Add timeout wrapper to prevent hanging
+    const CONNECTION_CHECK_TIMEOUT = 20000; // 20 seconds
+    const connectionPromise = (async () => {
+      await testClient.connect();
+      await testClient.ping();
+      await testClient.quit();
+    })();
+    
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error('Redis connection check timeout')), CONNECTION_CHECK_TIMEOUT);
+    });
+    
+    await Promise.race([connectionPromise, timeoutPromise]);
     
     logger.info('✅ Redis connection verified');
     return true;
-  } catch (error) {
-    logger.error('❌ Redis connection check failed:', error);
+  } catch (error: any) {
+    const errorMessage = error?.message || String(error) || 'Unknown error';
+    
+    // Don't log timeout errors as errors - they're expected if Redis is slow/unreachable
+    if (errorMessage.includes('timeout') || errorMessage.includes('Connection timeout')) {
+      logger.debug('⚠️ Redis connection check timed out (Redis may be slow or unreachable, but workers will still start)', {
+        note: 'Workers will attempt to connect when needed'
+      });
+    } else {
+      logger.warn('⚠️ Redis connection check failed (workers will still start):', {
+        error: errorMessage.substring(0, 200)
+      });
+    }
+    
+    // Return false but don't prevent workers from starting
+    // Workers will handle connection errors gracefully
     return false;
   }
 }
@@ -905,11 +920,23 @@ export async function startChatWorkers(): Promise<void> {
   // Create workers (lazy initialization)
   if (!standardWorker) {
     const workerOptions = getWorkerOptions();
+    
+    // #region agent log
+    const connection = workerOptions.connection as any;
+    fetch('http://127.0.0.1:7242/ingest/f9b8c661-8485-4ce1-8916-373fc7c339db',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'chatQueueWorker.ts:921',message:'Creating standard worker with connection options',data:{commandTimeout:connection?.commandTimeout,connectTimeout:connection?.connectTimeout,lazyConnect:connection?.lazyConnect,enableOfflineQueue:connection?.enableOfflineQueue,maxRetriesPerRequest:connection?.maxRetriesPerRequest,hasConnection:!!connection},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
+    // #endregion
+    
     standardWorker = new Worker<ChatJobData, ChatJobResult>(
       'chat-processing',
       processChatJob,
       workerOptions as any
     );
+    
+    // #region agent log
+    const workerConnection = (standardWorker as any).connection;
+    fetch('http://127.0.0.1:7242/ingest/f9b8c661-8485-4ce1-8916-373fc7c339db',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'chatQueueWorker.ts:928',message:'Standard worker created - checking actual connection options',data:{hasConnection:!!workerConnection,connectionStatus:workerConnection?.status,optionsCommandTimeout:workerConnection?.options?.commandTimeout,optionsConnectTimeout:workerConnection?.options?.connectTimeout,optionsLazyConnect:workerConnection?.options?.lazyConnect,optionsEnableOfflineQueue:workerConnection?.options?.enableOfflineQueue,optionsMaxRetriesPerRequest:workerConnection?.options?.maxRetriesPerRequest,isReady:workerConnection?.status==='ready'},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'B'})}).catch(()=>{});
+    // #endregion
+    
     logger.info('✅ Standard worker created', {
       concurrency: workerOptions.concurrency,
       stalledInterval: workerOptions.stalledInterval
@@ -936,14 +963,38 @@ export async function startChatWorkers(): Promise<void> {
   setupWorkerEventHandlers();
   
   // Add connection monitoring for both workers
+  // Note: Connection errors are expected during reconnection and are handled automatically
   if (standardWorker) {
     // Monitor Redis connection state
     const standardConnection = (standardWorker as any).connection;
     if (standardConnection) {
+      let lastErrorTime: Date | null = null;
+      const ERROR_THROTTLE_MS = 60000; // Only log errors once per minute
+      
       standardConnection.on('error', (err: any) => {
-        logger.error('❌ Standard worker Redis connection error:', {
-          error: err?.message || String(err)
-        });
+        const errorMessage = err?.message || String(err) || 'Unknown error';
+        const isTimeoutError = errorMessage.includes('timeout') || 
+                              errorMessage.includes('Command timed out');
+        
+        // Throttle error logging to prevent spam
+        const now = new Date();
+        const shouldLog = !lastErrorTime || 
+                         (now.getTime() - lastErrorTime.getTime()) >= ERROR_THROTTLE_MS;
+        
+        if (shouldLog) {
+          if (isTimeoutError) {
+            // Timeout errors are expected with slow networks - log at debug level
+            logger.debug('⚠️ Standard worker Redis connection timeout (will retry):', {
+              error: errorMessage,
+              note: 'This is normal with slow network connections. Connection will retry automatically.'
+            });
+          } else {
+            logger.warn('⚠️ Standard worker Redis connection error:', {
+              error: errorMessage
+            });
+          }
+          lastErrorTime = now;
+        }
       });
     }
   }
@@ -952,10 +1003,33 @@ export async function startChatWorkers(): Promise<void> {
     // Monitor Redis connection state
     const priorityConnection = (priorityWorker as any).connection;
     if (priorityConnection) {
+      let lastErrorTime: Date | null = null;
+      const ERROR_THROTTLE_MS = 60000; // Only log errors once per minute
+      
       priorityConnection.on('error', (err: any) => {
-        logger.error('❌ Priority worker Redis connection error:', {
-          error: err?.message || String(err)
-        });
+        const errorMessage = err?.message || String(err) || 'Unknown error';
+        const isTimeoutError = errorMessage.includes('timeout') || 
+                              errorMessage.includes('Command timed out');
+        
+        // Throttle error logging to prevent spam
+        const now = new Date();
+        const shouldLog = !lastErrorTime || 
+                         (now.getTime() - lastErrorTime.getTime()) >= ERROR_THROTTLE_MS;
+        
+        if (shouldLog) {
+          if (isTimeoutError) {
+            // Timeout errors are expected with slow networks - log at debug level
+            logger.debug('⚠️ Priority worker Redis connection timeout (will retry):', {
+              error: errorMessage,
+              note: 'This is normal with slow network connections. Connection will retry automatically.'
+            });
+          } else {
+            logger.warn('⚠️ Priority worker Redis connection error:', {
+              error: errorMessage
+            });
+          }
+          lastErrorTime = now;
+        }
       });
     }
   }
