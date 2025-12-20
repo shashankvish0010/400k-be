@@ -620,22 +620,43 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
       // Too many parties - use simple terms query
       const parties = querySpec.parties.slice(0, maxPartiesForTerms);
       logger.warn(`⚠️ Too many parties (${querySpec.parties.length}), using terms query with ${parties.length} parties`);
+      // Search in parties field
       filters.push({
         terms: {
           parties: parties
+        }
+      });
+      // Also search in text field
+      filters.push({
+        multi_match: {
+          query: parties.join(' '),
+          fields: ['text^2'],
+          type: 'phrase',
+          operator: 'or'
         }
       });
     } else if (querySpec.parties.length > maxPartiesForClauses) {
       // Medium number - use terms query (more efficient than individual clauses)
       const parties = querySpec.parties.slice(0, maxPartiesForTerms);
       logger.warn(`⚠️ Many parties (${querySpec.parties.length}), using terms query with ${parties.length} parties to prevent clause overflow`);
+      // Search in parties field
       filters.push({
         terms: {
           parties: parties
         }
       });
+      // Also search in text field
+      filters.push({
+        multi_match: {
+          query: parties.join(' '),
+          fields: ['text^2'],
+          type: 'phrase',
+          operator: 'or'
+        }
+      });
     } else {
       // Small number - use flexible matching with individual clauses
+      // Search in both parties field AND text field to catch mentions not in parties field
       const parties = querySpec.parties.slice(0, maxPartiesForClauses);
       const partyClauses = parties.flatMap(party => [
       {
@@ -659,6 +680,21 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
             operator: 'or'
           }
         }
+      },
+      // Also search in text field
+      {
+        match_phrase: {
+          text: party
+        }
+      },
+      {
+        match: {
+          text: {
+            query: party,
+            fuzziness: 'AUTO',
+            operator: 'or'
+          }
+        }
       }
     ]);
 
@@ -666,9 +702,18 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
       const totalClauses = partyClauses.length;
       if (totalClauses > MAX_OPENSEARCH_CLAUSES) {
         logger.warn(`⚠️ Party clauses (${totalClauses}) would exceed limit, using terms query instead`);
+        // Use both terms and multi_match for text field
         filters.push({
           terms: {
             parties: parties
+          }
+        });
+        filters.push({
+          multi_match: {
+            query: parties.join(' '),
+            fields: ['text^2'],
+            type: 'phrase',
+            operator: 'or'
           }
         });
       } else {
@@ -875,9 +920,7 @@ export async function searchChunksByVector(
 
     // Build filters array
     const filters: any[] = [];
-    if (options.tenantId) {
-      filters.push({ term: { tenant_id: options.tenantId } });
-    }
+    // tenant_id filter removed - field doesn't exist in OpenSearch index
     if (effectiveDocId) {
       // If QuerySpec has multiple doc_refs, use terms query for multiple docs
       if (options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 1) {
@@ -1028,12 +1071,10 @@ export async function searchChunksByText(
   }
 
   // Build filters array
-  // Note: tenant_id, doc_id, and s3_key are keyword type in the index mapping,
+  // Note: doc_id, and s3_key are keyword type in the index mapping,
   // so we query them directly without .keyword suffix
   const filters: any[] = [];
-  if (options.tenantId) {
-    filters.push({ term: { tenant_id: options.tenantId } });
-  }
+  // tenant_id filter removed - field doesn't exist in OpenSearch index
   if (docIdsToSearch.length > 0) {
     if (docIdsToSearch.length > 1) {
       filters.push({ terms: { doc_id: docIdsToSearch } });
@@ -1396,7 +1437,7 @@ function buildEntityBasedQuery(
     }
   }
   
-  // 2. Parties - match_phrase on parties field
+  // 2. Parties - match_phrase on parties field AND text field
   // Phase 1: Slice parties based on budget BEFORE generating clauses
   if (querySpec?.parties && querySpec.parties.length > 0) {
     // Apply budget slicing: use the smaller of partyBudget or MAX_ENTITIES_PER_QUERY
@@ -1413,26 +1454,45 @@ function buildEntityBasedQuery(
       const rc = querySpec.retrievalCharacteristics;
       const partiesInMust = rc?.partiesInMust === true;
       
+      // Search in parties field
       const partyQuery = {
         terms: {
           parties: parties
         }
       };
       
+      // Also search in text field to catch mentions not in parties field
+      const partyTextQuery = {
+        multi_match: {
+          query: parties.join(' '),
+          fields: ['text^2'],
+          type: 'phrase',
+          operator: 'or'
+        }
+      };
+      
       if (partiesInMust) {
-        mustClauses.push(partyQuery);
+        mustClauses.push(partyQuery, partyTextQuery);
       } else {
-        shouldClauses.push(partyQuery);
+        shouldClauses.push(partyQuery, partyTextQuery);
       }
       
       logger.warn(`⚠️ Too many parties (${querySpec.parties.length}), using terms query instead of individual clauses. Limited to ${parties.length}.`);
     } else {
       // Use individual match_phrase clauses for smaller sets
-      const partyClauses = parties.map(party => ({
-        match_phrase: {
-          parties: party
+      // Search in both parties field and text field
+      const partyClauses = parties.flatMap(party => [
+        {
+          match_phrase: {
+            parties: party
+          }
+        },
+        {
+          match_phrase: {
+            text: party
+          }
         }
-      }));
+      ]);
       
       const rc = querySpec.retrievalCharacteristics;
       const partiesInMust = rc?.partiesInMust === true;
@@ -1764,9 +1824,7 @@ export async function searchChunksHybrid(
 
     // Build filters array
     const filters: any[] = [];
-    if (options.tenantId) {
-      filters.push({ term: { tenant_id: options.tenantId } });
-    }
+    // tenant_id filter removed - field doesn't exist in OpenSearch index
     if (effectiveDocId) {
       // If QuerySpec has multiple doc_refs, use terms query for multiple docs
       if (options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 1) {
@@ -2310,9 +2368,7 @@ export async function searchChunksExhaustive(
 
     // Build filters array
     const filters: any[] = [];
-    if (options.tenantId) {
-      filters.push({ term: { tenant_id: options.tenantId } });
-    }
+    // tenant_id filter removed - field doesn't exist in OpenSearch index
     if (effectiveDocId) {
       if (options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 1) {
         filters.push({ terms: { doc_id: options.querySpec.doc_refs } });
@@ -2715,10 +2771,7 @@ export async function searchChunksDeterministic(
     // Build MUST filters (deterministic, no scoring)
     const mustFilters: any[] = [];
     
-    // 1. Tenant filter
-    if (options.tenantId) {
-      mustFilters.push({ term: { tenant_id: options.tenantId } });
-    }
+    // 1. Tenant filter removed - field doesn't exist in OpenSearch index
     
     // 2. Doc ID filter (if specified)
     const effectiveDocId = querySpec.doc_refs && querySpec.doc_refs.length > 0
@@ -2817,7 +2870,8 @@ export async function searchChunksDeterministic(
     // 4. Date range filter will be handled in final query building (to separate required vs flexible filters)
     
     // Calculate required filters that will be added later
-    const requiredFiltersCount = (options.tenantId ? 1 : 0) + (effectiveDocId ? 1 : 0) + (querySpec.date_range ? 1 : 0);
+    // tenant_id filter removed - field doesn't exist in OpenSearch index
+    const requiredFiltersCount = (effectiveDocId ? 1 : 0) + (querySpec.date_range ? 1 : 0);
     
     // Calculate total clause count BEFORE building nested structures
     // Account for:
@@ -2996,11 +3050,9 @@ export async function searchChunksDeterministic(
     }
     
     // Build query structure: Use should at top level if useShouldClause is true
-    // Separate required filters (tenant, doc_id) from flexible filters (parties, identifiers)
+    // Separate required filters (doc_id) from flexible filters (parties, identifiers)
     const requiredFilters: any[] = [];
-    if (options.tenantId) {
-      requiredFilters.push({ term: { tenant_id: options.tenantId } });
-    }
+    // tenant_id filter removed - field doesn't exist in OpenSearch index
     if (effectiveDocId) {
       if (querySpec.doc_refs && querySpec.doc_refs.length > 1) {
         requiredFilters.push({ terms: { doc_id: querySpec.doc_refs } });
@@ -3048,7 +3100,7 @@ export async function searchChunksDeterministic(
     // Phase 3: Build flat structure: filter for constraints, must for strict matches, should for boosting
     const boolQuery: any = {};
     
-    // Use filter for required constraints (tenantId, docId, date_range)
+    // Use filter for required constraints (docId, date_range)
     if (requiredFilters.length > 0) {
       boolQuery.filter = requiredFilters;
     }
@@ -3679,9 +3731,8 @@ export async function searchDocuments(
             }
           }
         ],
-        filter: [
-          ...(options.tenantId ? [{ term: { tenant_id: options.tenantId } }] : [])
-        ]
+        filter: []
+        // tenant_id filter removed - field doesn't exist in OpenSearch index
       }
     },
     ...(options.minScore ? { min_score: options.minScore } : {})
@@ -3781,72 +3832,7 @@ export async function getDocumentChunks(
     });
   }
 
-  // If still no results and tenantId is provided, try with tenant_id filter as fallback
-  if ((response.hits?.hits?.length || 0) === 0 && options.tenantId) {
-    logger.info(`⚠️ No chunks found without tenant filter, trying with tenant_id filter...`);
-    // Try doc_id with tenant filter first
-    body = {
-      size: options.size || 1000,
-      query: {
-        bool: {
-          must: [
-            { term: { doc_id: docId } }
-          ],
-          filter: [
-            { term: { tenant_id: options.tenantId } }
-          ]
-        }
-      },
-      sort: [
-        { page_start: { order: 'asc' } },
-        { created_at: { order: 'asc' } }
-      ]
-    };
-    
-    response = await request(`/${CHUNKS_INDEX}/_search`, {
-      method: 'POST',
-      body: JSON.stringify(body)
-    });
-    
-    logger.info(`📊 getDocumentChunks response (by doc_id, with tenant filter):`, {
-      totalHits: response.hits?.total?.value || response.hits?.total || 0,
-      hitsLength: response.hits?.hits?.length || 0,
-      docId
-    });
-    
-    // If still nothing and s3Key is available, try s3_key with tenant filter
-    if ((response.hits?.hits?.length || 0) === 0 && options.s3Key) {
-      logger.info(`⚠️ No chunks found by doc_id with tenant filter, trying s3_key with tenant filter...`);
-      body = {
-        size: options.size || 1000,
-        query: {
-          bool: {
-            must: [
-              { term: { s3_key: options.s3Key } }
-            ],
-            filter: [
-              { term: { tenant_id: options.tenantId } }
-            ]
-          }
-        },
-        sort: [
-          { page_start: { order: 'asc' } },
-          { created_at: { order: 'asc' } }
-        ]
-      };
-      
-      response = await request(`/${CHUNKS_INDEX}/_search`, {
-        method: 'POST',
-        body: JSON.stringify(body)
-      });
-      
-      logger.info(`📊 getDocumentChunks response (by s3_key, with tenant filter):`, {
-        totalHits: response.hits?.total?.value || response.hits?.total || 0,
-        hitsLength: response.hits?.hits?.length || 0,
-        s3Key: options.s3Key
-      });
-    }
-  }
+  // tenant_id filter fallback removed - field doesn't exist in OpenSearch index
 
   const results = response.hits.hits.map((hit: any) => ({
     _id: hit._id, // OpenSearch document ID for deduplication
@@ -3892,10 +3878,8 @@ export async function deleteDocumentChunks(docId: string, tenantId?: string): Pr
       bool: {
         must: [
           { term: { doc_id: docId } }
-        ],
-        ...(tenantId ? {
-          filter: [{ term: { tenant_id: tenantId } }]
-        } : {})
+        ]
+        // tenant_id filter removed - field doesn't exist in OpenSearch index
       }
     }
   };

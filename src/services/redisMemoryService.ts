@@ -187,11 +187,34 @@ export async function getOrCreateMemory(sessionId: string): Promise<ChatMemory> 
 }
 
 /**
+ * Check if we should skip Redis operations due to critical memory
+ */
+async function shouldSkipRedisOperations(): Promise<boolean> {
+  try {
+    const { getRedisMemoryInfo } = await import('./redisMemoryMonitor');
+    const memoryInfo = await getRedisMemoryInfo();
+    
+    if (memoryInfo && (memoryInfo.status === 'critical' || memoryInfo.usagePercentRss >= 90)) {
+      return true; // Skip Redis operations if memory is critical
+    }
+    return false;
+  } catch (error) {
+    return false; // If we can't check, proceed (might fail but that's handled)
+  }
+}
+
+/**
  * Hydrate memory from DB to Redis (called when session is opened)
  */
 export async function hydrateMemoryToRedis(sessionId: string, memory?: ChatMemory): Promise<void> {
   const redisClientForHydration = await getRedisClient();
   if (!redisClientForHydration || !isRedisAvailable()) {
+    return;
+  }
+  
+  // Check if memory is critical before attempting operation
+  if (await shouldSkipRedisOperations()) {
+    logger.debug('⚠️ Skipping Redis hydration - memory is critical, will use DB only', { sessionId });
     return;
   }
   
@@ -214,10 +237,17 @@ export async function hydrateMemoryToRedis(sessionId: string, memory?: ChatMemor
     };
     
     // Store in Redis with no expiration (will be managed by cron job)
-    await executeRedisCommand(
+    const result = await executeRedisCommand(
       (c) => c.set(memoryKey, JSON.stringify(memoryData)),
       undefined
     );
+    
+    // ✅ FIX: Check if operation actually succeeded before logging success
+    if (result === undefined) {
+      logger.debug('⚠️ Failed to hydrate memory to Redis (OOM or error), will use DB fallback', { sessionId });
+      return; // Don't log success if it failed
+    }
+    
     logger.debug('💾 Hydrated memory to Redis', { sessionId });
   } catch (error) {
     logger.warn('⚠️ Failed to hydrate memory to Redis:', error);
@@ -235,6 +265,29 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
   const redisClientForUpdate = await getRedisClient();
   if (!redisClientForUpdate || !isRedisAvailable()) {
     // Fallback to DB if Redis not available
+    await executeWithDbRetry(async () => {
+      const memoryRepo = AppDataSource.getRepository(ChatMemory);
+      const memory = await getOrCreateMemory(sessionId);
+      
+      if (updates.documents !== undefined) {
+        memory.documents = updates.documents;
+      }
+      if (updates.conversationSummary !== undefined) {
+        memory.conversationSummary = updates.conversationSummary;
+      }
+      if (updates.queryHistory !== undefined) {
+        memory.queryHistory = updates.queryHistory;
+      }
+      memory.lastUpdated = new Date();
+      await memoryRepo.save(memory);
+    });
+    return;
+  }
+  
+  // Check if memory is critical before attempting operation
+  if (await shouldSkipRedisOperations()) {
+    logger.debug('⚠️ Skipping Redis update - memory is critical, falling back to DB', { sessionId });
+    // Fallback to DB
     await executeWithDbRetry(async () => {
       const memoryRepo = AppDataSource.getRepository(ChatMemory);
       const memory = await getOrCreateMemory(sessionId);
@@ -321,7 +374,7 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
     // If executeRedisCommand returns undefined, Redis operation failed (OOM or other error)
     if (redisResult === undefined) {
       // Redis save failed - fallback to DB
-      logger.warn('⚠️ Redis save failed, falling back to database', { sessionId });
+      logger.warn('⚠️ Redis save failed (OOM or error), falling back to database', { sessionId });
       await executeWithDbRetry(async () => {
         const memoryRepo = AppDataSource.getRepository(ChatMemory);
         const memory = await getOrCreateMemory(sessionId);
@@ -339,7 +392,7 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
         await memoryRepo.save(memory);
         logger.info('✅ Fallback: Saved memory to database', { sessionId });
       });
-      return;
+      return; // Don't log success if Redis failed
     }
     
     logger.debug('💾 Updated memory in Redis', { sessionId });

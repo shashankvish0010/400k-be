@@ -45,8 +45,41 @@ export async function getRedisMemoryInfo(): Promise<RedisMemoryInfo | null> {
       return null;
     }
 
-    // Get memory info from Redis
+    // Get memory info from Redis - try both INFO command and direct CONFIG
     const info = await client.info('memory');
+    
+    // CRITICAL: Log the actual INFO output to diagnose parsing issues
+    logger.info('📊 Raw Redis INFO memory output:', {
+      type: typeof info,
+      length: typeof info === 'string' ? info.length : 'N/A',
+      fullOutput: typeof info === 'string' ? info : String(info),
+      first500Chars: typeof info === 'string' ? info.substring(0, 500) : String(info).substring(0, 500)
+    });
+    
+    // Also try to get maxmemory directly via CONFIG GET (more reliable)
+    let maxMemoryFromConfig = 0;
+    try {
+      const maxMemoryConfig = await client.configGet('maxmemory');
+      logger.info('📊 Raw Redis CONFIG GET maxmemory output:', {
+        type: typeof maxMemoryConfig,
+        value: maxMemoryConfig,
+        isArray: Array.isArray(maxMemoryConfig),
+        isObject: typeof maxMemoryConfig === 'object' && maxMemoryConfig !== null
+      });
+      
+      if (maxMemoryConfig && typeof maxMemoryConfig === 'object' && 'maxmemory' in maxMemoryConfig) {
+        maxMemoryFromConfig = parseInt(String(maxMemoryConfig.maxmemory), 10) || 0;
+        logger.debug('✅ Got maxmemory from CONFIG GET (object format):', { maxMemory: formatBytes(maxMemoryFromConfig) });
+      } else if (Array.isArray(maxMemoryConfig) && maxMemoryConfig.length >= 2) {
+        maxMemoryFromConfig = parseInt(String(maxMemoryConfig[1]), 10) || 0;
+        logger.debug('✅ Got maxmemory from CONFIG GET (array format):', { maxMemory: formatBytes(maxMemoryFromConfig) });
+      }
+    } catch (configError: any) {
+      // CONFIG GET might fail in some Redis setups, that's okay
+      logger.debug('Could not get maxmemory via CONFIG GET, using INFO output:', {
+        error: configError?.message || String(configError)
+      });
+    }
     
     // Parse all memory metrics for accurate calculation
     const usedMemoryMatch = info.match(/used_memory:(\d+)/);
@@ -60,11 +93,76 @@ export async function getRedisMemoryInfo(): Promise<RedisMemoryInfo | null> {
     
     const usedMemory = usedMemoryMatch ? parseInt(usedMemoryMatch[1], 10) : 0;
     const usedMemoryHuman = usedMemoryHumanMatch ? usedMemoryHumanMatch[1].trim() : 'unknown';
-    const usedMemoryRss = usedMemoryRssMatch ? parseInt(usedMemoryRssMatch[1], 10) : 0;
-    const usedMemoryRssHuman = usedMemoryRssHumanMatch ? usedMemoryRssHumanMatch[1].trim() : 'unknown';
+    let usedMemoryRss = usedMemoryRssMatch ? parseInt(usedMemoryRssMatch[1], 10) : 0;
+    let usedMemoryRssHuman = usedMemoryRssHumanMatch ? usedMemoryRssHumanMatch[1].trim() : 'unknown';
+    
+    // Debug: Log what we actually matched (BEFORE parsing)
+    logger.info('📊 Regex match results (raw):', {
+      usedMemoryMatch: usedMemoryMatch ? `FOUND: ${usedMemoryMatch[1]}` : 'NOT FOUND',
+      usedMemoryRssMatch: usedMemoryRssMatch ? `FOUND: ${usedMemoryRssMatch[1]}` : 'NOT FOUND',
+      usedMemoryRssHumanMatch: usedMemoryRssHumanMatch ? `FOUND: ${usedMemoryRssHumanMatch[1]}` : 'NOT FOUND',
+      maxMemoryMatch: maxMemoryMatch ? `FOUND: ${maxMemoryMatch[1]}` : 'NOT FOUND'
+    });
+    
+    // Debug: Log parsed values
+    logger.info('📊 Parsed values:', {
+      usedMemory: `${usedMemory} bytes (${formatBytes(usedMemory)})`,
+      usedMemoryRss: `${usedMemoryRss} bytes (${formatBytes(usedMemoryRss)})`,
+      usedMemoryRssHuman: usedMemoryRssHuman,
+      maxMemory: maxMemoryMatch ? `${parseInt(maxMemoryMatch[1], 10)} bytes` : '0 (not found)'
+    });
+    
+    // If RSS human is not available, calculate it from the raw RSS value
+    if (usedMemoryRss > 0 && usedMemoryRssHuman === 'unknown') {
+      usedMemoryRssHuman = formatBytes(usedMemoryRss);
+      logger.debug('✅ Calculated RSS human-readable from raw value:', { usedMemoryRssHuman });
+    }
+    
+    // CRITICAL: Try alternative regex patterns if primary pattern failed
+    // Some Redis versions or configurations might format differently
+    if (!usedMemoryRssMatch && usedMemoryRss === 0) {
+      const altRssMatch = info.match(/used_memory_rss\s*:\s*(\d+)/i);
+      const altRssHumanMatch = info.match(/used_memory_rss_human\s*:\s*([^\r\n]+)/i);
+      
+      if (altRssMatch) {
+        const altRss = parseInt(altRssMatch[1], 10);
+        if (altRss > 0) {
+          usedMemoryRss = altRss;
+          usedMemoryRssHuman = altRssHumanMatch ? altRssHumanMatch[1].trim() : 'unknown';
+          logger.debug('✅ Found RSS memory using alternative regex pattern', {
+            usedMemoryRss: formatBytes(usedMemoryRss),
+            usedMemoryRssHuman
+          });
+        }
+      }
+      
+      // If still not found, log warning with full details
+      if (usedMemoryRss === 0) {
+        logger.warn('⚠️ Redis RSS memory not found in INFO output - may cause inaccurate OOM monitoring', {
+          usedMemory: usedMemoryHuman,
+          infoType: typeof info,
+          infoLength: typeof info === 'string' ? info.length : 'N/A',
+          infoSample: typeof info === 'string' ? info.substring(0, 1000) : info, // First 1000 chars for debugging
+          allMatches: {
+            usedMemory: !!usedMemoryMatch,
+            usedMemoryRss: !!usedMemoryRssMatch,
+            usedMemoryRssHuman: !!usedMemoryRssHumanMatch,
+            altRssMatch: !!altRssMatch
+          },
+          recommendation: 'Check Redis INFO output format - RSS might be named differently or missing. OOM monitoring will be less accurate.'
+        });
+      }
+    }
     const usedMemoryPeak = usedMemoryPeakMatch ? parseInt(usedMemoryPeakMatch[1], 10) : 0;
     const usedMemoryPeakHuman = usedMemoryPeakHumanMatch ? usedMemoryPeakHumanMatch[1].trim() : 'unknown';
     let maxMemory = maxMemoryMatch ? parseInt(maxMemoryMatch[1], 10) : 0;
+    
+    // Use CONFIG GET value if INFO didn't provide it
+    if (maxMemory === 0 && maxMemoryFromConfig > 0) {
+      maxMemory = maxMemoryFromConfig;
+      logger.debug(`Using maxmemory from CONFIG GET: ${formatBytes(maxMemory)}`);
+    }
+    
     const memFragmentationRatio = memFragmentationRatioMatch ? parseFloat(memFragmentationRatioMatch[1]) : undefined;
     
     // Handle RedisLabs/BigRedis case: maxmemory is 0 but there's a hidden bigredis-max-ram limit
@@ -83,8 +181,27 @@ export async function getRedisMemoryInfo(): Promise<RedisMemoryInfo | null> {
     
     // Calculate usage percentage - use RSS for more accurate OOM prediction
     // Redis OOM errors are based on RSS memory, not just used_memory
+    // CRITICAL: If RSS is 0 or unavailable, we can't accurately calculate usage
+    // In this case, use usedMemory but log a warning
     const usagePercent = maxMemory > 0 ? (usedMemory / maxMemory) * 100 : 0;
-    const usagePercentRss = maxMemory > 0 && usedMemoryRss > 0 ? (usedMemoryRss / maxMemory) * 100 : usagePercent;
+    let usagePercentRss: number;
+    
+    if (usedMemoryRss > 0 && maxMemory > 0) {
+      // Use RSS if available - this is what triggers OOM
+      usagePercentRss = (usedMemoryRss / maxMemory) * 100;
+    } else if (usedMemoryRss === 0 && maxMemory > 0) {
+      // RSS is 0 - this might mean parsing failed or Redis doesn't report it
+      // Use usedMemory but this is less accurate
+      usagePercentRss = usagePercent;
+      if (usedMemoryRssHuman === 'unknown') {
+        logger.warn('⚠️ Redis RSS memory not available, using used_memory (less accurate for OOM prediction)', {
+          usedMemory: usedMemoryHuman,
+          maxMemory: formatBytes(maxMemory)
+        });
+      }
+    } else {
+      usagePercentRss = usagePercent;
+    }
     
     // Determine status - use RSS percentage as it's more accurate for OOM
     // RSS memory is what Redis actually uses from the OS and what triggers OOM

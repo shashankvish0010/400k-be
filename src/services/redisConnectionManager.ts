@@ -288,10 +288,24 @@ export async function executeRedisCommand<T>(
 
     return await command(client);
   } catch (error: any) {
-    logger.debug('Redis command failed, using fallback:', {
-      error: error?.message || String(error),
-      fallback: fallbackValue !== null
-    });
+    const errorMessage = error?.message || String(error) || '';
+    const isOOMError = errorMessage.includes('OOM') || 
+                       errorMessage.includes('bigredis-max-ram') ||
+                       errorMessage.includes('command not allowed when used RAM');
+    
+    // Log OOM errors at warn level, others at debug
+    if (isOOMError) {
+      logger.warn('⚠️ Redis OOM error, using fallback:', {
+        error: errorMessage,
+        fallback: fallbackValue !== null,
+        recommendation: 'Memory is at limit. Cleanup jobs or flush memory to DB.'
+      });
+    } else {
+      logger.debug('Redis command failed, using fallback:', {
+        error: errorMessage,
+        fallback: fallbackValue !== null
+      });
+    }
     return fallbackValue;
   }
 }
