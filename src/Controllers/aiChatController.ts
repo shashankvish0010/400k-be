@@ -26,6 +26,7 @@ import { getJobStatus, getQueueHealth } from '../services/queueService';
 import { AppDataSource } from '../Database/config/database';
 import { QueryProcessingState } from '../Database/models/QueryProcessingState';
 import { validateAndFixIndexMapping } from '../services/searchService';
+import { ChainOfThoughtProgress, isStructuredProgress, ProgressStep } from '../types/progressTypes';
 
 const processingRepo = AppDataSource.getRepository(QueryProcessingState);
 // Extend Request type to include user
@@ -358,45 +359,21 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
       return res.status(401).json({ success: false, message: 'User not authenticated' });
     }
 
-    // ✅ FIX: Add cache-control headers to prevent HTTP caching (fixes 304 responses)
-    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Expires', '0');
-
     // Try queue-based job first
     const jobStatus = await getJobStatus(processingId);
     
     if (jobStatus) {
       // Queue-based job
-      // Ensure progress is properly structured
-      let progressData = jobStatus.progress;
-      
-      // If progress is an object, ensure it's properly formatted
-      if (progressData && typeof progressData === 'object' && !Array.isArray(progressData)) {
-        // Log progress structure for debugging
-        logger.debug('Job progress structure:', {
-          hasPercentage: 'percentage' in progressData,
-          hasStep: 'step' in progressData,
-          hasMessage: 'message' in progressData,
-          hasMetadata: 'metadata' in progressData,
-          metadata: (progressData as any).metadata,
-          masterAnalysis: (progressData as any).metadata?.masterAnalysis
+      // Log progress format for debugging
+      if (isStructuredProgress(jobStatus.progress)) {
+        logger.debug('📤 Sending structured progress to frontend:', {
+          jobId: processingId,
+          percentage: jobStatus.progress.percentage,
+          step: jobStatus.progress.step,
+          message: jobStatus.progress.message,
+          hasMetadata: !!jobStatus.progress.metadata,
+          hasMasterAnalysis: !!jobStatus.progress.metadata?.masterAnalysis
         });
-        
-        // Ensure metadata structure is correct
-        if ((progressData as any).metadata && typeof (progressData as any).metadata === 'object') {
-          // Metadata exists, ensure masterAnalysis is properly structured if present
-          const metadata = (progressData as any).metadata;
-          if (metadata.masterAnalysis && typeof metadata.masterAnalysis === 'object') {
-            // Master analysis exists - log it for debugging
-            logger.debug('Master analysis found in progress:', {
-              hasConfidence: 'confidence' in metadata.masterAnalysis,
-              hasCompleteness: 'completeness' in metadata.masterAnalysis,
-              hasReasoning: 'reasoning' in metadata.masterAnalysis,
-              reasoning: metadata.masterAnalysis.reasoning?.substring(0, 100)
-            });
-          }
-        }
       }
       
       const response: any = {
@@ -404,15 +381,14 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
         data: {
           id: jobStatus.id,
           status: jobStatus.state,
-          progress: progressData, // This should be number | ChainOfThoughtProgress
-          timestamp: new Date().toISOString(), // ✅ Add timestamp to break cache
-          createdAt: jobStatus.createdAt?.toISOString(),
-          processedAt: jobStatus.processedAt?.toISOString(),
-          finishedAt: jobStatus.finishedAt?.toISOString(),
+          progress: jobStatus.progress, // This now supports both number and ChainOfThoughtProgress
+          createdAt: jobStatus.createdAt,
+          processedAt: jobStatus.processedAt,
+          finishedAt: jobStatus.finishedAt,
           delayed: jobStatus.delayed,
           stalled: jobStatus.stalled,
           waitTime: jobStatus.waitTime,
-          estimatedCompletion: jobStatus.estimatedCompletion?.toISOString()
+          estimatedCompletion: jobStatus.estimatedCompletion
         }
       };
       
@@ -436,7 +412,24 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
       if (jobStatus.result && (jobStatus.state === 'completed' || jobStatus.result.success)) {
         // Job has a result - treat as completed even if state says "active"
         response.data.status = 'completed'; // Force status to completed
-        response.data.progress = 100; // Force progress to 100%
+        // Preserve structured progress format if it exists, otherwise create structured progress with 100%
+        if (isStructuredProgress(jobStatus.progress)) {
+          response.data.progress = {
+            ...jobStatus.progress,
+            percentage: 100,
+            step: ProgressStep.COMPLETE,
+            message: 'Response ready!',
+            details: 'Processing complete'
+          } as ChainOfThoughtProgress;
+        } else {
+          // If it was a number, create structured progress for consistency
+          response.data.progress = {
+            percentage: 100,
+            step: ProgressStep.COMPLETE,
+            message: 'Response ready!',
+            details: 'Processing complete'
+          } as ChainOfThoughtProgress;
+        }
         response.data.result = jobStatus.result;
         if (jobStatus.result.success && jobStatus.result.response) {
           response.data.response = jobStatus.result.response.text;

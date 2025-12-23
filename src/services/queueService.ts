@@ -5,87 +5,17 @@
  * Uses Redis for queue storage and job management
  */
 
-import { Queue, QueueOptions, Job, ConnectionOptions } from 'bullmq';
+import { Queue, QueueOptions, Job } from 'bullmq';
 import logger from '../utils/logger';
 import { ChainOfThoughtProgress, isStructuredProgress } from '../types/progressTypes';
+import { getBullMQConnection } from './redisConnectionFactory';
 
-// Redis connection configuration
-// BullMQ requires connection options (ioredis style). Always return an object.
-function getRedisConnection(): { host: string; port: number; password?: string; username?: string; tls?: Record<string, unknown> } {
-  const redisUrl = process.env.REDIS_URL;
-  const useTlsFlag = (process.env.REDIS_TLS || '').toLowerCase() === 'true';
-
-  // Parse URL into connection options so we control TLS explicitly
-  const buildConnectionFromUrl = (urlStr: string) => {
-    const url = new URL(urlStr);
-    const isRediss = url.protocol === 'rediss:';
-    const useTls = useTlsFlag || isRediss;
-    return {
-      host: url.hostname,
-      port: url.port ? parseInt(url.port, 10) : 6379,
-      username: url.username || undefined,
-      password: url.password || undefined,
-      tls: useTls ? {} : undefined
-    };
-  };
-
-  if (redisUrl) {
-    try {
-      const conn = buildConnectionFromUrl(redisUrl);
-      logger.debug('Using REDIS_URL for BullMQ connection', {
-        host: conn.host,
-        port: conn.port,
-        tls: !!conn.tls
-      });
-      return conn;
-    } catch (err) {
-      logger.warn('⚠️ Failed to parse REDIS_URL; falling back to env host/port', err);
-    }
-  }
-  
-  logger.warn('⚠️ REDIS_URL not set, falling back to REDIS_HOST/REDIS_PORT');
-  const connection: { host: string; port: number; password?: string; username?: string; tls?: Record<string, unknown> } = {
-    host: process.env.REDIS_HOST || 'localhost',
-    port: parseInt(process.env.REDIS_PORT || '6379', 10)
-  };
-  
-  if (process.env.REDIS_PASSWORD) {
-    connection.password = process.env.REDIS_PASSWORD;
-  }
-  if (process.env.REDIS_USERNAME) {
-    connection.username = process.env.REDIS_USERNAME;
-  }
-  if (useTlsFlag) {
-    connection.tls = {};
-  }
-  
-  return connection;
-}
-
-// Lazy initialization - get connection when needed
-let redisConnection: string | { host: string; port: number; password?: string } | null = null;
-
-function getRedisConnectionLazy() {
-  if (!redisConnection) {
-    redisConnection = getRedisConnection();
-    logger.info('🔌 BullMQ Redis connection configured', {
-      hasUrl: !!process.env.REDIS_URL,
-      hasHost: !!process.env.REDIS_HOST
-    });
-  }
-  return redisConnection;
-}
-
-// Queue options - use lazy initialization with optimized connection settings
+// Queue options - use connection factory for proper ioredis configuration
 const getQueueOptions = (): QueueOptions => {
-  const connection = getRedisConnectionLazy();
-  
-  // BullMQ ConnectionOptions accepts string (URL) or object with basic Redis connection properties
-  // Advanced ioredis options are handled internally by BullMQ
-  const connectionOptions: ConnectionOptions = connection as ConnectionOptions;
+  const connection = getBullMQConnection();
   
   return {
-    connection: connectionOptions,
+    connection,
     defaultJobOptions: {
       attempts: 3,
       backoff: {
@@ -94,11 +24,11 @@ const getQueueOptions = (): QueueOptions => {
       },
       // Aggressive cleanup for 1GB Redis: Reduce retention to prevent OOM
       removeOnComplete: {
-        age: 2 * 3600, // ✅ Reduced from 24 hours to 2 hours to prevent memory buildup
-        count: 500 // ✅ Reduced from 1000 to 500 to prevent memory buildup
+        age: 6 * 3600, // Keep completed jobs for 6 hours (reduced from 24h)
+        count: 500 // Keep last 500 completed jobs (reduced from 1000)
       },
       removeOnFail: {
-        age: 24 * 3600 // ✅ Reduced from 7 days to 24 hours to prevent memory buildup
+        age: 24 * 3600 // Keep failed jobs for 24 hours (reduced from 7 days)
       }
     }
     // Note: lockDuration, lockRenewTime, stalledInterval, maxStalledCount
@@ -299,49 +229,16 @@ export async function getJobStatus(jobId: string): Promise<{
       }
     }
     
-    // Ensure progress object structure is complete (BullMQ might lose nested properties)
-    if (progress && typeof progress === 'object' && !Array.isArray(progress)) {
-      const progressObj = progress as any;
-      
-      // Log progress structure for debugging (only for important updates to reduce log noise)
-      if (progressObj.percentage >= 50 || progressObj.step?.includes('iteration') || progressObj.metadata?.masterAnalysis) {
-        logger.info('📥 Retrieved job progress structure:', {
-          jobId,
-          percentage: progressObj.percentage,
-          step: progressObj.step,
-          message: progressObj.message,
-          hasMetadata: 'metadata' in progressObj,
-          hasDetails: 'details' in progressObj,
-          metadataKeys: progressObj.metadata ? Object.keys(progressObj.metadata) : [],
-          hasMasterAnalysis: !!progressObj.metadata?.masterAnalysis,
-          iteration: progressObj.metadata?.iteration
-        });
-        
-        // If metadata exists, log master analysis details
-        if (progressObj.metadata?.masterAnalysis) {
-          logger.info('👑 Master analysis found in retrieved progress:', {
-            jobId,
-            iteration: progressObj.metadata.iteration,
-            confidence: progressObj.metadata.masterAnalysis.confidence,
-            completeness: progressObj.metadata.masterAnalysis.completeness,
-            hasReasoning: !!progressObj.metadata.masterAnalysis.reasoning,
-            reasoningLength: progressObj.metadata.masterAnalysis.reasoning?.length || 0
-          });
-        }
-      }
-      
-      // Ensure metadata structure is preserved
-      if (progressObj.metadata && typeof progressObj.metadata === 'object') {
-        // Metadata exists - ensure it's properly structured
-        const metadata = progressObj.metadata;
-        if (metadata.masterAnalysis && typeof metadata.masterAnalysis !== 'object') {
-          // If masterAnalysis is not an object, it might have been corrupted during serialization
-          logger.warn('⚠️ Master analysis structure corrupted in retrieved progress:', {
-            jobId,
-            masterAnalysisType: typeof metadata.masterAnalysis
-          });
-        }
-      }
+    // Log progress structure for debugging (only for structured progress to reduce log noise)
+    if (isStructuredProgress(progress)) {
+      logger.debug('📥 Retrieved structured progress from job:', {
+        jobId,
+        percentage: progress.percentage,
+        step: progress.step,
+        message: progress.message,
+        hasMetadata: !!progress.metadata,
+        hasMasterAnalysis: !!progress.metadata?.masterAnalysis
+      });
     }
     
     let result = job.returnvalue as ChatJobResult | undefined;
@@ -357,7 +254,10 @@ export async function getJobStatus(jobId: string): Promise<{
       });
       // Force state to "completed" for response
       const finalState = 'completed';
-      const finalProgress = isStructuredProgress(progress) ? 100 : (typeof progress === 'number' ? 100 : 100);
+      // Return appropriate progress format - if it was structured, return 100% structured, otherwise return 100
+      const finalProgress = isStructuredProgress(progress) 
+        ? { ...progress, percentage: 100, step: 'complete', message: 'Response ready!', details: 'Processing complete' }
+        : 100;
       return {
         id: job.id!,
         state: finalState,
@@ -407,10 +307,14 @@ export async function getJobStatus(jobId: string): Promise<{
                   timeSinceProcessed: Math.round(timeSinceProcessed / 1000),
                   hasResult: !!staleResult
                 });
+                // Return appropriate progress format
+                const finalProgress = isStructuredProgress(progress)
+                  ? { ...progress, percentage: 100, step: 'complete', message: 'Response ready!', details: 'Processing complete' }
+                  : 100;
                 return {
                   id: job.id!,
                   state: 'completed',
-                  progress: 100,
+                  progress: finalProgress,
                   result: staleResult,
                   error: undefined,
                   createdAt: new Date(job.timestamp),
@@ -456,7 +360,7 @@ export async function getJobStatus(jobId: string): Promise<{
     return {
       id: job.id!,
       state,
-      progress, // Can be number or ChainOfThoughtProgress
+      progress,
       result,
       error: failedReason,
       createdAt: new Date(job.timestamp),

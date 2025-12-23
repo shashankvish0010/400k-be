@@ -86,8 +86,7 @@ export async function retrieveRAGContext(
   query: string,
   querySpec: QuerySpec,
   routingDecision: RoutingDecision,
-  options: RetrievalOptions,
-  updateProgress?: import('../types/progressTypes').ProgressCallback
+  options: RetrievalOptions
 ): Promise<CleanRAGContext> {
   const startTime = Date.now();
   
@@ -317,36 +316,16 @@ export async function retrieveRAGContext(
     await setCachedRAGContext(cacheKey, cleanContext);
     
     const retrievalTime = Date.now() - startTime;
-    const uniqueDocIds = new Set(
-      cleanContext.chunks.map((chunk: any) => chunk.doc_id).filter(Boolean)
-    );
-    const documentsRetrieved = uniqueDocIds.size;
-    const chunksRetrieved = cleanContext.chunks.length;
-    
     logger.info('✅ RAG context retrieval complete:', {
       retrievalTime,
-      totalChunks: chunksRetrieved,
-      totalDocuments: documentsRetrieved,
+      totalChunks: cleanContext.chunks.length,
+      totalDocuments: cleanContext.documents.length,
       estimatedTokens: cleanContext.metadata.estimatedTokens,
       cached: false,
       hasChunks: cleanContext.chunks.length > 0,
       sampleChunkIds: cleanContext.chunks.slice(0, 3).map(c => c.chunk_id).filter(Boolean),
       sampleDocIds: cleanContext.documents.slice(0, 3).map(d => d.doc_id).filter(Boolean)
     });
-    
-    // Report progress if callback provided
-    if (updateProgress) {
-      await updateProgress({
-        percentage: 40,
-        step: 'retrieved',
-        message: `Retrieved ${documentsRetrieved} document${documentsRetrieved !== 1 ? 's' : ''} with ${chunksRetrieved} relevant chunks`,
-        details: `Found ${chunksRetrieved} relevant text chunks from ${documentsRetrieved} documents`,
-        metadata: {
-          documentsRetrieved,
-          chunksProcessed: chunksRetrieved
-        }
-      });
-    }
     
     // CRITICAL: Warn if no chunks retrieved
     if (cleanContext.chunks.length === 0) {

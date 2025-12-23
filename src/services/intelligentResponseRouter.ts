@@ -88,35 +88,27 @@ export async function routeToResponseWorkflow(
     /\b(associated|related|reference|linked)\b/i.test(userQuery);
   const isExhaustive = (querySpec as any).requiresExhaustive === true || (querySpec as any).requiresExhaustiveRetrieval === true;
   
-  // Check for complex queries that need comprehensive analysis (even if temporal)
-  const requiresComprehensiveAnalysis = (
-    /\b(explain|describe|analyze|comprehensive|detailed)\b/i.test(userQuery) &&
-    chunkCount >= 40 // Large context needs master-slave for comprehensive analysis
-  );
-  
   const isComplexStructuredQuery = (
     hasAllEvery && 
     (hasMultipleFields || requiresCrossReference) &&
     (chunkCount >= 10 || isExhaustive)
   );
 
-  // Prefer MASTER_SLAVE for complex queries with large contexts, even if they have temporal elements
-  if (isComplexStructuredQuery || requiresComprehensiveAnalysis) {
-    logger.info('🎯 HARD OVERRIDE: Complex query with large context detected - forcing MASTER_SLAVE', {
+  if (isComplexStructuredQuery) {
+    logger.info('🎯 HARD OVERRIDE: Complex structured query with large context detected - forcing MASTER_SLAVE', {
       hasAllEvery,
       hasMultipleFields,
       requiresCrossReference,
-      requiresComprehensiveAnalysis,
       chunkCount,
       isExhaustive
     });
     return {
       workflow: 'MASTER_SLAVE',
       confidence: 0.95,
-      reasoning: `Query requires comprehensive analysis${hasAllEvery ? ' ("all/every")' : ''}${hasMultipleFields ? ' with multiple fields' : ''}${requiresCrossReference ? ', cross-referencing required' : ''} and context size ${chunkCount} (exhaustive=${isExhaustive}). MASTER_SLAVE is required for comprehensive aggregation and iterative refinement.`,
+      reasoning: `Query asks for comprehensive extraction ("all/every") with multiple fields (${hasMultipleFields ? 'multiple fields detected' : ''}${requiresCrossReference ? ', cross-referencing required' : ''}) and context size ${chunkCount} (exhaustive=${isExhaustive}). MASTER_SLAVE is required for comprehensive aggregation and cross-referencing across documents.`,
       metadata: {
         complexityScore: 0.9,
-        needsStructuredFields: hasMultipleFields ? ['part_number', 'quantity', 'manufacturer', 'amount'] : undefined
+        needsStructuredFields: ['part_number', 'quantity', 'manufacturer', 'amount']
       }
     };
   }
@@ -255,7 +247,6 @@ Use when the query requires understanding of:
 - "Purchase order" (this is a document type, not temporal)
 - "Order of events" when referring to document ordering
 - Simple date queries without event sequences
-- Complex queries with large context (${chunkCount >= 50 ? 'YES - ' + chunkCount + ' chunks' : 'NO - ' + chunkCount + ' chunks'}) that need comprehensive analysis - use MASTER_SLAVE instead
 
 ### 2. STRUCTURED_EXTRACTION
 Use when the query requires:

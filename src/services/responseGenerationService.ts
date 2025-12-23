@@ -17,6 +17,7 @@ import { processWithMasterSlave } from './masterSlaveRagService';
 import crypto from 'crypto';
 import { extractStructuredDataFromChunks } from './structuredExtractionService';
 import aiService from './aiService';
+import { ProgressCallback } from '../types/progressTypes';
 
 /**
  * Response generation options
@@ -26,6 +27,7 @@ export interface ResponseOptions {
   conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
   attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
   model?: string;
+  progressCallback?: ProgressCallback; // Optional progress callback for chain of thoughts
 }
 
 /**
@@ -36,8 +38,7 @@ export async function generateResponse(
   userQuery: string,
   ragContext: CleanRAGContext,
   querySpec: QuerySpec,
-  options: ResponseOptions,
-  updateProgress?: import('../types/progressTypes').ProgressCallback
+  options: ResponseOptions
 ): Promise<ChatResponse> {
   const startTime = Date.now();
   
@@ -98,28 +99,11 @@ export async function generateResponse(
     switch (routingDecision.workflow) {
       case 'TEMPORAL':
         logger.info('🕐 Routing to temporal reasoning workflow');
-        if (updateProgress) {
-          await updateProgress({
-            percentage: 50,
-            step: 'processing',
-            message: 'Analyzing temporal relationships...',
-            details: `Processing ${ragContext.chunks.length} information segments for event sequences`
-          });
-        }
         const temporalResult = await processTemporalQuery(
           userQuery,
           ragContext.chunks,
           querySpec
         );
-        
-        if (updateProgress) {
-          await updateProgress({
-            percentage: 80,
-            step: 'processing',
-            message: 'Synthesizing temporal sequence...',
-            details: `Found ${temporalResult.events.length} events, building chronological answer`
-          });
-        }
         
         const sources = await buildSources(ragContext.chunks);
         const documentMatches = aggregateDocumentMatches(ragContext.chunks);
@@ -150,20 +134,11 @@ export async function generateResponse(
         
       case 'MASTER_SLAVE':
         logger.info('🎯 Routing to master-slave architecture');
-        if (updateProgress) {
-          await updateProgress({
-            percentage: 50,
-            step: 'master-slave-init',
-            message: 'Initializing analysis...',
-            details: `Processing ${ragContext.chunks.length} information segments`
-          });
-        }
         response = await generateMasterSlaveResponse(
           userQuery,
           ragContext,
           querySpec,
-          options,
-          updateProgress
+          options
         );
         break;
         
@@ -213,8 +188,7 @@ async function generateMasterSlaveResponse(
   userQuery: string,
   ragContext: CleanRAGContext,
   querySpec: QuerySpec,
-  options: ResponseOptions,
-  updateProgress?: import('../types/progressTypes').ProgressCallback
+  options: ResponseOptions
 ): Promise<ChatResponse> {
   
   const masterSlaveResult = await processWithMasterSlave(
@@ -224,9 +198,9 @@ async function generateMasterSlaveResponse(
     {
       tenantId: options.tenantId,
       maxIterations: 7, // Increased from 3 to 7 for complex queries with large document sets
-      chunksPerSlave: 50
-    },
-    updateProgress
+      chunksPerSlave: 50,
+      progressCallback: options.progressCallback // Pass progress callback for master-slave updates
+    }
   );
   
   // Build sources from master-slave result

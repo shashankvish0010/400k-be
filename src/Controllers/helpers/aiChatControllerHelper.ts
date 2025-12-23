@@ -5,6 +5,7 @@ import { AppDataSource } from '../../Database/config/database';
 import { RoutingDecision } from '../../types/ragTypes';
 import { QuerySpec, ConversationContext } from '../../types/queryTransformation';
 import { ChatResponse } from '../../services/aiService';
+import { ProgressCallback, ProgressStep } from '../../types/progressTypes';
 import { 
   getRelevantMemory, 
   addDocumentToMemory, 
@@ -23,7 +24,6 @@ import { generateResponse } from '../../services/responseGenerationService';
 import { extractStructuredData } from '../../services/extractionService';
 import { aggregateData } from '../../services/aggregationService';
 import { searchChunksHybrid } from '../../services/searchService';
-import { ProgressCallback } from '../../types/progressTypes';
 
 const messageRepo = AppDataSource.getRepository(ChatMessage);
 const sessionRepo = AppDataSource.getRepository(ChatSession);
@@ -390,6 +390,15 @@ export async function handleRAGResponse(
   const { llmLimit, displayLimit } = calculateSearchLimits(searchOptions);
 
   // Step 1: Task Planning
+  if (updateProgress) {
+    await updateProgress({
+      percentage: 30,
+      step: ProgressStep.ANALYZING,
+      message: 'Planning retrieval strategy...',
+      details: 'Analyzing query and determining search approach'
+    });
+  }
+  
   const taskPlan = await planTask(message, querySpec, {
     recentMessages: conversationHistory.map(m => ({
       type: m.type,
@@ -423,16 +432,16 @@ export async function handleRAGResponse(
       updatedQuerySpec.query_text = message;
     }
     
+    // Step 2: Layer 2 - Retrieve RAG Context (with mandatory merger)
     if (updateProgress) {
       await updateProgress({
-        percentage: 30,
-        step: 'searching',
+        percentage: 40,
+        step: ProgressStep.SEARCHING,
         message: 'Searching documents...',
-        details: 'Finding relevant information from your documents'
+        details: 'Retrieving relevant document segments'
       });
     }
     
-    // Step 2: Layer 2 - Retrieve RAG Context (with mandatory merger)
     const cleanRAGContext = await retrieveRAGContext(
       message,
       {
@@ -454,40 +463,21 @@ export async function handleRAGResponse(
           taskType: taskPlan.taskType,
           retrievalStrategy: taskPlan.retrievalStrategy
         }
-      },
-      updateProgress // Pass progress callback
+      }
     );
-
-    // Count unique documents retrieved
-    const uniqueDocIds = new Set(
-      cleanRAGContext.chunks.map((chunk: any) => chunk.doc_id).filter(Boolean)
-    );
-    const documentsRetrieved = uniqueDocIds.size;
-    const chunksRetrieved = cleanRAGContext.chunks.length;
-
-    if (updateProgress) {
-      await updateProgress({
-        percentage: 40,
-        step: 'retrieved',
-        message: `Retrieved ${documentsRetrieved} document${documentsRetrieved !== 1 ? 's' : ''} with ${chunksRetrieved} relevant chunks`,
-        details: `Found ${chunksRetrieved} relevant text chunks from ${documentsRetrieved} documents`,
-        metadata: {
-          documentsRetrieved,
-          chunksProcessed: chunksRetrieved
-        }
-      });
-    }
 
     // Step 3: Layer 3 - Generate Response (with conditional master-slave)
     if (updateProgress) {
       await updateProgress({
-        percentage: 45,
-        step: 'processing',
-        message: 'Processing retrieved information...',
-        details: 'Analyzing and synthesizing information'
+        percentage: 50,
+        step: ProgressStep.PROCESSING,
+        message: 'Generating response...',
+        details: cleanRAGContext.chunks.length > 0 
+          ? `Processing ${cleanRAGContext.chunks.length} document segments`
+          : 'Preparing response'
       });
     }
-
+    
     let response = await generateResponse(
       message,
       cleanRAGContext,
@@ -500,9 +490,9 @@ export async function handleRAGResponse(
         tenantId: user?.tenantId,
         conversationHistory,
         attachedDocuments: session.attachedDocuments || [],
-        model: searchOptions.model || getDefaultModel()
-      },
-      updateProgress // Pass progress callback
+        model: searchOptions.model || getDefaultModel(),
+        progressCallback: updateProgress // Pass progress callback for master-slave updates
+      }
     );
 
     // Step 4: Handle extraction and aggregation if needed
@@ -741,13 +731,9 @@ export async function saveMessages(
   userId: string,
   effectiveSearchOptions: any
 ): Promise<void> {
-  const startTime = Date.now();
-  
-  try {
-    await executeWithDbRetry(async () => {
-      const messageRepo = AppDataSource.getRepository(ChatMessage);
-      const sessionRepo = AppDataSource.getRepository(ChatSession);
+  await executeWithDbRetry(async () => {
 
+    try {
       // Sanitize all data before creating entities
       logger.debug('🔧 Starting message sanitization:', {
         originalSourcesCount: response.sources?.length || 0,
@@ -811,27 +797,19 @@ export async function saveMessages(
         throw new Error(`JSON serialization failed: ${jsonError.message}`);
       }
 
-      // ✅ Add logging to track save operation
-      logger.info('💾 Saving messages to database:', {
-        sessionId: session.id,
-        userMessageLength: userMessage.length,
-        responseLength: response.text?.length || 0,
-        sourcesCount: sanitizedSources?.length || 0
-      });
-
       // Create and save user message
-      const userMsg = messageRepo.create({
-        session,
-        user: { id: userId } as any,
-        type: 'user',
-        content: userMessage,
+    const userMsg = messageRepo.create({
+      session,
+      user: { id: userId } as any,
+      type: 'user',
+      content: userMessage,
         metadata: { 
           searchOptions: sanitizedSearchOptions 
         },
         activeDocuments: sanitizedActiveDocuments
       });
       
-      await messageRepo.save(userMsg);
+    await messageRepo.save(userMsg);
       logger.debug('✅ User message saved successfully');
 
       // Create and save AI message
@@ -879,83 +857,78 @@ export async function saveMessages(
         throw new Error(`Final JSON validation failed: ${jsonError.message}`);
       }
 
-      // Log final counts before save for debugging
-      logger.info('💾 Attempting to save AI message:', {
-        sourcesCount: finalSources?.length || 0,
-        documentMatchesCount: finalMetadata?.documentMatches?.length || 0,
-        hasMetadata: !!finalMetadata,
-        hasActiveDocuments: !!finalActiveDocuments,
-        contentLength: (response.text || '').length
-      });
+    // Log final counts before save for debugging
+    logger.info('💾 Attempting to save AI message:', {
+      sourcesCount: finalSources?.length || 0,
+      documentMatchesCount: finalMetadata?.documentMatches?.length || 0,
+      hasMetadata: !!finalMetadata,
+      hasActiveDocuments: !!finalActiveDocuments,
+      contentLength: (response.text || '').length
+    });
 
-      const aiMsg = messageRepo.create({
-        session,
-        user: { id: userId } as any,
-        type: 'assistant',
+    const aiMsg = messageRepo.create({
+      session,
+      user: { id: userId } as any,
+      type: 'assistant',
         content: response.text || '',
         sources: finalSources,
-        metadata: finalMetadata,
+      metadata: finalMetadata,
         activeDocuments: finalActiveDocuments
       });
       
-      // Try to save with detailed error logging
-      try {
-        await messageRepo.save(aiMsg);
-        logger.debug('✅ AI message saved successfully');
-      } catch (saveError: any) {
-        // Enhanced error logging to identify which field is causing the issue
-        logger.error('❌ Failed to save AI message - detailed diagnostics:', {
-          error: saveError.message,
-          errorName: saveError.name,
-          sourcesCount: finalSources?.length || 0,
-          sourcesSample: finalSources?.slice(0, 2).map((s: any) => ({
-            chunk_id: s?.chunk_id?.substring(0, 50),
-            doc_id: s?.doc_id?.substring(0, 50),
-            textLength: s?.text?.length || 0,
-            hasNullBytes: s?.text?.includes('\u0000'),
-            hasInvalidChars: /[\uFFFE\uFFFF]/.test(s?.text || '')
-          })),
-          documentMatchesCount: finalMetadata?.documentMatches?.length || 0,
-          metadataKeys: Object.keys(finalMetadata || {}),
-          hasActiveDocuments: !!finalActiveDocuments,
-          activeDocumentsCount: finalActiveDocuments?.length || 0
-        });
-        throw saveError;
-      }
+    // Try to save with detailed error logging
+    try {
+    await messageRepo.save(aiMsg);
+      logger.debug('✅ AI message saved successfully');
+    } catch (saveError: any) {
+      // Enhanced error logging to identify which field is causing the issue
+      logger.error('❌ Failed to save AI message - detailed diagnostics:', {
+        error: saveError.message,
+        errorName: saveError.name,
+        sourcesCount: finalSources?.length || 0,
+        sourcesSample: finalSources?.slice(0, 2).map((s: any) => ({
+          chunk_id: s?.chunk_id?.substring(0, 50),
+          doc_id: s?.doc_id?.substring(0, 50),
+          textLength: s?.text?.length || 0,
+          hasNullBytes: s?.text?.includes('\u0000'),
+          hasInvalidChars: /[\uFFFE\uFFFF]/.test(s?.text || '')
+        })),
+        documentMatchesCount: finalMetadata?.documentMatches?.length || 0,
+        metadataKeys: Object.keys(finalMetadata || {}),
+        hasActiveDocuments: !!finalActiveDocuments,
+        activeDocumentsCount: finalActiveDocuments?.length || 0
+      });
+      throw saveError;
+    }
 
       // Update session
-      session.messageCount += 2;
-      session.lastMessageAt = new Date();
-      await sessionRepo.save(session);
+    session.messageCount += 2;
+    session.lastMessageAt = new Date();
+    await sessionRepo.save(session);
       
       logger.debug('✅ Session updated successfully');
-      
-      const saveTime = Date.now() - startTime;
-      logger.info('✅ Messages saved successfully:', {
+    } catch (error: any) {
+      // Enhanced error logging with context
+      logger.error('❌ Failed to save messages to database:', {
+        error: error.message,
+        errorName: error.name,
+        stack: error.stack,
         sessionId: session.id,
-        saveTimeMs: saveTime
+        userId: userId,
+        hasResponse: !!response,
+        responseModel: response?.model,
+        hasSources: !!response?.sources,
+        sourcesCount: response?.sources?.length,
+        hasDocumentMatches: !!response?.documentMatches,
+        documentMatchesCount: response?.documentMatches?.length,
+        hasSearchOptions: !!effectiveSearchOptions,
+        searchOptionsKeys: effectiveSearchOptions ? Object.keys(effectiveSearchOptions) : []
       });
-    });
-  } catch (error: any) {
-    const saveTime = Date.now() - startTime;
-    logger.error('❌ Failed to save messages:', {
-      sessionId: session.id,
-      error: error.message,
-      errorName: error.name,
-      stack: error.stack,
-      saveTimeMs: saveTime,
-      isTimeout: error.message?.includes('timeout'),
-      hasResponse: !!response,
-      responseModel: response?.model,
-      hasSources: !!response?.sources,
-      sourcesCount: response?.sources?.length,
-      hasDocumentMatches: !!response?.documentMatches,
-      documentMatchesCount: response?.documentMatches?.length,
-      hasSearchOptions: !!effectiveSearchOptions,
-      searchOptionsKeys: effectiveSearchOptions ? Object.keys(effectiveSearchOptions) : []
-    });
-    throw error; // Re-throw so caller can handle it
-  }
+      
+      // Re-throw to let executeWithDbRetry handle retries
+      throw error;
+    }
+  });
 }
 
 /**

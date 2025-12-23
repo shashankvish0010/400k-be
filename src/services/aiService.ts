@@ -2959,7 +2959,8 @@ Response:`;
           {
             tenantId: searchOptions.tenantId,
             maxIterations: 7, // Increased from 3 to 7 for complex queries with large document sets
-            chunksPerSlave: 20
+            chunksPerSlave: 20,
+            progressCallback: (chatOptions as any)?.progressCallback // Pass progress callback if available
           }
         );
 

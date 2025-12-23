@@ -66,10 +66,43 @@ app.use((req: Request, res: Response, next: any) => {
   next();
 });
 
-// Initialize database connection
-AppDataSource.initialize()
+// Initialize database connection with retry logic
+async function initializeDatabaseWithRetry(maxRetries: number = 3, delayMs: number = 2000): Promise<void> {
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      if (!AppDataSource.isInitialized) {
+        await AppDataSource.initialize();
+      }
+      logger.info('Database connection established successfully');
+      return;
+    } catch (error: any) {
+      const errorMessage = error?.message || String(error) || 'Unknown error';
+      const isTimeoutError = errorMessage.includes('timeout') || 
+                            errorMessage.includes('Connection terminated');
+      
+      if (attempt < maxRetries) {
+        logger.warn(`⚠️ Database connection attempt ${attempt}/${maxRetries} failed, retrying in ${delayMs}ms...`, {
+          error: isTimeoutError ? 'Connection timeout' : errorMessage.substring(0, 200),
+          nextAttempt: attempt + 1
+        });
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        // Exponential backoff
+        delayMs = Math.min(delayMs * 1.5, 10000);
+      } else {
+        // Final attempt failed
+        logger.error('❌ Database connection failed after all retry attempts:', {
+          error: errorMessage,
+          attempts: maxRetries,
+          recommendation: 'Check database credentials, network connectivity, and firewall settings'
+        });
+        throw error;
+      }
+    }
+  }
+}
+
+initializeDatabaseWithRetry()
   .then(async () => {
-    logger.info('Database connection established successfully');
     // Note: SQS worker runs on separate dyno via npm run dev:worker
     
     // Optionally start S3 discovery worker
