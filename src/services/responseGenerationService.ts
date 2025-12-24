@@ -17,6 +17,7 @@ import { processWithMasterSlave } from './masterSlaveRagService';
 import crypto from 'crypto';
 import { extractStructuredDataFromChunks } from './structuredExtractionService';
 import aiService from './aiService';
+import { ProgressCallback } from '../types/progressTypes';
 
 /**
  * Response generation options
@@ -26,6 +27,7 @@ export interface ResponseOptions {
   conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
   attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
   model?: string;
+  progressCallback?: ProgressCallback; // Optional progress callback for chain of thoughts
 }
 
 /**
@@ -196,7 +198,8 @@ async function generateMasterSlaveResponse(
     {
       tenantId: options.tenantId,
       maxIterations: 7, // Increased from 3 to 7 for complex queries with large document sets
-      chunksPerSlave: 50
+      chunksPerSlave: 50,
+      progressCallback: options.progressCallback // Pass progress callback for master-slave updates
     }
   );
   

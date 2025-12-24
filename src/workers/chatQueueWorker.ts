@@ -27,65 +27,10 @@ import { logQueryTransformation } from '../services/queryTransformationService';
 import { validateQuery } from '../services/queryValidationService';
 import { getDefaultModel } from '../utils/modelUtils';
 import { ChatSession } from '../Database/models/ChatSession';
-
-/**
- * Safely update job progress with OOM error handling
- * Wraps job.updateProgress to catch and handle Redis OOM errors gracefully
- */
-async function safeUpdateProgress(
-  job: Job<ChatJobData, ChatJobResult>,
-  progress: number,
-  context?: string
-): Promise<void> {
-  try {
-    await job.updateProgress(progress);
-  } catch (error: any) {
-    const errorMessage = error?.message || String(error) || '';
-    const isOOMErrorPattern = errorMessage.includes('OOM') || 
-                               errorMessage.includes('bigredis-max-ram') ||
-                               errorMessage.includes('command not allowed when used RAM');
-    
-    if (isOOMErrorPattern) {
-      // Verify actual memory usage before logging OOM error
-      try {
-        const { getRedisMemoryInfo } = await import('../services/redisMemoryMonitor');
-        const memoryInfo = await getRedisMemoryInfo();
-        
-        // Only log OOM error if memory usage is actually high (>= 85%)
-        if (memoryInfo && memoryInfo.usagePercentRss >= 85) {
-          logger.error('❌ Redis OOM during progress update (memory usage high):', {
-            error: errorMessage,
-            progress,
-            context: context || 'unknown',
-            jobId: job.id,
-            usagePercentRss: `${memoryInfo.usagePercentRss.toFixed(1)}%`
-          });
-        } else {
-          // Memory is fine, likely a false positive - log at debug level
-          logger.debug('Redis progress update failed with OOM-like error, but memory usage is normal (likely false positive):', {
-            error: errorMessage,
-            progress,
-            context: context || 'unknown',
-            jobId: job.id
-          });
-        }
-      } catch (memoryCheckError) {
-        // Can't verify memory, log at debug level to avoid noise
-        logger.debug('Redis progress update failed with OOM-like error (could not verify memory):', {
-          error: errorMessage,
-          progress,
-          context: context || 'unknown',
-          jobId: job.id
-        });
-      }
-      // Don't throw - allow job to continue (progress update is non-critical)
-      // The job will still complete, just without progress updates
-    } else {
-      // Re-throw non-OOM errors (might be important)
-      throw error;
-    }
-  }
-}
+import { createProgressCallback, forceFlushProgress, cleanupProgressTracking } from '../services/progressManager';
+import { ProgressStep } from '../types/progressTypes';
+import { cleanupOldJobs } from '../services/queueService';
+import { clearAllCache } from '../services/ragCacheService';
 
 // Lazy initialization - workers created in startChatWorkers()
 let standardWorker: Worker<ChatJobData, ChatJobResult> | null = null;
@@ -132,9 +77,18 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
     messagePreview: message.substring(0, 100)
   });
   
+  // Create progress callback for structured progress updates
+  const updateProgress = createProgressCallback(job);
+  const jobId = job.id;
+  
   try {
-    // Update job progress (with OOM error handling)
-    await safeUpdateProgress(job, 10, 'initial');
+    // Step 1: Analyzing query
+    await updateProgress({
+      percentage: 10,
+      step: ProgressStep.ANALYZING,
+      message: 'Understanding your question...',
+      details: 'Analyzing query intent and extracting key terms'
+    });
     
     // Step 1: Get or create session
     const session = await getOrCreateSession(userId, sessionId, message);
@@ -142,12 +96,24 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       throw new Error('Session not found or could not be created');
     }
     
-    await safeUpdateProgress(job, 20, 'session-created');
+    // Step 2: Loading context
+    await updateProgress({
+      percentage: 15,
+      step: ProgressStep.CONTEXT,
+      message: 'Loading conversation context...',
+      details: 'Retrieving previous messages and session data'
+    });
     
     // Step 2: Get conversation context
     const { conversationContext, conversationHistory } = await getConversationContext(sessionId, session);
     
-    await safeUpdateProgress(job, 25, 'context-loaded');
+    // Step 2.5: Validate query (gatekeeper)
+    await updateProgress({
+      percentage: 20,
+      step: ProgressStep.ANALYZING,
+      message: 'Validating query...',
+      details: 'Checking query validity and permissions'
+    });
     
     // Step 2.5: Validate query (gatekeeper)
     const validationResult = await validateQuery(message);
@@ -192,7 +158,13 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       };
     }
     
-    await safeUpdateProgress(job, 30, 'query-validated');
+    // Step 3: Query Analysis
+    await updateProgress({
+      percentage: 25,
+      step: ProgressStep.QUERY_ANALYSIS,
+      message: 'Analyzing query requirements...',
+      details: 'Determining search strategy and routing decision'
+    });
     
     // Step 3: Query Analysis (Layer 1)
     const { routingDecision, querySpec } = await analyzeQuery(
@@ -201,8 +173,6 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       conversationContext,
       conversationHistory
     );
-    
-    await safeUpdateProgress(job, 40, 'query-analyzed');
     
     logger.debug('QuerySpec generated:', {
       intent: querySpec.intent,
@@ -215,9 +185,14 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
     let usedRAG = false;
     let retrievedDocIds: string[] = [];
     
-    await safeUpdateProgress(job, 50, 'routing-complete');
-    
     if (searchMode === 'web') {
+      await updateProgress({
+        percentage: 30,
+        step: ProgressStep.WEB_SEARCH,
+        message: 'Searching the web...',
+        details: 'Querying external search engines'
+      });
+      
       logger.info('Using web search (explicitly requested)');
       response = await handleWebSearch(
         message,
@@ -228,6 +203,13 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       );
     } else if (routingDecision.useMemory && !routingDecision.needsExternalRAG) {
       // Memory-based response
+      await updateProgress({
+        percentage: 30,
+        step: ProgressStep.MEMORY,
+        message: 'Retrieving from memory...',
+        details: 'Searching conversation history and stored context'
+      });
+      
       response = await handleMemoryResponse(
         message,
         sessionId,
@@ -241,166 +223,34 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       // RAG-based response
       usedRAG = true;
       
-      // Production-grade heartbeat progress updates during RAG response
-      // Prevents progress bar from appearing stuck during Gemini retries
-      const ragStartTime = Date.now();
-      const HEARTBEAT_INTERVAL_MS = 12000; // Update every 12 seconds
-      const INITIAL_PROGRESS = 50;
-      const TARGET_PROGRESS = 70;
-      const MAX_DURATION_MS = 10 * 60 * 1000; // Maximum 10 minutes (safety limit)
-      const INITIAL_DELAY_MS = 15000; // Start updates after 15 seconds
+      await updateProgress({
+        percentage: 25,
+        step: ProgressStep.RAG_INIT,
+        message: 'Initializing document search...',
+        details: 'Preparing retrieval strategy'
+      });
       
-      let heartbeatInterval: NodeJS.Timeout | null = null;
-      let heartbeatCount = 0;
-      let isCleanedUp = false;
-      let lastProgressUpdate = INITIAL_PROGRESS;
-      let consecutiveFailures = 0;
-      const MAX_CONSECUTIVE_FAILURES = 3; // Stop heartbeat if Redis fails 3 times
-      
-      // Cleanup function to prevent memory leaks
-      const cleanupHeartbeat = () => {
-        if (!isCleanedUp && heartbeatInterval) {
-          clearInterval(heartbeatInterval);
-          heartbeatInterval = null;
-          isCleanedUp = true;
-          
-          const ragDuration = Date.now() - ragStartTime;
-          if (ragDuration > 30000) {
-            logger.info(`⏱️ RAG response took ${Math.round(ragDuration / 1000)}s (${heartbeatCount} heartbeat updates sent)`);
-          }
-        }
-      };
-      
-      // Start heartbeat updates after initial delay
-      heartbeatInterval = setInterval(async () => {
-        // Safety check: Stop if maximum duration exceeded
-        const elapsed = Date.now() - ragStartTime;
-        if (elapsed > MAX_DURATION_MS) {
-          logger.warn(`⚠️ RAG heartbeat exceeded max duration (${MAX_DURATION_MS}ms), stopping updates`);
-          cleanupHeartbeat();
-          return;
-        }
-        
-        // Only start updating after initial delay
-        if (elapsed < INITIAL_DELAY_MS) {
-          return;
-        }
-        
-        heartbeatCount++;
-        
-        // Gradually increase progress from 50% to 70% over time
-        // Formula: 50 + (20 * min(1, (elapsed - INITIAL_DELAY) / 120000))
-        // Reaches 70% after ~2 minutes, but continues updating to show activity
-        const progressIncrement = Math.min(20, Math.floor((elapsed - INITIAL_DELAY_MS) / 6000)); // 1% every 6 seconds
-        const currentProgress = Math.min(
-          TARGET_PROGRESS, 
-          INITIAL_PROGRESS + Math.max(0, progressIncrement)
-        );
-        
-        // Only update if progress actually changed (avoid unnecessary Redis calls)
-        if (currentProgress !== lastProgressUpdate) {
-          try {
-            // Check if job is still active (prevent updates on cancelled/failed jobs)
-            const jobState = await job.getState();
-            if (jobState !== 'active') {
-              logger.debug(`💓 Job no longer active (${jobState}), stopping heartbeat`);
-              cleanupHeartbeat();
-              return;
-            }
-            
-            // Wrap updateProgress with OOM error handling
-            try {
-              await job.updateProgress(currentProgress);
-              lastProgressUpdate = currentProgress;
-              consecutiveFailures = 0; // Reset failure counter on success
-            } catch (updateError: any) {
-              const errorMessage = updateError?.message || String(updateError) || '';
-              const isOOMErrorPattern = errorMessage.includes('OOM') || 
-                                        errorMessage.includes('bigredis-max-ram') ||
-                                        errorMessage.includes('command not allowed when used RAM');
-              
-              if (isOOMErrorPattern) {
-                // Verify actual memory usage before logging OOM error
-                try {
-                  const { getRedisMemoryInfo } = await import('../services/redisMemoryMonitor');
-                  const memoryInfo = await getRedisMemoryInfo();
-                  
-                  // Only log OOM error if memory usage is actually high (>= 85%)
-                  if (memoryInfo && memoryInfo.usagePercentRss >= 85) {
-                    logger.error('❌ Redis OOM during heartbeat progress update (memory usage high):', {
-                      error: errorMessage,
-                      currentProgress,
-                      elapsed: Math.round(elapsed / 1000),
-                      usagePercentRss: `${memoryInfo.usagePercentRss.toFixed(1)}%`
-                    });
-                    // Stop heartbeat on confirmed OOM (can't update progress anyway)
-                    cleanupHeartbeat();
-                    return;
-                  } else {
-                    // Memory is fine, likely a false positive - log at debug level
-                    logger.debug('Heartbeat progress update failed with OOM-like error, but memory usage is normal (likely false positive):', {
-                      error: errorMessage,
-                      currentProgress,
-                      elapsed: Math.round(elapsed / 1000)
-                    });
-                    // Continue heartbeat - don't stop on false positives
-                    return;
-                  }
-                } catch (memoryCheckError) {
-                  // Can't verify memory, log at debug level and continue
-                  logger.debug('Heartbeat progress update failed with OOM-like error (could not verify memory):', {
-                    error: errorMessage,
-                    currentProgress,
-                    elapsed: Math.round(elapsed / 1000)
-                  });
-                  // Continue heartbeat - don't stop if we can't verify
-                  return;
-                }
-              }
-              // Re-throw non-OOM errors
-              throw updateError;
-            }
-            
-            logger.debug(`💓 RAG heartbeat: ${currentProgress}% (elapsed: ${Math.round(elapsed / 1000)}s)`);
-          } catch (error: any) {
-            consecutiveFailures++;
-            logger.warn(`⚠️ Heartbeat progress update failed (${consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}):`, {
-              error: error?.message || String(error),
-              currentProgress,
-              elapsed: Math.round(elapsed / 1000)
-            });
-            
-            // Stop heartbeat if too many consecutive failures (likely Redis issue)
-            if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-              logger.error('❌ Too many heartbeat failures, stopping updates to prevent spam');
-              cleanupHeartbeat();
-            }
-          }
-        }
-      }, HEARTBEAT_INTERVAL_MS);
-      
-      try {
-        response = await handleRAGResponse(
-          message,
-          querySpec,
-          routingDecision,
-          session,
-          conversationHistory || [],
-          { userId, tenantId },
-          searchOptions,
-          searchMode
-        );
-        retrievedDocIds = response.documentMatches?.map((d: any) => d.doc_id || '').filter(Boolean) || [];
-      } catch (error) {
-        // Re-throw error but ensure cleanup happens
-        throw error;
-      } finally {
-        // Always cleanup heartbeat interval (prevents memory leaks)
-        cleanupHeartbeat();
-      }
+      // Call handleRAGResponse with progress callback - chain of thoughts will handle progress updates
+      response = await handleRAGResponse(
+        message,
+        querySpec,
+        routingDecision,
+        session,
+        conversationHistory || [],
+        { userId, tenantId },
+        searchOptions,
+        searchMode,
+        updateProgress // Pass progress callback for chain of thoughts
+      );
+      retrievedDocIds = response.documentMatches?.map((d: any) => d.doc_id || '').filter(Boolean) || [];
     }
     
-    await safeUpdateProgress(job, 70, 'rag-complete');
+    await updateProgress({
+      percentage: 85,
+      step: ProgressStep.FINALIZING,
+      message: 'Finalizing response...',
+      details: 'Saving results and updating memory'
+    });
     
     // Step 5: Update query history in memory
     if (sessionId) {
@@ -485,7 +335,12 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       }
     }
     
-    await safeUpdateProgress(job, 80, 'history-updated');
+    await updateProgress({
+      percentage: 90,
+      step: ProgressStep.SAVING,
+      message: 'Saving conversation...',
+      details: 'Storing messages and updating session'
+    });
     
     // Step 6: Log query transformation
     const topDocIds = (response.sources || []).slice(0, 5).map((s: any) => s.doc_id).filter(Boolean) || [];
@@ -504,7 +359,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       }
     });
     
-    await safeUpdateProgress(job, 90, 'query-logged');
+    // Query transformation logging is non-blocking, no progress update needed
     
     // Step 7: Save messages to database
     await saveMessages(
@@ -537,7 +392,21 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
     
     // Try to update progress to 100%, but don't let failure prevent completion
     try {
-      await safeUpdateProgress(job, 100, 'complete');
+      // Try to update progress to 100%, but don't let failure prevent completion
+      try {
+        await updateProgress({
+          percentage: 100,
+          step: ProgressStep.COMPLETE,
+          message: 'Response ready!',
+          details: 'Processing complete'
+        });
+      } catch (progressError: any) {
+        // Log but don't throw - job result is ready, completion is more important than progress
+        logger.warn('⚠️ Failed to update progress to 100%, but job is complete:', {
+          jobId: job.id,
+          error: progressError?.message || String(progressError)
+        });
+      }
     } catch (progressError: any) {
       // Log but don't throw - job result is ready, completion is more important than progress
       logger.warn('⚠️ Failed to update progress to 100%, but job is complete:', {

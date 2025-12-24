@@ -7,6 +7,7 @@
 
 import { Queue, QueueOptions, Job } from 'bullmq';
 import logger from '../utils/logger';
+import { ChainOfThoughtProgress, isStructuredProgress } from '../types/progressTypes';
 import { getBullMQConnection } from './redisConnectionFactory';
 
 // Queue options - use connection factory for proper ioredis configuration
@@ -176,11 +177,12 @@ export async function enqueueChatMessage(
 
 /**
  * Get job status with enhanced error handling and stall detection
+ * Supports both legacy (number) and new (ChainOfThoughtProgress) progress formats
  */
 export async function getJobStatus(jobId: string): Promise<{
   id: string;
   state: string;
-  progress?: number;
+  progress?: number | ChainOfThoughtProgress;
   result?: ChatJobResult;
   error?: string;
   createdAt?: Date;
@@ -205,7 +207,40 @@ export async function getJobStatus(jobId: string): Promise<{
     }
     
     const state = await job.getState();
-    const progress = job.progress as number;
+    // Support both number (legacy) and ChainOfThoughtProgress (new) formats
+    // BullMQ stores progress as JSON, so we need to handle both raw values and parsed objects
+    let progress: number | ChainOfThoughtProgress | undefined = job.progress as any;
+    
+    // If progress is a string (JSON), parse it
+    if (progress && typeof progress === 'string') {
+      const progressStr = progress; // Store string value for catch block
+      try {
+        const parsed = JSON.parse(progressStr);
+        progress = parsed;
+      } catch (error) {
+        logger.warn(`Failed to parse progress JSON for job ${jobId}:`, error);
+        // Fallback: try to parse as number
+        const numProgress = parseFloat(progressStr);
+        if (!isNaN(numProgress)) {
+          progress = numProgress;
+        } else {
+          progress = undefined;
+        }
+      }
+    }
+    
+    // Log progress structure for debugging (only for structured progress to reduce log noise)
+    if (isStructuredProgress(progress)) {
+      logger.debug('📥 Retrieved structured progress from job:', {
+        jobId,
+        percentage: progress.percentage,
+        step: progress.step,
+        message: progress.message,
+        hasMetadata: !!progress.metadata,
+        hasMasterAnalysis: !!progress.metadata?.masterAnalysis
+      });
+    }
+    
     let result = job.returnvalue as ChatJobResult | undefined;
     const failedReason = job.failedReason;
     
@@ -219,10 +254,14 @@ export async function getJobStatus(jobId: string): Promise<{
       });
       // Force state to "completed" for response
       const finalState = 'completed';
+      // Return appropriate progress format - if it was structured, return 100% structured, otherwise return 100
+      const finalProgress = isStructuredProgress(progress) 
+        ? { ...progress, percentage: 100, step: 'complete', message: 'Response ready!', details: 'Processing complete' }
+        : 100;
       return {
         id: job.id!,
         state: finalState,
-        progress: 100, // Force to 100% since it has a result
+        progress: finalProgress,
         result,
         error: undefined,
         createdAt: new Date(job.timestamp),
@@ -245,8 +284,10 @@ export async function getJobStatus(jobId: string): Promise<{
       if (result && result.success) {
         stalled = false;
       } else {
-        // Validate progress is a number
-        const progressValue = typeof progress === 'number' && !isNaN(progress) ? progress : 0;
+        // Validate progress - handle both number and ChainOfThoughtProgress
+        const progressValue = isStructuredProgress(progress) 
+          ? progress.percentage 
+          : (typeof progress === 'number' && !isNaN(progress) ? progress : 0);
         
         // Don't mark as stalled if progress is 100 - job is completed
         if (progressValue < 100) {
@@ -266,10 +307,14 @@ export async function getJobStatus(jobId: string): Promise<{
                   timeSinceProcessed: Math.round(timeSinceProcessed / 1000),
                   hasResult: !!staleResult
                 });
+                // Return appropriate progress format
+                const finalProgress = isStructuredProgress(progress)
+                  ? { ...progress, percentage: 100, step: 'complete', message: 'Response ready!', details: 'Processing complete' }
+                  : 100;
                 return {
                   id: job.id!,
                   state: 'completed',
-                  progress: 100,
+                  progress: finalProgress,
                   result: staleResult,
                   error: undefined,
                   createdAt: new Date(job.timestamp),

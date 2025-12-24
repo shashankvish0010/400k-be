@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { signup, login, getProfile } from '../Controllers/authcontroller';
+import { signup, login, getProfile, logout } from '../Controllers/authcontroller';
 import { authenticateToken } from '../middleware/auth';
 
 const router = Router();
@@ -10,5 +10,6 @@ router.post('/login', login);
 
 // Protected routes
 router.get('/profile', authenticateToken, getProfile);
+router.post('/logout', authenticateToken, logout);
 
 export default router; 

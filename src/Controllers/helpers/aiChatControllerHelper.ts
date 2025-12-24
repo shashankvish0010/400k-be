@@ -5,6 +5,7 @@ import { AppDataSource } from '../../Database/config/database';
 import { RoutingDecision } from '../../types/ragTypes';
 import { QuerySpec, ConversationContext } from '../../types/queryTransformation';
 import { ChatResponse } from '../../services/aiService';
+import { ProgressCallback, ProgressStep } from '../../types/progressTypes';
 import { 
   getRelevantMemory, 
   addDocumentToMemory, 
@@ -374,7 +375,8 @@ export async function handleRAGResponse(
   conversationHistory: Array<{ type: 'user' | 'assistant'; content: string }>,
   user: AuthenticatedRequest['user'],
   searchOptions: any,
-  searchMode: string = 'all'
+  searchMode: string = 'all',
+  updateProgress?: ProgressCallback
 ): Promise<ChatResponse> {
   logger.info('Performing RAG with clean architecture');
   
@@ -388,6 +390,15 @@ export async function handleRAGResponse(
   const { llmLimit, displayLimit } = calculateSearchLimits(searchOptions);
 
   // Step 1: Task Planning
+  if (updateProgress) {
+    await updateProgress({
+      percentage: 30,
+      step: ProgressStep.ANALYZING,
+      message: 'Planning retrieval strategy...',
+      details: 'Analyzing query and determining search approach'
+    });
+  }
+  
   const taskPlan = await planTask(message, querySpec, {
     recentMessages: conversationHistory.map(m => ({
       type: m.type,
@@ -409,7 +420,7 @@ export async function handleRAGResponse(
   if (session.id && taskPlan.taskType !== 'FILTER_REFINEMENT' && taskPlan.taskType !== 'SORT_REFINEMENT') {
     querySpecStateManager.setActiveState(session.id, querySpec, taskPlan);
   }
-  
+
   querySpec.taskType = taskPlan.taskType;
   querySpec.retrievalStrategy = taskPlan.retrievalStrategy;
 
@@ -422,6 +433,15 @@ export async function handleRAGResponse(
     }
     
     // Step 2: Layer 2 - Retrieve RAG Context (with mandatory merger)
+    if (updateProgress) {
+      await updateProgress({
+        percentage: 40,
+        step: ProgressStep.SEARCHING,
+        message: 'Searching documents...',
+        details: 'Retrieving relevant document segments'
+      });
+    }
+    
     const cleanRAGContext = await retrieveRAGContext(
       message,
       {
@@ -447,6 +467,17 @@ export async function handleRAGResponse(
     );
 
     // Step 3: Layer 3 - Generate Response (with conditional master-slave)
+    if (updateProgress) {
+      await updateProgress({
+        percentage: 50,
+        step: ProgressStep.PROCESSING,
+        message: 'Generating response...',
+        details: cleanRAGContext.chunks.length > 0 
+          ? `Processing ${cleanRAGContext.chunks.length} document segments`
+          : 'Preparing response'
+      });
+    }
+    
     let response = await generateResponse(
       message,
       cleanRAGContext,
@@ -459,7 +490,8 @@ export async function handleRAGResponse(
         tenantId: user?.tenantId,
         conversationHistory,
         attachedDocuments: session.attachedDocuments || [],
-        model: searchOptions.model || getDefaultModel()
+        model: searchOptions.model || getDefaultModel(),
+        progressCallback: updateProgress // Pass progress callback for master-slave updates
       }
     );
 

@@ -26,6 +26,7 @@ import { getJobStatus, getQueueHealth } from '../services/queueService';
 import { AppDataSource } from '../Database/config/database';
 import { QueryProcessingState } from '../Database/models/QueryProcessingState';
 import { validateAndFixIndexMapping } from '../services/searchService';
+import { ChainOfThoughtProgress, isStructuredProgress, ProgressStep } from '../types/progressTypes';
 
 const processingRepo = AppDataSource.getRepository(QueryProcessingState);
 // Extend Request type to include user
@@ -363,12 +364,24 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
     
     if (jobStatus) {
       // Queue-based job
+      // Log progress format for debugging
+      if (isStructuredProgress(jobStatus.progress)) {
+        logger.debug('📤 Sending structured progress to frontend:', {
+          jobId: processingId,
+          percentage: jobStatus.progress.percentage,
+          step: jobStatus.progress.step,
+          message: jobStatus.progress.message,
+          hasMetadata: !!jobStatus.progress.metadata,
+          hasMasterAnalysis: !!jobStatus.progress.metadata?.masterAnalysis
+        });
+      }
+      
       const response: any = {
         success: true,
         data: {
           id: jobStatus.id,
           status: jobStatus.state,
-          progress: jobStatus.progress,
+          progress: jobStatus.progress, // This now supports both number and ChainOfThoughtProgress
           createdAt: jobStatus.createdAt,
           processedAt: jobStatus.processedAt,
           finishedAt: jobStatus.finishedAt,
@@ -399,7 +412,24 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
       if (jobStatus.result && (jobStatus.state === 'completed' || jobStatus.result.success)) {
         // Job has a result - treat as completed even if state says "active"
         response.data.status = 'completed'; // Force status to completed
-        response.data.progress = 100; // Force progress to 100%
+        // Preserve structured progress format if it exists, otherwise create structured progress with 100%
+        if (isStructuredProgress(jobStatus.progress)) {
+          response.data.progress = {
+            ...jobStatus.progress,
+            percentage: 100,
+            step: ProgressStep.COMPLETE,
+            message: 'Response ready!',
+            details: 'Processing complete'
+          } as ChainOfThoughtProgress;
+        } else {
+          // If it was a number, create structured progress for consistency
+          response.data.progress = {
+            percentage: 100,
+            step: ProgressStep.COMPLETE,
+            message: 'Response ready!',
+            details: 'Processing complete'
+          } as ChainOfThoughtProgress;
+        }
         response.data.result = jobStatus.result;
         if (jobStatus.result.success && jobStatus.result.response) {
           response.data.response = jobStatus.result.response.text;

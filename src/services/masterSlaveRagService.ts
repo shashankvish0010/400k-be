@@ -5,6 +5,7 @@ import aiService from './aiService';
 import { countTokens, calculateAvailableTokens } from '../utils/contextWindowManager';
 import { getDefaultModel } from '../utils/modelUtils';
 import { calculateCostEstimateDetailed } from './monitoringService';
+import { ProgressCallback, ChainOfThoughtProgress, ProgressStep, MasterAnalysisSummary } from '../types/progressTypes';
 // ✅ Import constants from config
 import { SLAVE_DISTRIBUTION, HYBRID_MODEL_CONFIG } from '../config/retrievalConfig';
 import { 
@@ -256,6 +257,7 @@ export async function processWithMasterSlave(
     tenantId?: string;
     maxIterations?: number; // Deprecated: Now used only as safety cap
     chunksPerSlave?: number;
+    progressCallback?: ProgressCallback; // Optional progress callback for chain of thoughts
   } = {}
 ): Promise<MasterSlaveRAGResult> {
   // Master-driven iteration: No hard limit, but safety caps apply
@@ -512,6 +514,89 @@ export async function processWithMasterSlave(
       confidence: masterAnalysis.quality.confidence,
       activeSlaves: activeSlaves.length
     });
+
+    // Update progress with master analysis if callback is provided
+    if (options.progressCallback) {
+      try {
+        // Calculate progress percentage based on chunks processed
+        const totalChunks = sortedChunks.length;
+        const progressPercentage = totalChunks > 0 
+          ? Math.min(85, 30 + Math.floor((chunksProcessedSoFar / totalChunks) * 50))
+          : 50;
+
+        // Convert MasterAnalysis to MasterAnalysisSummary for progress
+        // Build natural reasoning text from master's analysis (without confidence)
+        let reasoning = '';
+        
+        if (masterAnalysis.completeness.isComplete && !masterAnalysis.needsMoreData) {
+          reasoning = 'Analysis complete. All required information has been gathered and verified.';
+        } else {
+          const parts: string[] = [];
+          
+          if (masterAnalysis.completeness.gaps && masterAnalysis.completeness.gaps.length > 0) {
+            const gapText = masterAnalysis.completeness.gaps.length === 1
+              ? `Identified 1 gap: ${masterAnalysis.completeness.gaps[0]}`
+              : `Identified ${masterAnalysis.completeness.gaps.length} gaps: ${masterAnalysis.completeness.gaps.slice(0, 2).join(', ')}${masterAnalysis.completeness.gaps.length > 2 ? '...' : ''}`;
+            parts.push(gapText);
+          }
+          
+          if (masterAnalysis.quality.issues && masterAnalysis.quality.issues.length > 0) {
+            const issueText = masterAnalysis.quality.issues.length === 1
+              ? `Found 1 issue: ${masterAnalysis.quality.issues[0]}`
+              : `Found ${masterAnalysis.quality.issues.length} issues requiring attention`;
+            parts.push(issueText);
+          }
+          
+          if (masterAnalysis.nextOrders && masterAnalysis.nextOrders.length > 0) {
+            const orderTypes = masterAnalysis.nextOrders.map(o => o.orderType).join(', ');
+            parts.push(`Requesting ${masterAnalysis.nextOrders.length} refinement${masterAnalysis.nextOrders.length > 1 ? 's' : ''} (${orderTypes})`);
+          }
+          
+          if (masterAnalysis.needsMoreData) {
+            parts.push('Additional data needed to complete the analysis');
+          }
+          
+          if (parts.length > 0) {
+            reasoning = parts.join('. ') + '.';
+          } else {
+            reasoning = 'Continuing analysis to ensure completeness and accuracy.';
+          }
+        }
+        
+        // Limit to 300 characters as per interface
+        if (reasoning.length > 300) {
+          reasoning = reasoning.substring(0, 297) + '...';
+        }
+
+        const masterAnalysisSummary: MasterAnalysisSummary = {
+          confidence: masterAnalysis.quality.confidence,
+          completeness: masterAnalysis.completeness.isComplete && !masterAnalysis.needsMoreData,
+          gaps: masterAnalysis.completeness.gaps,
+          issues: masterAnalysis.quality.issues,
+          needsMoreData: masterAnalysis.needsMoreData,
+          reasoning
+        };
+
+        const progressUpdate: ChainOfThoughtProgress = {
+          percentage: progressPercentage,
+          step: ProgressStep.ITERATION,
+          message: `Analyzing results (iteration ${iteration})...`,
+          details: `Processed ${chunksProcessedSoFar} of ${totalChunks} document segments`,
+          metadata: {
+            iteration,
+            documentsRetrieved: slaveContexts.reduce((sum, s) => sum + s.originalChunks.length, 0),
+            chunksProcessed: chunksProcessedSoFar,
+            totalChunks,
+            masterAnalysis: masterAnalysisSummary
+          }
+        };
+
+        await options.progressCallback(progressUpdate);
+      } catch (progressError) {
+        // Don't let progress update failures break the master-slave process
+        logger.warn('Failed to update progress with master analysis:', progressError);
+      }
+    }
 
     aggregationHistory.push({
       iteration,
