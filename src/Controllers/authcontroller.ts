@@ -3,6 +3,7 @@ import { AppDataSource } from '../Database/config/database';
 import { User } from '../Database/models/User';
 import jwt from 'jsonwebtoken';
 import logger from '../utils/logger';
+import { createSession, deleteSession } from '../services/sessionService';
 
 const userRepository = AppDataSource.getRepository(User);
 
@@ -96,6 +97,21 @@ export const signup = async (req: Request, res: Response): Promise<Response> => 
     // Generate JWT token
     const token = generateToken(user.id);
 
+    // Create session in Redis for 60-minute session (non-blocking)
+    // If session creation fails, signup still succeeds - session will be created on next request
+    createSession(token, {
+      userId: user.id,
+      email: user.email,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      role: user.role,
+      phone: user.phone,
+      isActive: user.isActive
+    }).catch((error) => {
+      // Log error but don't block signup response
+      logger.warn('⚠️ Failed to create session in Redis (non-critical):', error);
+    });
+
     return res.status(201).json({
       success: true,
       message: 'Account created successfully',
@@ -175,6 +191,21 @@ export const login = async (req: Request, res: Response): Promise<Response> => {
     // Generate JWT token
     const token = generateToken(user.id);
 
+    // Create session in Redis for 60-minute session (non-blocking)
+    // If session creation fails, login still succeeds - session will be created on next request
+    createSession(token, {
+      userId: user.id,
+      email: user.email,
+      firstName: user.firstName,
+      lastName: user.lastName,
+      role: user.role,
+      phone: user.phone,
+      isActive: user.isActive
+    }).catch((error) => {
+      // Log error but don't block login response
+      logger.warn('⚠️ Failed to create session in Redis (non-critical):', error);
+    });
+
     return res.json({
       success: true,
       message: 'Login successful',
@@ -236,6 +267,50 @@ export const getProfile = async (req: Request, res: Response): Promise<Response>
     return res.status(500).json({
       success: false,
       message: 'Server error',
+      error: process.env.NODE_ENV === 'development' ? error.message : 'Internal server error'
+    });
+  }
+};
+
+// Logout controller
+export const logout = async (req: Request, res: Response): Promise<Response> => {
+  try {
+    // Get token from header
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1]; // Bearer TOKEN
+    
+    if (!token) {
+      return res.status(400).json({
+        success: false,
+        message: 'No token provided',
+        error: 'Token is required for logout'
+      });
+    }
+
+    // Delete session from Redis
+    const deleted = await deleteSession(token);
+    
+    if (deleted) {
+      logger.info('✅ User logged out successfully', {
+        token: token.substring(0, 20) + '...'
+      });
+    } else {
+      logger.warn('⚠️ Session not found or already expired during logout');
+    }
+
+    return res.json({
+      success: true,
+      message: 'Logout successful',
+      data: {
+        loggedOut: true
+      }
+    });
+
+  } catch (error: any) {
+    logger.error('Logout error:', error);
+    return res.status(500).json({
+      success: false,
+      message: 'Server error during logout',
       error: process.env.NODE_ENV === 'development' ? error.message : 'Internal server error'
     });
   }
