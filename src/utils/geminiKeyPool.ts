@@ -2,13 +2,24 @@
  * Gemini API Key Pool Manager
  * 
  * Implements intelligent key rotation with timestamp-based rate limiting
- * to avoid hitting rate limits (15 req/min per key for gemini-2.5-pro)
+ * 
+ * IMPORTANT: Gemini API rate limits are applied PER PROJECT, not per API key.
+ * All API keys from the same project share the same rate limit pool.
+ * This implementation distributes the project-level limit across keys.
  * 
  * Features:
  * - Tracks individual request timestamps per key
- * - Enforces 60-second sliding window (15 requests per 60 seconds)
+ * - Enforces 60-second sliding window
+ * - Automatically calculates per-key limits based on project limits and number of keys
+ * - Supports model-specific rate limits (Flash models have higher limits than Pro)
  * - Automatically waits for next available key if all keys are at limit
  * - Queue-based waiting: Uses first key that becomes available
+ * 
+ * Tier 1 (Paid) Rate Limits (per project):
+ * - gemini-3-flash: 1,000 RPM
+ * - gemini-2.5-flash: 1,000 RPM
+ * - gemini-2.5-pro: 150 RPM
+ * - gemini-3-pro: 25 RPM
  */
 
 import logger from './logger';
@@ -19,12 +30,30 @@ interface KeyUsageStats {
   lastUsed: Date;
 }
 
+/**
+ * Model-specific rate limits (Tier 1 - Paid tier)
+ * These are PROJECT-LEVEL limits, not per-key limits
+ */
+const MODEL_RATE_LIMITS: Record<string, number> = {
+  'gemini-3-flash': 1000,
+  'gemini-3-flash-preview': 1000,
+  'gemini-2.5-flash': 1000,
+  'gemini-2.5-flash-preview': 1000,
+  'gemini-2.5-pro': 150,
+  'gemini-2.5-pro-preview': 150,
+  'gemini-3-pro': 25,
+  'gemini-3-pro-preview': 25,
+  // Default fallback for unknown models
+  'default': 200, // Conservative default
+};
+
 class GeminiKeyPool {
   private keys: string[];
   private currentIndex: number = 0;
   private keyStats: Map<string, KeyUsageStats>;
   private readonly RATE_LIMIT_WINDOW: number; // Default: 60000ms (1 minute)
-  private readonly MAX_REQUESTS_PER_WINDOW: number; // Default: 15 for gemini-2.5-pro
+  private readonly MAX_REQUESTS_PER_WINDOW: number; // Per-key limit (calculated from project limit)
+  private readonly PROJECT_RPM_LIMIT: number; // Project-level RPM limit
 
   constructor(keys: string[]) {
     if (!keys || keys.length === 0) {
@@ -34,9 +63,32 @@ class GeminiKeyPool {
     this.keys = keys;
     this.keyStats = new Map();
     
-    // Configurable rate limits (can be adjusted per model)
+    // Configurable rate limit window
     this.RATE_LIMIT_WINDOW = parseInt(process.env.GEMINI_RATE_LIMIT_WINDOW || '60000'); // 60 seconds
-    this.MAX_REQUESTS_PER_WINDOW = parseInt(process.env.GEMINI_MAX_REQUESTS_PER_MINUTE || '15'); // 15 for Pro, 1500 for Flash
+    
+    // Get project-level RPM limit from env, or use default based on model
+    // If GEMINI_PROJECT_RPM_LIMIT is set, use it; otherwise calculate from model
+    const envProjectLimit = process.env.GEMINI_PROJECT_RPM_LIMIT 
+      ? parseInt(process.env.GEMINI_PROJECT_RPM_LIMIT)
+      : null;
+    
+    // Get model-specific limit if available
+    const defaultModel = process.env.GEMINI_MODEL || 'gemini-3-flash';
+    const modelLimit = MODEL_RATE_LIMITS[defaultModel] || MODEL_RATE_LIMITS['default'];
+    
+    // Use explicit project limit if set, otherwise use model-specific limit
+    this.PROJECT_RPM_LIMIT = envProjectLimit || modelLimit;
+    
+    // Calculate per-key limit: divide project limit by number of keys
+    // This ensures we don't exceed the project-level limit
+    // Add 10% headroom for safety
+    const perKeyLimit = Math.floor((this.PROJECT_RPM_LIMIT / keys.length) * 0.9);
+    
+    // Allow override via env var, but default to calculated value
+    this.MAX_REQUESTS_PER_WINDOW = parseInt(
+      process.env.GEMINI_MAX_REQUESTS_PER_MINUTE || 
+      perKeyLimit.toString()
+    );
 
     // Initialize stats for each key
     keys.forEach(key => {
@@ -48,7 +100,8 @@ class GeminiKeyPool {
     });
 
     logger.info(`🔑 Gemini Key Pool initialized with ${keys.length} API key(s)`);
-    logger.debug(`⚙️ Rate limit config: ${this.MAX_REQUESTS_PER_WINDOW} requests per ${this.RATE_LIMIT_WINDOW / 1000}s`);
+    logger.info(`📊 Rate limit config: ${this.MAX_REQUESTS_PER_WINDOW} RPM per key (${this.PROJECT_RPM_LIMIT} RPM project limit ÷ ${keys.length} keys)`);
+    logger.debug(`⚙️ Effective project limit: ${this.PROJECT_RPM_LIMIT} RPM, Per-key limit: ${this.MAX_REQUESTS_PER_WINDOW} RPM`);
   }
 
   /**
@@ -70,7 +123,7 @@ class GeminiKeyPool {
    * Returns { key, requestCount } or { key: null, nextAvailableTime } if all keys are at limit
    */
   private findAvailableKey(now: number): { key: string | null; requestCount?: number; nextAvailableTime?: number } {
-    // Try to find a key with < 15 requests in last 60 seconds
+    // Try to find a key with requests below the per-key limit
     for (let i = 0; i < this.keys.length; i++) {
       const keyIndex = (this.currentIndex + i) % this.keys.length;
       const key = this.keys[keyIndex];
@@ -139,7 +192,7 @@ class GeminiKeyPool {
       const waitTime = Math.max(0, waitUntil - now);
       
       if (!waitLogged) {
-        logger.warn(`⏳ All ${this.keys.length} API keys at rate limit (${this.MAX_REQUESTS_PER_WINDOW} req/min). Waiting ${Math.ceil(waitTime / 1000)}s for next available key...`);
+        logger.warn(`⏳ All ${this.keys.length} API keys at per-key rate limit (${this.MAX_REQUESTS_PER_WINDOW} RPM/key, ${this.PROJECT_RPM_LIMIT} RPM project limit). Waiting ${Math.ceil(waitTime / 1000)}s for next available key...`);
         waitLogged = true;
       }
       
@@ -267,6 +320,17 @@ class GeminiKeyPool {
   }
 
   /**
+   * Get rate limit configuration
+   */
+  getRateLimitConfig(): { projectLimit: number; perKeyLimit: number; windowMs: number } {
+    return {
+      projectLimit: this.PROJECT_RPM_LIMIT,
+      perKeyLimit: this.MAX_REQUESTS_PER_WINDOW,
+      windowMs: this.RATE_LIMIT_WINDOW
+    };
+  }
+
+  /**
    * Mask API key for logging (show only first 8 and last 4 characters)
    */
   private maskKey(key: string): string {
@@ -320,12 +384,17 @@ export function initializeKeyPool(): GeminiKeyPool {
 
   keyPoolInstance = new GeminiKeyPool(keys);
   
+  const keyPool = keyPoolInstance!;
+  const rateLimitConfig = keyPool.getRateLimitConfig();
+  
   if (keys.length > 1) {
     logger.info(`✅ Gemini key rotation enabled: ${keys.length} keys with intelligent rate limit management`);
-    logger.info(`📊 Effective rate limit: ${keys.length * 15} requests/minute for gemini-2.5-pro`);
-    logger.info(`⏱️ Sliding window: Each key enforces 15 req/60s with automatic queuing`);
+    logger.info(`📊 Project-level limit: ${rateLimitConfig.projectLimit} RPM (shared across all keys)`);
+    logger.info(`📊 Per-key limit: ${rateLimitConfig.perKeyLimit} RPM (${rateLimitConfig.projectLimit} ÷ ${keys.length} keys)`);
+    logger.info(`⏱️ Sliding window: Each key enforces ${rateLimitConfig.perKeyLimit} req/60s with automatic queuing`);
   } else {
-    logger.info('ℹ️ Single Gemini API key configured with rate limit enforcement (15 req/60s)');
+    logger.info(`ℹ️ Single Gemini API key configured with rate limit enforcement`);
+    logger.info(`📊 Project-level limit: ${rateLimitConfig.projectLimit} RPM, Per-key limit: ${rateLimitConfig.perKeyLimit} RPM`);
   }
 
   return keyPoolInstance;
