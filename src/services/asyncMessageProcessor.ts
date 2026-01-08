@@ -335,13 +335,15 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
     }
 
     if (!useUnifiedAnalysis) {
-      // Check for filter refinements
+      // Check for filter refinements (fallback keyword-based detection)
+      // NOTE: This is a fallback - unified analysis should handle this semantically
       const conversationHistoryForDetection = conversationHistory.map(m => ({
         type: m.type,
         content: m.content
       }));
       const lowerQuery = message.toLowerCase();
-      const filterKeywords = ['only show', 'just show', 'filter out', 'exclude', 'remove'];
+      // Enhanced keywords to catch query modification patterns
+      const filterKeywords = ['only show', 'just show', 'filter out', 'exclude', 'remove', 'get rid of', 'drop', 'don\'t require', 'no longer require'];
       const sortKeywords = ['sort by', 'order by', 'arrange by'];
       const isFilterRefinement = filterKeywords.some(kw => lowerQuery.includes(kw));
       const isSortRefinement = sortKeywords.some(kw => lowerQuery.includes(kw));

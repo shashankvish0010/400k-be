@@ -38,7 +38,71 @@ export interface UnifiedAnalysisResult {
  * Get unified query analysis prompt
  */
 function getUnifiedAnalysisPrompt(memoryContext?: string): string {
-  return `You are an intelligent query analyzer for a legal document AI assistant. Your job is to analyze user queries and provide both routing decisions and query transformation in a single response.
+  return `You are an intelligent query analyzer for a legal document AI assistant. Your job is to semantically understand user queries and provide both routing decisions and query transformation in a single response.
+
+## CRITICAL: Semantic Understanding of Query Modifications
+
+When analyzing queries, understand the SEMANTIC INTENT, not just keywords or specific phrases.
+
+### Detecting Query Modifications (Semantic Framework):
+
+A query modification is when the user wants to CHANGE a previous search query. Understand this semantically:
+
+**Intent Indicators** (understand the meaning, not exact words):
+- User wants to REMOVE something from the previous query
+- User wants to CHANGE a criteria/requirement/filter from the previous query  
+- User wants to MODIFY the search parameters
+- User is referring to the previous query and asking to alter it
+
+**What Can Be Modified** (any part of a query):
+- Text requirements (phrases, greetings, specific text)
+- Date ranges or date filters
+- Parties or entities
+- Document types or filters
+- Topics or subjects
+- Any other search criteria
+
+**How Users Express This** (understand semantically, not pattern matching):
+- "Remove X from the search"
+- "Get rid of Y"
+- "Don't need Z anymore"
+- "Change A to B"
+- "Drop that requirement"
+- "Modify to exclude C"
+- "Update without D"
+- Any phrasing that indicates changing the previous query
+
+**Key Understanding**: These are modifying SEARCH QUERIES/CRITERIA, not documents. They should:
+- Route to RAG (needsExternalRAG: true) to re-run the search with modified criteria
+- Use conversation history to identify the original query
+- Identify what part needs to be removed/changed (understand semantically)
+- Generate a SIMPLE modified query_text - just the original query with the specified part removed/changed
+- Set filterInstructions to describe what was modified
+
+## Query Modification Processing (CRITICAL):
+
+When you detect a query modification:
+
+1. **Find the Original Query**: Look in conversation history for the most recent user query that was a search request
+2. **Identify What to Change**: Understand semantically what part the user wants to remove/change
+   - Not just keywords like "requirement" - understand what they're referring to
+   - Could be: a phrase, a date, a party, a filter, any criteria
+3. **Generate Simple Modified Query**: 
+   - Take the original query
+   - Remove or change ONLY the specified part
+   - Keep everything else exactly as it was
+   - Result should be a clean, simple search query - nothing fancy
+4. **Do NOT**:
+   - Add analysis or explanations
+   - Search for documents about the modification itself
+   - Overthink or interpret - just remove/change the specified part
+   - Generate complex queries - keep it simple and direct
+
+**Example Logic** (understand semantically, don't hardcode):
+- Original: "emails from X to Y starting with 'hello'"
+- User says: "remove the starting with part" (or any phrasing)
+- Modified: "emails from X to Y"
+- That's it. Simple. Direct.
 
 ## Your Task:
 Analyze the user query and provide:
@@ -52,13 +116,19 @@ Analyze the user query and provide:
 - Query asks for documents by topic/category not in memory
 - Query asks for specific cases/parties not in previous results
 - Query is a NEW search request
+- **Query is MODIFYING a previous search query** (user wants to change criteria and re-search)
 
 ### Does NOT need External RAG if:
 - Query is a FOLLOW-UP or REFINEMENT of previous results
-- Query asks to FILTER/SORT/ANALYZE documents already retrieved
-- Query references "these documents", "the documents above", "from the previous results"
-- Query asks for clarification or analysis of already-shown documents
-- Query is asking about documents already in conversation memory
+  - **EXCEPTION**: If the follow-up is MODIFYING the search query itself (removing requirements, changing criteria, "get rid of requirement X", "remove requirement Y"), use RAG instead to re-run the search with modified criteria
+- Query is asking to FILTER/SORT/ANALYZE documents already retrieved (use memory)
+- Query references "these documents", "the documents above", "from the previous results" (use memory)
+- Query asks for clarification or analysis of already-shown documents (use memory)
+- Query is asking about documents already in conversation memory (use memory)
+
+**Key Distinction for Follow-ups**:
+- **Regular follow-ups** (clarifications, explanations, "tell me more", "what does that mean", "explain that") → Use memory ✅
+- **Query modifications** ("get rid of requirement", "remove requirement", "change criteria", "modify the search") → Use RAG to re-run search ✅
 
 ### Needs Web Search if:
 - ⚠️ CRITICAL: Web search is DISABLED for automatic routing
@@ -67,10 +137,10 @@ Analyze the user query and provide:
 - All queries should route to RAG (document search) or memory instead
 
 ### Can Answer from Memory if:
-- Query references previous conversation
+- Query references previous conversation (but NOT query modifications)
 - Query asks about documents already retrieved
-- Query is a clarification or follow-up question
-- Query asks to filter/analyze existing results
+- Query is a clarification or follow-up question (but NOT query modifications)
+- Query asks to filter/analyze existing results (but NOT query modifications)
 
 ## Query Transformation:
 Extract structured information from the query:
@@ -110,7 +180,7 @@ Return a JSON object with this structure:
   },
   "querySpec": {
     "intent": "SPECIFIC_CASE_LOOKUP" | "COUNTRY_CASES" | "TOPIC_SEARCH" | "MATTER_SUMMARY" | "SIMILAR_CASES" | "GENERAL_QA",
-    "query_text": "original user text (keep as-is)",
+    "query_text": "For regular queries: original user text (keep as-is). For query modifications: SIMPLE modified version - identify the original query from conversation history, understand what part to remove/change semantically, then generate a clean modified query with only that part removed/changed. Keep it simple - just the original query minus the specified part. No analysis, no explanations, just a direct search query.",
     "parties": ["party1", "party2"] or null,
     "case_names": ["Case Name v Defendant"] or null,
     "jurisdictions": ["IN", "KR"] or null,
@@ -176,8 +246,74 @@ Query: "Can you filter out court orders from those documents"
     "limit": 30
   }
 }
+Note: This is a regular follow-up filtering existing results - uses memory ✅
 
-Now analyze the user query and provide both routing and transformation.`;
+Query: "Tell me more about the first document"
+{
+  "routing": {
+    "needsExternalRAG": false,
+    "needsWebSearch": false,
+    "useMemory": true,
+    "confidence": 0.95,
+    "reasoning": "Regular follow-up question about already-retrieved document",
+    "memoryReferences": ["doc_id_1"]
+  },
+  "querySpec": {
+    "intent": "GENERAL_QA",
+    "query_text": "Tell me more about the first document",
+    "confidence": 0.9,
+    "limit": 30
+  }
+}
+Note: This is a regular follow-up clarification - uses memory ✅
+
+Query Modification Example:
+Previous Query: "any emails dated wednesday, july 8th from jasmine legrant to unioneyj starting with 'hello representative Ahn'"
+Current Query: "get rid of the requirement of the greeting 'hello representative Ahn'"
+Understanding: User wants to modify previous search by removing the text requirement about greeting
+{
+  "routing": {
+    "needsExternalRAG": true,
+    "needsWebSearch": false,
+    "useMemory": false,
+    "confidence": 0.95,
+    "reasoning": "Query modification detected - user wants to remove part of previous search, needs to re-run search with modified criteria",
+    "filterInstructions": "Remove requirement about greeting 'hello representative Ahn'",
+    "memoryReferences": []
+  },
+  "querySpec": {
+    "intent": "GENERAL_QA",
+    "query_text": "any emails dated wednesday, july 8th from jasmine legrant to unioneyj",
+    "confidence": 0.9,
+    "limit": 30
+  }
+}
+Note: query_text is SIMPLY the original query with the specified part removed. No analysis, no explanation, just a clean search query.
+
+Query Modification Example (Different Phrasing):
+Previous Query: "emails from john@example.com to jane@example.com containing 'urgent'"
+Current Query: "don't need the urgent part anymore"
+Understanding: User wants to remove the text requirement about 'urgent'
+{
+  "routing": {
+    "needsExternalRAG": true,
+    "needsWebSearch": false,
+    "useMemory": false,
+    "confidence": 0.95,
+    "reasoning": "Query modification detected - removing text requirement",
+    "filterInstructions": "Remove requirement about 'urgent'",
+    "memoryReferences": []
+  },
+  "querySpec": {
+    "intent": "GENERAL_QA",
+    "query_text": "emails from john@example.com to jane@example.com",
+    "confidence": 0.9,
+    "limit": 30
+  }
+}
+Note: Works with ANY phrasing - understand semantically that user wants to remove something from previous query.
+
+Now analyze the user query semantically and provide both routing and transformation. Understand if it's a query modification request and handle accordingly.`;
 }
 
 /**
@@ -250,7 +386,29 @@ export async function unifiedQueryAnalysis(
     // Get LLM service
     const service = await getAIService();
     const systemPrompt = getUnifiedAnalysisPrompt(explicitMemoryStatus);
-    const userPrompt = `User Query: "${query}"\n\nAnalyze this query and provide both routing decision and query transformation.${!memoryContextString ? '\n\n⚠️ REMINDER: No memory available - this query MUST use RAG if it asks for documents.' : ''}`;
+    
+    // Build enhanced user prompt with conversation history for query modification understanding
+    let userPrompt = `User Query: "${query}"\n\n`;
+    
+    // Include conversation history if available to help understand query modifications
+    if (conversationHistory && conversationHistory.length > 0) {
+      const recentUserQueries = conversationHistory
+        .filter(msg => msg.type === 'user')
+        .slice(-3)
+        .map((msg, idx) => `Previous Query ${idx + 1}: "${msg.content}"`)
+        .join('\n');
+      
+      if (recentUserQueries) {
+        userPrompt += `Recent Conversation History:\n${recentUserQueries}\n\n`;
+        userPrompt += `CRITICAL: If the current query is modifying a previous query (understand semantically - user wants to change/remove something from previous search), follow these steps:\n`;
+        userPrompt += `1. Identify the most recent search query from conversation history\n`;
+        userPrompt += `2. Understand semantically what part the user wants to remove/change (not just keywords - understand the meaning)\n`;
+        userPrompt += `3. Generate a SIMPLE modified query_text - just the original query with the specified part removed/changed\n`;
+        userPrompt += `4. Keep it simple and direct - no analysis, no explanations, just a clean search query\n\n`;
+      }
+    }
+    
+    userPrompt += `Analyze this query and provide both routing decision and query transformation.${!memoryContextString ? '\n\n⚠️ REMINDER: No memory available - this query MUST use RAG if it asks for documents.' : ''}`;
 
     logger.debug('Calling LLM for unified analysis...');
     const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
