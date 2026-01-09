@@ -25,6 +25,7 @@ import { analyzeQuery } from '../Controllers/helpers/queryAnalysisHelper';
 import { addToQueryHistory } from '../services/memoryService';
 import { logQueryTransformation } from '../services/queryTransformationService';
 import { validateQuery } from '../services/queryValidationService';
+import { preprocessQuery } from '../services/queryModificationGatekeeper';
 import { getDefaultModel } from '../utils/modelUtils';
 import { ChatSession } from '../Database/models/ChatSession';
 import { createProgressCallback, forceFlushProgress, cleanupProgressTracking } from '../services/progressManager';
@@ -166,9 +167,23 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       details: 'Determining search strategy and routing decision'
     });
     
-    // Step 3: Query Analysis (Layer 1)
+    // ✅ GATEKEEPER: Preprocess query to handle modifications
+    // This ensures the rest of the system receives a clean, executable query
+    const modificationResult = await preprocessQuery(message, conversationHistory || [], sessionId);
+    const effectiveQuery = modificationResult.modifiedQuery;
+    
+    if (modificationResult.isModification) {
+      logger.info('🔄 Gatekeeper: Query modification applied', {
+        originalQuery: modificationResult.originalQuery?.substring(0, 100),
+        modifiedQuery: effectiveQuery.substring(0, 100),
+        modificationType: modificationResult.modificationType,
+        confidence: modificationResult.confidence
+      });
+    }
+    
+    // Step 3: Query Analysis (Layer 1) - use effectiveQuery instead of message
     const { routingDecision, querySpec } = await analyzeQuery(
-      message,
+      effectiveQuery,
       sessionId,
       conversationContext,
       conversationHistory
@@ -195,7 +210,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       
       logger.info('Using web search (explicitly requested)');
       response = await handleWebSearch(
-        message,
+        effectiveQuery,
         sessionId,
         conversationHistory || [],
         { userId, tenantId },
@@ -211,7 +226,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       });
       
       response = await handleMemoryResponse(
-        message,
+        effectiveQuery,
         sessionId,
         routingDecision,
         querySpec,
@@ -232,7 +247,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       
       // Call handleRAGResponse with progress callback - chain of thoughts will handle progress updates
       response = await handleRAGResponse(
-        message,
+        effectiveQuery,
         querySpec,
         routingDecision,
         session,
@@ -323,7 +338,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
 
         await addToQueryHistory(
           sessionId,
-          message,
+          effectiveQuery,
           response.text,
           usedRAG,
           retrievedDocIds,
@@ -348,7 +363,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
     
     logQueryTransformation({
       timestamp: new Date(),
-      raw_query: message,
+      raw_query: effectiveQuery,
       conversation_context: conversationContext || {},
       query_spec: querySpec,
       retrieval_outcome: {

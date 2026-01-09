@@ -33,6 +33,7 @@ import { ConversationContext } from '../types/queryTransformation';
 import { unifiedQueryAnalysis } from './unifiedQueryAnalysisService';
 import { validateQuery } from './queryValidationService';
 import { planTask } from './taskPlanningService';
+import { preprocessQuery } from './queryModificationGatekeeper';
 import { searchChunksHybrid } from './searchService';
 
 interface ProcessMessageParams {
@@ -309,6 +310,20 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
       return; // Exit early, don't process invalid query
     }
 
+    // ✅ GATEKEEPER: Preprocess query to handle modifications
+    // This ensures the rest of the system receives a clean, executable query
+    const modificationResult = await preprocessQuery(message, conversationHistory, sessionId);
+    const effectiveQuery = modificationResult.modifiedQuery;
+    
+    if (modificationResult.isModification) {
+      logger.info('🔄 Gatekeeper: Query modification applied', {
+        originalQuery: modificationResult.originalQuery?.substring(0, 100),
+        modifiedQuery: effectiveQuery.substring(0, 100),
+        modificationType: modificationResult.modificationType,
+        confidence: modificationResult.confidence
+      });
+    }
+
     // Check if unified query analysis is enabled
     let useUnifiedAnalysis = process.env.USE_UNIFIED_QUERY_ANALYSIS === 'true';
     
@@ -317,8 +332,9 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
 
     if (useUnifiedAnalysis) {
       try {
+        // ✅ Use effectiveQuery (modified or original) instead of original message
         const unifiedResult = await unifiedQueryAnalysis(
-          message,
+          effectiveQuery,
           sessionId,
           conversationContext,
           conversationHistory,
@@ -370,16 +386,16 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
         // Update state: Routing
         await updateProcessingState(processingId, 'analyzing', 'Analyzing your query', 20);
         
-        // Step 1: Query Router
-        routingDecision = await routeQuery(message, sessionId, conversationHistory, searchMode);
+        // Step 1: Query Router - use effectiveQuery (modified or original)
+        routingDecision = await routeQuery(effectiveQuery, sessionId, conversationHistory, searchMode);
         logger.info('🔀 Routing decision:', {
           needsRAG: routingDecision.needsExternalRAG,
           needsWeb: routingDecision.needsWebSearch,
           useMemory: routingDecision.useMemory,
         });
 
-        // Step 2: Query Transformation
-        querySpec = await transformQuery(message, conversationContext);
+        // Step 2: Query Transformation - use effectiveQuery (modified or original)
+        querySpec = await transformQuery(effectiveQuery, conversationContext);
       }
       
       // Add routing decision to QuerySpec
@@ -397,7 +413,7 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
     // Update query spec in processing state
     await updateQuerySpec(processingId, querySpec);
 
-    const refinedQuery = querySpec.query_text || message;
+    const refinedQuery = querySpec.query_text || effectiveQuery;
     
     let response: any = {
       text: '',
@@ -415,7 +431,7 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
       await updateProcessingState(processingId, 'generating', 'Generating response', 80);
       
       logger.info('Using simple GPT search (web mode)');
-      response = await aiService.simpleChat(message, {
+      response = await aiService.simpleChat(effectiveQuery, {
         tenantId,
         model: 'gpt-5-chat-latest',
         reasoning: { effort: 'minimal' },
@@ -445,7 +461,7 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
       await updateProcessingState(processingId, 'processing', 'Processing information', 50);
       
       logger.info('Answering from memory');
-      const memoryContext = sessionId ? await getRelevantMemory(sessionId, message) : null;
+      const memoryContext = sessionId ? await getRelevantMemory(sessionId, effectiveQuery) : null;
       
       if (memoryContext && memoryContext.documents.length > 0) {
         const memoryDocs = (routingDecision.memoryReferences && routingDecision.memoryReferences.length > 0 && sessionId)
@@ -453,7 +469,7 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
           : memoryContext.documents;
 
         const needsDocumentContext = await shouldUseDocumentContext(
-          message,
+          effectiveQuery,
           memoryDocs,
           routingDecision.filterInstructions
         );
@@ -467,12 +483,12 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
           const docIds = memoryDocs.map(doc => doc.docId);
           
           try {
-            const queryVector = await aiService.embed(message);
+            const queryVector = await aiService.embed(effectiveQuery);
             const vector = Array.isArray(queryVector) ? queryVector[0].vector : queryVector.vector;
             
             searchResults = await searchChunksHybrid(
               vector,
-              message,
+              effectiveQuery,
               {
                 size: 20,
                 tenantId,
@@ -528,7 +544,7 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
         await updateProcessingState(processingId, 'generating', 'Generating response', 80);
         
         response = await aiService.chatWithMemory(
-          message,
+          effectiveQuery,
           memoryContextText,
           conversationHistory,
           {
@@ -551,8 +567,8 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
         Promise.resolve(calculateSearchLimits(searchOptions))
       ]);
 
-      // Step 1: Task Planning (depends on querySpec, which is ready)
-      const taskPlan = await planTask(message, querySpec, conversationContext);
+      // Step 1: Task Planning (depends on querySpec, which is ready) - use effectiveQuery
+      const taskPlan = await planTask(effectiveQuery, querySpec, conversationContext);
       logger.info('📋 Task plan created:', {
         taskType: taskPlan.taskType,
         retrievalStrategy: taskPlan.retrievalStrategy,
@@ -568,9 +584,9 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
       // Update state: Processing
       await updateProcessingState(processingId, 'processing', 'Processing information', 60);
 
-      // Step 2: Enhanced RAG
+      // Step 2: Enhanced RAG - use effectiveQuery
       try {
-        response = await aiService.chatWithEnhancedRAG(message, {
+        response = await aiService.chatWithEnhancedRAG(effectiveQuery, {
           ...searchOptions,
           tenantId,
           docId: docIdFilter,
@@ -604,7 +620,7 @@ async function processMessageInternal(params: ProcessMessageParams): Promise<voi
           ? 'text'
           : (searchOptions.searchType || 'hybrid');
         
-        const multiLoopResults = await performMultiLoopSearch(message, {
+        const multiLoopResults = await performMultiLoopSearch(effectiveQuery, {
           tenantId,
           docId: docIdFilter,
           maxResults: displayLimit,
