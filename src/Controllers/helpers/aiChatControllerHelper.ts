@@ -516,53 +516,65 @@ export async function handleRAGResponse(
       }
     }
 
-    // Step 5: Update memory with retrieved documents
+    // ✅ OPTIMIZATION: Update memory in background (fire-and-forget) to reduce response latency
+    // Memory operations don't need to block the response - they can happen asynchronously
     const retrievedDocIds = response.documentMatches?.map((d: any) => d.doc_id || '').filter(Boolean) || [];
     
-    if (session.id && response.sources && response.sources.length > 0) {
-      logger.info('💾 Saving documents to memory:', {
+    // ✅ TypeScript fix: Capture sources array before async function to avoid type narrowing issues
+    const sourcesToSave = response.sources && response.sources.length > 0 ? response.sources.slice(0, 10) : [];
+    
+    if (session.id && sourcesToSave.length > 0) {
+      logger.info('💾 Scheduling background memory save:', {
         sessionId: session.id,
-        sourcesCount: response.sources.length,
+        sourcesCount: sourcesToSave.length,
         retrievedDocIdsCount: retrievedDocIds.length
       });
       
-      const savedDocIds = new Set<string>();
-      
-      for (const source of response.sources.slice(0, 10)) {
-        const docId = source.doc_id;
-        if (!docId || savedDocIds.has(docId)) continue;
-        
+      // Fire and forget - don't await, let it run in background
+      (async () => {
         try {
-          const summary = source.text.substring(0, 500) + (source.text.length > 500 ? '...' : '');
-          const keyFacts = extractKeyFacts(source.text);
+          const savedDocIds = new Set<string>();
           
-          await addDocumentToMemory(
-            session.id,
-            docId,
-            source.original_file_name || 'Unknown',
-            summary,
-            keyFacts,
-            message,
-            {
-              score: source.score,
-              page_number: source.page_number,
-              section_title: source.section_title
+          for (const source of sourcesToSave) {
+            const docId = source.doc_id;
+            if (!docId || savedDocIds.has(docId)) continue;
+            
+            try {
+              const summary = source.text.substring(0, 500) + (source.text.length > 500 ? '...' : '');
+              const keyFacts = extractKeyFacts(source.text);
+              
+              await addDocumentToMemory(
+                session.id,
+                docId,
+                source.original_file_name || 'Unknown',
+                summary,
+                keyFacts,
+                message,
+                {
+                  score: source.score,
+                  page_number: source.page_number,
+                  section_title: source.section_title
+                }
+              );
+              
+              savedDocIds.add(docId);
+            } catch (error) {
+              const errorMessage = error instanceof Error ? error.message : String(error);
+              logger.warn('Failed to add document to memory (background):', { docId, error: errorMessage });
+              trackError({
+                operation: 'memory_operation',
+                errorType: 'non-retryable',
+                errorMessage,
+                timestamp: new Date(),
+                context: { docId, operation: 'addDocumentToMemory' }
+              });
             }
-          );
-          
-          savedDocIds.add(docId);
+          }
+          logger.info('✅ Background memory save complete');
         } catch (error) {
-          const errorMessage = error instanceof Error ? error.message : String(error);
-          logger.warn('Failed to add document to memory:', { docId, error: errorMessage });
-          trackError({
-            operation: 'memory_operation',
-            errorType: 'non-retryable',
-            errorMessage,
-            timestamp: new Date(),
-            context: { docId, operation: 'addDocumentToMemory' }
-          });
+          logger.error('❌ Background memory save failed:', error);
         }
-      }
+      })().catch(err => logger.error('❌ Unhandled error in background memory save:', err));
     }
 
     return response;
@@ -1250,7 +1262,8 @@ export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | und
               })
           : [];
         
-        const sanitized = {
+        // ✅ FIX: Preserve enhanced fields from EnhancedDocumentMatch
+        const sanitized: any = {
           doc_id: match.doc_id ? String(match.doc_id) : undefined,
           original_file_name: match.original_file_name ? String(match.original_file_name) : undefined,
           s3_url: match.s3_url ? String(match.s3_url) : undefined,
@@ -1263,10 +1276,56 @@ export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | und
           topSnippets
         };
         
+        // ✅ FIX: Preserve enhanced ranking fields
+        if (match.relevanceTier !== undefined) {
+          sanitized.relevanceTier = String(match.relevanceTier);
+        }
+        if (typeof match.compositeScore === 'number') {
+          sanitized.compositeScore = match.compositeScore;
+        }
+        if (typeof match.verified === 'boolean') {
+          sanitized.verified = match.verified;
+        }
+        
+        // ✅ FIX: Preserve pageSegments (limit size to prevent JSONB issues)
+        if (Array.isArray(match.pageSegments) && match.pageSegments.length > 0) {
+          sanitized.pageSegments = match.pageSegments.slice(0, 20).map((seg: any) => ({
+            startPage: typeof seg.startPage === 'number' ? seg.startPage : undefined,
+            endPage: typeof seg.endPage === 'number' ? seg.endPage : undefined,
+            pageCount: typeof seg.pageCount === 'number' ? seg.pageCount : undefined
+          })).filter((seg: any) => seg.startPage !== undefined);
+        }
+        
+        // ✅ FIX: Preserve sectionSegments (limit size)
+        if (Array.isArray(match.sectionSegments) && match.sectionSegments.length > 0) {
+          sanitized.sectionSegments = match.sectionSegments.slice(0, 10).map((seg: any) => ({
+            section_title: seg.section_title ? String(seg.section_title) : undefined,
+            pageCount: typeof seg.pageCount === 'number' ? seg.pageCount : undefined,
+            chunkCount: typeof seg.chunkCount === 'number' ? seg.chunkCount : undefined
+          })).filter((seg: any) => seg.section_title !== undefined);
+        }
+        
+        // ✅ FIX: Preserve verificationResult (simplified)
+        if (match.verificationResult && typeof match.verificationResult === 'object') {
+          sanitized.verificationResult = {
+            verified: typeof match.verificationResult.verified === 'boolean' 
+              ? match.verificationResult.verified 
+              : undefined,
+            confidence: typeof match.verificationResult.confidence === 'number'
+              ? match.verificationResult.confidence
+              : undefined
+          };
+          // Remove if no useful data
+          if (sanitized.verificationResult.verified === undefined && 
+              sanitized.verificationResult.confidence === undefined) {
+            delete sanitized.verificationResult;
+          }
+        }
+        
         // Remove undefined values to reduce JSON size
         Object.keys(sanitized).forEach(key => {
-          if (sanitized[key as keyof typeof sanitized] === undefined) {
-            delete sanitized[key as keyof typeof sanitized];
+          if (sanitized[key] === undefined) {
+            delete sanitized[key];
           }
         });
         

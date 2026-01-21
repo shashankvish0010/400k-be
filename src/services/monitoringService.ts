@@ -127,7 +127,7 @@ export function calculateCostEstimate(tokens: number, model: string): number {
     'claude-sonnet-4-5': { input: 0.003, output: 0.015 }, // Claude 4.5 Sonnet
     // Gemini models
     'gemini-2.5-pro': { input: 0.00125, output: 0.01 }, // Gemini 2.5 Pro - deep reasoning (1M context, 65k output)
-    'gemini-2.5-flash': { input: 0.0005, output: 0.002 }, // Gemini 2.5 Flash - fast, cheaper (1M context, 65k output)
+    'gemini-3-flash-preview': { input: 0.0005, output: 0.002 }, // Gemini 2.5 Flash - fast, cheaper (1M context, 65k output)
     'gemini-2.0-flash-exp': { input: 0.0005, output: 0.002 }, // Gemini 2.0 Flash experimental (1M context)
     'gemini-3-pro-preview': { input: 0.00125, output: 0.01 }, // Estimated
     'gemini-1.5-pro': { input: 0.00125, output: 0.01 },
@@ -169,7 +169,7 @@ export function calculateCostEstimateDetailed(
     'claude-3-5-sonnet': { input: 0.003, output: 0.015 },
     'claude-sonnet-4-5': { input: 0.003, output: 0.015 },
     'gemini-2.5-pro': { input: 0.00125, output: 0.01 }, // Gemini 2.5 Pro - deep reasoning (1M context, 65k output)
-    'gemini-2.5-flash': { input: 0.0005, output: 0.002 }, // Gemini 2.5 Flash - fast, cheaper (1M context, 65k output)
+    'gemini-3-flash-preview': { input: 0.0005, output: 0.002 }, // Gemini 2.5 Flash - fast, cheaper (1M context, 65k output)
     'gemini-2.0-flash-exp': { input: 0.0005, output: 0.002 }, // Gemini 2.0 Flash experimental (1M context)
     'gemini-2.0-flash': { input: 0.0005, output: 0.002 }, // Gemini 2.0 Flash stable (1M context)
     'gemini-3-pro-preview': { input: 0.00125, output: 0.01 },
@@ -213,7 +213,7 @@ export function estimateCostBeforeCall(
     'claude-3-5-sonnet': { input: 0.003, output: 0.015 },
     'claude-sonnet-4-5': { input: 0.003, output: 0.015 },
     'gemini-2.5-pro': { input: 0.00125, output: 0.01 }, // Gemini 2.5 Pro - deep reasoning (1M context, 65k output)
-    'gemini-2.5-flash': { input: 0.0005, output: 0.002 }, // Gemini 2.5 Flash - fast, cheaper (1M context, 65k output)
+    'gemini-3-flash-preview': { input: 0.0005, output: 0.002 }, // Gemini 2.5 Flash - fast, cheaper (1M context, 65k output)
     'gemini-2.0-flash-exp': { input: 0.0005, output: 0.002 }, // Gemini 2.0 Flash experimental (1M context)
     'gemini-2.0-flash': { input: 0.0005, output: 0.002 }, // Gemini 2.0 Flash stable (1M context)
     'gemini-3-pro-preview': { input: 0.00125, output: 0.01 },

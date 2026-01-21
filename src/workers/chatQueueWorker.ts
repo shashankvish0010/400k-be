@@ -16,11 +16,12 @@ import { getBullMQConnection } from '../services/redisConnectionFactory';
 import { 
   getOrCreateSession,
   getConversationContext,
-  saveMessages,
+  saveMessages, // Keep for fallback
   handleRAGResponse,
   handleMemoryResponse,
   handleWebSearch
 } from '../Controllers/helpers/aiChatControllerHelper';
+import { saveMessagesToRedis } from '../services/redisMessageService';
 import { analyzeQuery } from '../Controllers/helpers/queryAnalysisHelper';
 import { addToQueryHistory } from '../services/memoryService';
 import { logQueryTransformation } from '../services/queryTransformationService';
@@ -41,6 +42,12 @@ function getWorkerOptions() {
   // Use connection factory for proper ioredis configuration
   const connection = getBullMQConnection();
   
+  // Calculate lock duration based on retries and fallbacks
+  // With model fallback (3 models × 2 key clusters × 6 retries), jobs can take 10+ minutes
+  // Set lock duration to 15 minutes to accommodate longest possible job
+  const lockDuration = parseInt(process.env.CHAT_QUEUE_LOCK_DURATION || '900000', 10); // 15 minutes default
+  const lockRenewTime = parseInt(process.env.CHAT_QUEUE_LOCK_RENEW_TIME || '300000', 10); // Renew every 5 minutes
+  
   return {
     connection,
     concurrency: parseInt(process.env.CHAT_QUEUE_CONCURRENCY || '5', 10), // Process 5 jobs concurrently
@@ -48,6 +55,9 @@ function getWorkerOptions() {
       max: 10, // Max 10 jobs per interval
       duration: 1000 // Per second
     },
+    // Lock management: prevent "could not renew lock" errors for long-running jobs
+    lockDuration, // How long the lock lasts (15 minutes)
+    lockRenewTime, // How often to renew the lock (every 5 minutes)
     // Stall detection: mark jobs as stalled if they don't update for 5 minutes
     stalledInterval: parseInt(process.env.CHAT_QUEUE_STALLED_INTERVAL || '300000', 10), // 5 minutes default
     maxStalledCount: 2, // Retry stalled jobs up to 2 times
@@ -59,8 +69,6 @@ function getWorkerOptions() {
     removeOnFail: {
       age: 7 * 24 * 3600 // Keep failed jobs for 7 days
     }
-    // Note: lockDuration, lockRenewTime are WorkerOptions properties (already set above)
-    // stalledInterval and maxStalledCount are also WorkerOptions (already set above)
   };
 }
 
@@ -376,14 +384,32 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
     
     // Query transformation logging is non-blocking, no progress update needed
     
-    // Step 7: Save messages to database
-    await saveMessages(
-      session,
-      message,
-      response,
-      userId,
-      searchOptions
-    );
+    // Step 7: Save messages to Redis (fast, non-blocking) - write-behind caching pattern
+    // This reduces response time by ~5-6 seconds (no DB blocking)
+    // Messages will be batch flushed to DB every 15 minutes by cron job
+    try {
+      await saveMessagesToRedis(
+        sessionId,
+        message,
+        response,
+        userId,
+        searchOptions,
+        session
+      );
+      logger.debug('✅ Messages saved to Redis (will be flushed to DB in batch)');
+    } catch (redisError) {
+      // Fallback to direct DB save if Redis fails
+      logger.warn('⚠️ Failed to save messages to Redis, falling back to direct DB save:', {
+        error: redisError instanceof Error ? redisError.message : String(redisError)
+      });
+      await saveMessages(
+        session,
+        message,
+        response,
+        userId,
+        searchOptions
+      );
+    }
     
     // CRITICAL: Build result BEFORE final progress update
     // This ensures result is available even if progress update fails

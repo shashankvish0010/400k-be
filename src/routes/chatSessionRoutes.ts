@@ -167,15 +167,23 @@ router.get('/sessions/:sessionId/messages', async (req: AuthenticatedRequest, re
     const limitNum = Math.min(parseInt(limit as string) || 50, 100); // Cap at 100 messages
     const offsetNum = parseInt(offset as string) || 0;
 
-    const [messages, total] = await messageRepo.findAndCount({
-      where: { session: { id: sessionId } },
-      order: { createdAt: 'DESC' }, // Get most recent first
-      take: limitNum,
-      skip: offsetNum
-    });
+    // ✅ FIX: Read from Redis first (fast), fallback to DB
+    // This implements read-through caching pattern
+    const { getMessagesFromRedis } = await import('../services/redisMessageService');
+    const { messages: redisMessages, total, fromRedis } = await getMessagesFromRedis(
+      sessionId,
+      limitNum,
+      offsetNum
+    );
 
-    // Reverse to get chronological order
-    messages.reverse();
+    // Convert to ChatMessage format (ensure createdAt is Date object)
+    const messages = redisMessages.map((msg: any) => ({
+      ...msg,
+      createdAt: msg.createdAt ? new Date(msg.createdAt) : new Date(),
+      // Ensure session and user are properly structured if needed
+      session: session,
+      user: { id: msg.userId || userId } as any
+    }));
 
     return res.json({
       success: true,
@@ -186,7 +194,8 @@ router.get('/sessions/:sessionId/messages', async (req: AuthenticatedRequest, re
           limit: limitNum,
           offset: offsetNum,
           hasMore: offsetNum + limitNum < total
-        }
+        },
+        fromRedis // Indicate if data came from Redis or DB
       }
     });
   } catch (error: any) {

@@ -11,7 +11,11 @@ import { s3DiscoveryWorker } from './workers/s3DiscoveryWorker';
 import { getSharedRedisClient } from './services/redisConnectionManager';
 import { startChatWorkers } from './workers/chatQueueWorker';
 import { startMemoryFlushCron } from './services/memoryFlushCron';
+import { startMessageFlushCron } from './services/messageFlushCron';
 import { startQueueCleanupCron } from './services/queueCleanupCron';
+import { startProgressCleanupCron } from './services/progressCleanupCron';
+import { startMasterSlaveCleanupCron } from './services/masterslaveCleanupCron';
+import { startRAGCacheCleanupCron } from './services/ragCacheCleanupCron';
 import { startRedisMemoryMonitoring } from './services/redisMemoryMonitor';
 import { startAlertMonitoring } from './services/queueObservabilityService';
 import { isRedisAvailable } from './services/redisConnectionManager';
@@ -19,7 +23,11 @@ import { getPersistenceHealth } from './services/redisPersistenceService';
 import { disconnectRedis } from './services/ragCacheService';
 import { stopChatWorkers } from './workers/chatQueueWorker';
 import { stopMemoryFlushCron } from './services/memoryFlushCron';
+import { stopMessageFlushCron } from './services/messageFlushCron';
 import { stopQueueCleanupCron } from './services/queueCleanupCron';
+import { stopProgressCleanupCron } from './services/progressCleanupCron';
+import { stopMasterSlaveCleanupCron } from './services/masterslaveCleanupCron';
+import { stopRAGCacheCleanupCron } from './services/ragCacheCleanupCron';
 import { stopRedisMemoryMonitoring } from './services/redisMemoryMonitor';
 import { stopPersistenceMonitoring } from './services/redisPersistenceService';
 import { stopAlertMonitoring } from './services/queueObservabilityService';
@@ -136,12 +144,44 @@ initializeDatabaseWithRetry()
       logger.error('❌ Failed to start memory flush cron:', error);
     }
     
+    // Start message flush cron job (write-behind caching)
+    try {
+      startMessageFlushCron();
+      logger.info('✅ Message flush cron job started');
+    } catch (error) {
+      logger.error('❌ Failed to start message flush cron:', error);
+    }
+    
     // Start queue cleanup cron job (prevents Redis OOM)
     try {
       startQueueCleanupCron();
       logger.info('✅ Queue cleanup cron job started');
     } catch (error) {
       logger.error('❌ Failed to start queue cleanup cron:', error);
+    }
+    
+    // Start progress cleanup cron job (cleans old BullMQ job progress data)
+    try {
+      startProgressCleanupCron();
+      logger.info('✅ Progress cleanup cron job started');
+    } catch (error) {
+      logger.error('❌ Failed to start progress cleanup cron:', error);
+    }
+    
+    // Start master-slave cleanup cron job (cleans intermediate results)
+    try {
+      startMasterSlaveCleanupCron();
+      logger.info('✅ Master-slave cleanup cron job started');
+    } catch (error) {
+      logger.error('❌ Failed to start master-slave cleanup cron:', error);
+    }
+    
+    // Start RAG cache cleanup cron job (cleans expired cache entries)
+    try {
+      startRAGCacheCleanupCron();
+      logger.info('✅ RAG cache cleanup cron job started');
+    } catch (error) {
+      logger.error('❌ Failed to start RAG cache cleanup cron:', error);
     }
     
     // Start Redis memory monitoring (alerts before OOM)
@@ -345,12 +385,44 @@ const gracefulShutdown = async (signal: string) => {
     logger.warn('⚠️ Error stopping memory flush cron:', error);
   }
   
+  // Stop message flush cron
+  try {
+    stopMessageFlushCron();
+    logger.info('✅ Message flush cron stopped');
+  } catch (error) {
+    logger.warn('⚠️ Error stopping message flush cron:', error);
+  }
+  
   // Stop queue cleanup cron
   try {
     stopQueueCleanupCron();
     logger.info('✅ Queue cleanup cron stopped');
   } catch (error) {
     logger.warn('⚠️ Error stopping queue cleanup cron:', error);
+  }
+  
+  // Stop progress cleanup cron
+  try {
+    stopProgressCleanupCron();
+    logger.info('✅ Progress cleanup cron stopped');
+  } catch (error) {
+    logger.warn('⚠️ Error stopping progress cleanup cron:', error);
+  }
+  
+  // Stop master-slave cleanup cron
+  try {
+    stopMasterSlaveCleanupCron();
+    logger.info('✅ Master-slave cleanup cron stopped');
+  } catch (error) {
+    logger.warn('⚠️ Error stopping master-slave cleanup cron:', error);
+  }
+  
+  // Stop RAG cache cleanup cron
+  try {
+    stopRAGCacheCleanupCron();
+    logger.info('✅ RAG cache cleanup cron stopped');
+  } catch (error) {
+    logger.warn('⚠️ Error stopping RAG cache cleanup cron:', error);
   }
   
   // Stop Redis memory monitoring

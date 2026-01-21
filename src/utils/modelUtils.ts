@@ -23,7 +23,7 @@ export function getDefaultModel(): string {
     // Fast, cheaper, good for 80-90% of RAG queries
     // Use gemini-2.5-pro for complex multi-step reasoning or high-stakes queries
     // Can override with GEMINI_MODEL env var
-    return process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    return process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
   } else {
     return process.env.OPENAI_MODEL || 'gpt-5.1';
   }
@@ -75,7 +75,7 @@ export function getModelForOperation(operation?: string): string {
   
   // Master-slave: Always Gemini
   if (op === 'master-slave-aggregation' || op === 'slave-processing') {
-    return process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    return process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
   }
   
   // Default: respect AI_TYPE

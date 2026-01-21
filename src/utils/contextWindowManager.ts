@@ -42,7 +42,7 @@ const MAX_CONTEXT_TOKENS: Record<string, number> = {
   // Gemini models (official specs from Google Cloud docs)
   'gemini-3-pro-preview': 2000000,  // 2M tokens (Gemini 3 Pro)
   'gemini-2.5-pro': 1048576,         // 1,048,576 tokens (1M) - Official: Maximum input tokens per Google Cloud docs
-  'gemini-2.5-flash': 1048576,       // 1,048,576 tokens (1M) - Official: Maximum input tokens per Google Cloud docs
+  'gemini-3-flash-preview': 1048576,       // 1,048,576 tokens (1M) - Official: Maximum input tokens per Google Cloud docs
   'gemini-2.0-flash-exp': 1000000,   // 1M tokens (Gemini 2.0 Flash experimental)
   'gemini-2.0-flash': 1000000,      // 1M tokens (Gemini 2.0 Flash stable)
   'gemini-1.5-pro': 2000000,         // 2M tokens

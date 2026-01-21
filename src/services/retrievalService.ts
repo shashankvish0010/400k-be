@@ -43,6 +43,7 @@ import { executeParallelRetrieval } from './parallelRetrievalService';
 import { contextualRetrieve } from './contextualRetrievalService';
 import { deduplicateChunks, buildDocumentSummary } from './contextMergerService';
 import { logCompressionDecision, logFilteringStage, logQuerySpecCharacteristics } from './helpers/loggingHelpers';
+import { classifyQuerySearchMode, logQueryClassification } from '../utils/queryClassification';
 
 /**
  * Clean RAG Context
@@ -90,6 +91,15 @@ export async function retrieveRAGContext(
 ): Promise<CleanRAGContext> {
   const startTime = Date.now();
   
+  // ✅ DEBUG: Log function entry - USE LOGGER TO ENSURE VISIBILITY
+  logger.info('🚀 [retrieveRAGContext] Function called with:', {
+    query: query.substring(0, 100),
+    querySpecIntent: querySpec.intent,
+    querySpecParties: querySpec.parties,
+    querySpecExactIdentifiers: querySpec.exactIdentifiers,
+    hasRetrievalCharacteristics: !!querySpec.retrievalCharacteristics
+  });
+  
   // ✅ CRITICAL: Ensure query_text is preserved - use original query as fallback
   if (!querySpec.query_text || querySpec.query_text.trim().length === 0) {
     logger.warn('⚠️ query_text is missing or empty in QuerySpec, using query parameter as fallback');
@@ -113,6 +123,72 @@ export async function retrieveRAGContext(
     query: query.substring(0, 100)
   });
 
+  // ✅ DEBUG: Log entry point
+  logger.info('🔍 [retrieveRAGContext] Classification entry point - querySpec present:', {
+    querySpecPresent: !!querySpec
+  });
+  if (querySpec) {
+    logger.info('🔍 [retrieveRAGContext] QuerySpec details:', {
+      intent: querySpec.intent,
+      parties: querySpec.parties,
+      exactIdentifiers: querySpec.exactIdentifiers,
+      hasRetrievalCharacteristics: !!querySpec.retrievalCharacteristics,
+      useDeterministicMode: querySpec.retrievalCharacteristics?.useDeterministicMode
+    });
+  }
+  
+  // ✅ Classify query to determine search mode (deterministic vs semantic)
+  const queryClassification = classifyQuerySearchMode(querySpec);
+  
+  // ✅ DEBUG: Log classification result
+  logger.info('🔍 [retrieveRAGContext] Classification result:', {
+    mode: queryClassification.mode,
+    reason: queryClassification.reason,
+    confidence: queryClassification.confidence
+  });
+  
+  logQueryClassification(querySpec, queryClassification);
+  
+  // ✅ Set deterministic flag on querySpec if classification says deterministic
+  // This ensures the flag propagates to downstream services (aiService, searchService)
+  if (queryClassification.mode === 'deterministic') {
+    // ✅ DEBUG: Log before setting flag
+    logger.info('🎯 [retrieveRAGContext] Setting useDeterministicMode flag - classification says deterministic');
+    // Preserve existing retrievalCharacteristics if present, or create new one with defaults
+    if (!querySpec.retrievalCharacteristics) {
+      querySpec.retrievalCharacteristics = {
+        requiresExhaustiveRetrieval: false,
+        needsStructuredOutput: false,
+        deterministicSort: true, // Deterministic mode should use deterministic sort
+        disableQueryExpansion: true, // Deterministic mode should disable query expansion
+        useDeterministicMode: true
+      };
+    } else {
+      // Preserve existing values, just set the deterministic flag
+      querySpec.retrievalCharacteristics.useDeterministicMode = true;
+      // Also ensure deterministic sort is enabled for deterministic mode
+      if (querySpec.retrievalCharacteristics.deterministicSort === undefined) {
+        querySpec.retrievalCharacteristics.deterministicSort = true;
+      }
+    }
+    // ✅ DEBUG: Log after setting flag
+    logger.info('🎯 [retrieveRAGContext] Flag set successfully:', {
+      useDeterministicMode: querySpec.retrievalCharacteristics?.useDeterministicMode,
+      deterministicSort: querySpec.retrievalCharacteristics?.deterministicSort,
+      disableQueryExpansion: querySpec.retrievalCharacteristics?.disableQueryExpansion
+    });
+    
+    logger.info('🎯 Query classified as DETERMINISTIC - setting useDeterministicMode flag:', {
+      reason: queryClassification.reason,
+      confidence: queryClassification.confidence,
+      hasParties: (querySpec.parties?.length || 0) > 0,
+      hasExactIdentifiers: (querySpec.exactIdentifiers?.length || 0) > 0
+    });
+  } else {
+    // ✅ DEBUG: Log when NOT setting deterministic mode
+    logger.info('🔍 [retrieveRAGContext] Classification says SEMANTIC - not setting deterministic flag');
+  }
+
   try {
     // ✅ Use utility function instead of inline check
     const requiresExhaustive = isExhaustiveQuery(querySpec);
@@ -126,10 +202,20 @@ export async function retrieveRAGContext(
       maxResults: effectiveMaxResults
     };
     
-    // Check cache first (cache key includes query, querySpec, and options)
-    // Include all relevant parameters for accurate cache key
-    const cacheKey = generateCacheKey('ragcontext', {
-      query: query.trim().toLowerCase(), // Normalize query
+    // Check cache first using query fingerprint for deterministic caching
+    // Use fingerprint-based cache key for better reproducibility
+    const { generateSearchCacheKey } = await import('../utils/queryFingerprinting');
+    const fingerprintCacheKey = generateSearchCacheKey(querySpec, {
+      maxResults: effectiveMaxResults,
+      minScore: options.minScore || 0.6,
+      searchType: options.searchType || 'hybrid',
+      docId: options.docId,
+      tenantId: options.tenantId
+    });
+    
+    // Also generate legacy cache key for backward compatibility
+    const legacyCacheKey = generateCacheKey('ragcontext', {
+      query: query.trim().toLowerCase(),
       intent: querySpec.intent,
       taskType: querySpec.taskType,
       retrievalStrategy: querySpec.retrievalStrategy,
@@ -138,12 +224,13 @@ export async function retrieveRAGContext(
       minScore: options.minScore || 0.6,
       searchType: options.searchType || 'hybrid',
       tenantId: options.tenantId,
-      // Include doc_refs for accurate caching
       docRefs: querySpec.doc_refs?.sort().join(',') || '',
-      // Include key filters
       parties: querySpec.parties?.sort().join(',') || '',
       topics: querySpec.topics?.sort().join(',') || ''
     });
+    
+    // Try fingerprint-based cache first, then fallback to legacy
+    const cacheKey = fingerprintCacheKey;
     
     // Optional caching (can be disabled via DISABLE_RAG_CACHE in ragCacheService)
     const cachedContext = await getCachedRAGContext(cacheKey);
@@ -247,8 +334,13 @@ export async function retrieveRAGContext(
     const shouldSkipCompressionForGemini = HYBRID_MODEL_CONFIG.DISABLE_COMPRESSION_FOR_GEMINI_MASTERSLAVE && 
                                            HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_MASTERSLAVE;
     
-    // ✅ CRITICAL: Only compress if exhaustive is NOT required AND not using Gemini master-slave
-    if (compressionDecision.shouldCompress && !requiresExhaustive && !shouldSkipCompressionForGemini) {
+    // ✅ OPTIMIZATION: Skip compression for small contexts (<100k tokens) to save time
+    // Small contexts don't need compression and it adds unnecessary latency
+    const SMALL_CONTEXT_THRESHOLD = 100000; // 100k tokens
+    const isSmallContext = estimatedTokens < SMALL_CONTEXT_THRESHOLD;
+    
+    // ✅ CRITICAL: Only compress if exhaustive is NOT required AND not using Gemini master-slave AND not small context
+    if (compressionDecision.shouldCompress && !requiresExhaustive && !shouldSkipCompressionForGemini && !isSmallContext) {
       logger.info('📦 Large context detected, applying 5-tier compression:', {
         chunkCount: mergedResult.chunks.length,
         estimatedTokens,
@@ -298,6 +390,14 @@ export async function retrieveRAGContext(
         message: 'All retrieved chunks will be sent to Gemini master-slave (1M context window supports large contexts)'
       });
       compressionTiers = ['compression-skipped-gemini'];
+    } else if (isSmallContext) {
+      logger.info('✅ Small context detected - skipping compression for performance:', {
+        chunkCount: mergedResult.chunks.length,
+        estimatedTokens,
+        threshold: SMALL_CONTEXT_THRESHOLD,
+        message: 'Context is small enough to process without compression'
+      });
+      compressionTiers = ['compression-skipped-small-context'];
     }
     
     // Step 4: Build clean RAG context

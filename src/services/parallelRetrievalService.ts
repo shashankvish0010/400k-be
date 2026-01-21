@@ -55,29 +55,73 @@ export async function executeParallelRetrieval(
     skipACE
   });
 
-  // Prepare ACE retrieval (extract direct question and generate sub-questions)
-  // Do this before parallel execution to avoid blocking
+  // ✅ OPTIMIZATION: Parallelize ACE preparation to reduce latency
+  // Extract direct question and generate sub-questions in parallel when possible
   let aceDirectQuestion: { directQuestion: string } | null = null;
   let aceSubQuestions: { subQuestions: string[] } | null = null;
 
   if (!skipACE) {
     try {
-      // Use combined extraction if feature flag enabled
+      // Use combined extraction if feature flag enabled (fastest - single call)
       if (FEATURE_FLAGS.ENABLE_COMBINED_ACE_EXTRACTION) {
         try {
           const combined = await extractDirectQuestionAndSubQuestions(query);
           aceDirectQuestion = { directQuestion: combined.directQuestion };
           aceSubQuestions = { subQuestions: combined.subQuestions };
         } catch (error) {
-          logger.warn('⚠️ Combined ACE extraction failed, falling back to separate calls:', error);
-          // Fallback to separate calls
-          aceDirectQuestion = await extractDirectQuestion(query);
-          aceSubQuestions = await generateSubQuestions(query, aceDirectQuestion.directQuestion);
+          logger.warn('⚠️ Combined ACE extraction failed, falling back to parallel calls:', error);
+          // ✅ OPTIMIZATION: Fallback to parallel separate calls (faster than sequential)
+          try {
+            const [directResult, subQuestionsResult] = await Promise.allSettled([
+              extractDirectQuestion(query),
+              generateSubQuestions(query, query) // Use query directly, refine later if needed
+            ]);
+            
+            if (directResult.status === 'fulfilled') {
+              aceDirectQuestion = directResult.value;
+            }
+            
+            if (subQuestionsResult.status === 'fulfilled') {
+              aceSubQuestions = subQuestionsResult.value;
+            } else if (aceDirectQuestion) {
+              // If direct question succeeded but sub-questions failed, try again with direct question
+              aceSubQuestions = await generateSubQuestions(query, aceDirectQuestion.directQuestion);
+            }
+          } catch (parallelError) {
+            logger.warn('⚠️ Parallel ACE extraction failed, using sequential fallback:', parallelError);
+            // Last resort: sequential calls
+            aceDirectQuestion = await extractDirectQuestion(query);
+            if (aceDirectQuestion) {
+              aceSubQuestions = await generateSubQuestions(query, aceDirectQuestion.directQuestion);
+            }
+          }
         }
       } else {
-        // Use separate calls (existing behavior)
-        aceDirectQuestion = await extractDirectQuestion(query);
-        aceSubQuestions = await generateSubQuestions(query, aceDirectQuestion.directQuestion);
+        // ✅ OPTIMIZATION: Use parallel calls instead of sequential
+        try {
+          const [directResult, subQuestionsResult] = await Promise.allSettled([
+            extractDirectQuestion(query),
+            generateSubQuestions(query, query) // Use query directly for parallel execution
+          ]);
+          
+          if (directResult.status === 'fulfilled') {
+            aceDirectQuestion = directResult.value;
+          }
+          
+          if (subQuestionsResult.status === 'fulfilled') {
+            aceSubQuestions = subQuestionsResult.value;
+          } else if (aceDirectQuestion) {
+            // If sub-questions failed but direct question succeeded, retry with direct question
+            aceSubQuestions = await generateSubQuestions(query, aceDirectQuestion.directQuestion);
+          }
+        } catch (parallelError) {
+          logger.warn('⚠️ Parallel ACE extraction failed, using sequential fallback:', parallelError);
+          // Fallback: sequential calls
+          aceDirectQuestion = await extractDirectQuestion(query);
+          if (aceDirectQuestion) {
+            aceSubQuestions = await generateSubQuestions(query, aceDirectQuestion.directQuestion);
+          }
+        }
       }
     } catch (error) {
       logger.warn('⚠️ Failed to prepare ACE strategy, will skip:', error);

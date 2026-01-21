@@ -46,6 +46,31 @@ export async function transformQuery(
     useLLM,
   });
 
+  // Check cache first using query fingerprint
+  // Create a temporary QuerySpec for fingerprinting (will be replaced by actual result)
+  const tempQuerySpec: QuerySpec = {
+    intent: 'GENERAL_QA',
+    query_text: rawQuery,
+    confidence: 0.5
+  };
+  
+  // Generate context hash for cache key
+  const contextHash = context 
+    ? JSON.stringify({
+        messages: context.recentMessages?.length || 0,
+        docs: context.attachedDocuments?.map(d => d.docId).sort() || []
+      })
+    : 'default';
+  
+  const { generateQueryCacheKey } = await import('../utils/queryFingerprinting');
+  const cacheKey = generateQueryCacheKey(tempQuerySpec, contextHash);
+  
+  // Try to get from cache (if caching service supports QuerySpec caching)
+  // Note: This is a placeholder - actual caching would need to be implemented in ragCacheService
+  // For now, we'll proceed with transformation and cache the result
+  
+  let querySpec: QuerySpec;
+  
   if (useLLM) {
     // Three-step process: Extract identifiers, extract parties, then build QuerySpec
     logger.info('🔄 Step 1: Extracting identifiers from query...');
@@ -55,21 +80,28 @@ export async function transformQuery(
     const parties = await extractParties(rawQuery);
     
     logger.info('🔄 Step 3: Building QuerySpec with extracted entities...');
-    return await buildQuerySpecWithCodes(rawQuery, exactCodes, parties, context);
+    querySpec = await buildQuerySpecWithCodes(rawQuery, exactCodes, parties, context);
   } else {
     // Fallback to pattern-based transformation
     const intent = interpretIntent(rawQuery, context);
     const entities = extractEntities(rawQuery, context, intent);
     const normalized = normalize(rawQuery, entities, intent);
-    const validated = validateAndFallback(normalized, intent);
+    querySpec = validateAndFallback(normalized, intent);
     
     logger.info('✅ Query transformation complete (pattern-based):', {
-      intent: validated.intent,
-      confidence: validated.confidence,
+      intent: querySpec.intent,
+      confidence: querySpec.confidence,
     });
-    
-    return validated;
   }
+  
+  // Cache the result using fingerprint (would need to implement in ragCacheService)
+  // For now, log the cache key for future implementation
+  logger.debug('🔑 Query transformation cache key:', {
+    cacheKey: cacheKey.substring(0, 32) + '...',
+    fingerprint: (await import('../utils/queryFingerprinting')).generateQueryFingerprint(querySpec).substring(0, 16) + '...'
+  });
+  
+  return querySpec;
 }
 
 /**

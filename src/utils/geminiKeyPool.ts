@@ -17,7 +17,7 @@
  * 
  * Tier 1 (Paid) Rate Limits (per project):
  * - gemini-3-flash: 1,000 RPM
- * - gemini-2.5-flash: 1,000 RPM
+ * - gemini-3-flash-preview: 1,000 RPM
  * - gemini-2.5-pro: 150 RPM
  * - gemini-3-pro: 25 RPM
  */
@@ -37,8 +37,7 @@ interface KeyUsageStats {
 const MODEL_RATE_LIMITS: Record<string, number> = {
   'gemini-3-flash': 1000,
   'gemini-3-flash-preview': 1000,
-  'gemini-2.5-flash': 1000,
-  'gemini-2.5-flash-preview': 1000,
+  'gemini-3-flash-preview-preview': 1000,
   'gemini-2.5-pro': 150,
   'gemini-2.5-pro-preview': 150,
   'gemini-3-pro': 25,
@@ -354,67 +353,131 @@ class GeminiKeyPool {
   }
 }
 
-// Singleton instance
-let keyPoolInstance: GeminiKeyPool | null = null;
+// Singleton instances for primary and backup clusters
+let primaryKeyPoolInstance: GeminiKeyPool | null = null;
+let backupKeyPoolInstance: GeminiKeyPool | null = null;
+let currentCluster: 'primary' | 'backup' = 'primary';
 
 /**
  * Initialize the Gemini key pool from environment variable
- * Parses comma-separated keys from GEMINI_API_KEY
+ * Parses comma-separated keys from GEMINI_API_KEY (primary cluster)
+ * Optionally supports GEMINI_API_KEY_BACKUP (secondary cluster) for failover
  */
 export function initializeKeyPool(): GeminiKeyPool {
-  if (keyPoolInstance) {
-    return keyPoolInstance;
+  if (primaryKeyPoolInstance) {
+    return primaryKeyPoolInstance;
   }
 
-  const keysString = process.env.GEMINI_API_KEY || '';
+  const primaryKeysString = process.env.GEMINI_API_KEY || '';
   
-  if (!keysString) {
+  if (!primaryKeysString) {
     throw new Error('GEMINI_API_KEY is required but not set in environment variables');
   }
 
   // Parse comma-separated keys and trim whitespace
-  const keys = keysString
+  const primaryKeys = primaryKeysString
     .split(',')
     .map(key => key.trim())
     .filter(key => key.length > 0);
 
-  if (keys.length === 0) {
+  if (primaryKeys.length === 0) {
     throw new Error('No valid Gemini API keys found in GEMINI_API_KEY');
   }
 
-  keyPoolInstance = new GeminiKeyPool(keys);
+  primaryKeyPoolInstance = new GeminiKeyPool(primaryKeys);
   
-  const keyPool = keyPoolInstance!;
+  const keyPool = primaryKeyPoolInstance!;
   const rateLimitConfig = keyPool.getRateLimitConfig();
   
-  if (keys.length > 1) {
-    logger.info(`✅ Gemini key rotation enabled: ${keys.length} keys with intelligent rate limit management`);
+  if (primaryKeys.length > 1) {
+    logger.info(`✅ Gemini primary cluster initialized: ${primaryKeys.length} keys with intelligent rate limit management`);
     logger.info(`📊 Project-level limit: ${rateLimitConfig.projectLimit} RPM (shared across all keys)`);
-    logger.info(`📊 Per-key limit: ${rateLimitConfig.perKeyLimit} RPM (${rateLimitConfig.projectLimit} ÷ ${keys.length} keys)`);
+    logger.info(`📊 Per-key limit: ${rateLimitConfig.perKeyLimit} RPM (${rateLimitConfig.projectLimit} ÷ ${primaryKeys.length} keys)`);
     logger.info(`⏱️ Sliding window: Each key enforces ${rateLimitConfig.perKeyLimit} req/60s with automatic queuing`);
   } else {
-    logger.info(`ℹ️ Single Gemini API key configured with rate limit enforcement`);
+    logger.info(`ℹ️ Single Gemini API key configured in primary cluster with rate limit enforcement`);
     logger.info(`📊 Project-level limit: ${rateLimitConfig.projectLimit} RPM, Per-key limit: ${rateLimitConfig.perKeyLimit} RPM`);
   }
 
-  return keyPoolInstance;
+  // Initialize backup cluster if available
+  const backupKeysString = process.env.GEMINI_API_KEY_BACKUP || '';
+  if (backupKeysString) {
+    const backupKeys = backupKeysString
+      .split(',')
+      .map(key => key.trim())
+      .filter(key => key.length > 0);
+    
+    if (backupKeys.length > 0) {
+      backupKeyPoolInstance = new GeminiKeyPool(backupKeys);
+      logger.info(`✅ Gemini backup cluster initialized: ${backupKeys.length} keys available for failover`);
+    }
+  }
+
+  return primaryKeyPoolInstance;
 }
 
 /**
  * Get the key pool instance (initializes if needed)
+ * Supports cluster failover - automatically switches to backup on 503 errors
  */
 export function getKeyPool(): GeminiKeyPool {
-  if (!keyPoolInstance) {
+  if (!primaryKeyPoolInstance) {
     return initializeKeyPool();
   }
-  return keyPoolInstance;
+  
+  // Return current cluster (primary or backup)
+  if (currentCluster === 'backup' && backupKeyPoolInstance) {
+    return backupKeyPoolInstance;
+  }
+  
+  return primaryKeyPoolInstance;
+}
+
+/**
+ * Switch to backup cluster (called on 503 errors or timeouts)
+ */
+export function switchToBackupCluster(): boolean {
+  if (backupKeyPoolInstance && currentCluster === 'primary') {
+    currentCluster = 'backup';
+    logger.warn('🔄 Switched to backup Gemini cluster due to primary cluster issues');
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Switch back to primary cluster (called when primary recovers)
+ */
+export function switchToPrimaryCluster(): boolean {
+  if (currentCluster === 'backup') {
+    currentCluster = 'primary';
+    logger.info('✅ Switched back to primary Gemini cluster');
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Get current cluster name
+ */
+export function getCurrentCluster(): 'primary' | 'backup' {
+  return currentCluster;
+}
+
+/**
+ * Check if backup cluster is available
+ */
+export function hasBackupCluster(): boolean {
+  return backupKeyPoolInstance !== null;
 }
 
 /**
  * Reset the key pool singleton (useful for testing)
  */
 export function resetKeyPool(): void {
-  keyPoolInstance = null;
-  logger.info('🔄 Gemini Key Pool instance reset');
+  primaryKeyPoolInstance = null;
+  backupKeyPoolInstance = null;
+  currentCluster = 'primary';
+  logger.info('🔄 Gemini Key Pool instances reset');
 }
 

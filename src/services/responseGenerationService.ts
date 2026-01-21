@@ -5,6 +5,7 @@ import { buildRagMessages } from './helpers/ragHelpers';
 import { buildSources, aggregateDocumentMatches } from './helpers/responseHelpers';
 import { selectModelByTokenCount } from '../utils/contextWindowManager';
 import { getDefaultModel } from '../utils/modelUtils';
+import { HYBRID_MODEL_CONFIG } from '../config/retrievalConfig';
 import {
   getCachedLLMResponse,
   setCachedLLMResponse,
@@ -106,14 +107,24 @@ export async function generateResponse(
         );
         
         const sources = await buildSources(ragContext.chunks);
-        const documentMatches = aggregateDocumentMatches(ragContext.chunks);
+        const llmContextChunkIds = temporalResult.events.map(e => e.sourceChunkId).filter(Boolean) as string[];
+        const documentMatches = aggregateDocumentMatches(ragContext.chunks, {
+          llmContextChunkIds,
+          responseText: temporalResult.answer,
+          useEnhancedRanking: true
+        });
+        
+        // ✅ LAYER 3: Use Gemini model name for temporal responses (for consistency)
+        const temporalModel = (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE)
+          ? (process.env.GEMINI_MODEL || 'gemini-2.5-flash')
+          : getDefaultModel();
         
         response = {
           text: temporalResult.answer,
-          model: getDefaultModel(),
+          model: temporalModel,
           sources,
           documentMatches,
-          llmContextChunkIds: temporalResult.events.map(e => e.sourceChunkId).filter(Boolean) as string[],
+          llmContextChunkIds,
           usage: {
             inputTokens: undefined,
             outputTokens: undefined,
@@ -205,16 +216,27 @@ async function generateMasterSlaveResponse(
   
   // Build sources from master-slave result
   const sources = await buildSources(ragContext.chunks);
-  const documentMatches = aggregateDocumentMatches(ragContext.chunks);
   
   // Extract LLM context chunk IDs from master-slave result
   const llmContextChunkIds = masterSlaveResult.slaveContexts
     .flatMap(slave => slave.originalChunks.map(chunk => chunk.chunk_id))
     .filter(Boolean) as string[];
   
+  // Use enhanced document matching with response text and LLM context
+  const documentMatches = aggregateDocumentMatches(ragContext.chunks, {
+    llmContextChunkIds,
+    responseText: masterSlaveResult.finalResponse,
+    useEnhancedRanking: true
+  });
+  
+  // ✅ LAYER 3: Master-slave already uses Gemini internally, but use Gemini model name for consistency
+  const masterSlaveModel = (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE)
+    ? (process.env.GEMINI_MODEL || 'gemini-2.5-flash')
+    : getDefaultModel();
+  
   return {
     text: masterSlaveResult.finalResponse,
-    model: getDefaultModel(),
+    model: masterSlaveModel,
     sources,
     documentMatches,
     llmContextChunkIds,
@@ -256,15 +278,26 @@ async function generateDirectResponse(
     logger.info('✅ LLM response from cache');
     // Build sources and document matches (not cached, always fresh)
     const sources = await buildSources(ragContext.chunks);
-    const documentMatches = aggregateDocumentMatches(ragContext.chunks);
     
     const llmContextChunkIds = ragContext.chunks
       .map(chunk => chunk.chunk_id)
       .filter(Boolean) as string[];
     
+    // Use enhanced document matching with cached response text
+    const documentMatches = aggregateDocumentMatches(ragContext.chunks, {
+      llmContextChunkIds,
+      responseText: cachedResponse,
+      useEnhancedRanking: true
+    });
+    
+    // ✅ LAYER 3: Use Gemini model name even for cached responses (for consistency)
+    const responseModel = (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE)
+      ? (process.env.GEMINI_MODEL || 'gemini-2.5-flash')
+      : (options.model || getDefaultModel());
+    
     return {
       text: cachedResponse,
-      model: options.model || getDefaultModel(),
+      model: responseModel,
       sources,
       documentMatches,
       llmContextChunkIds,
@@ -298,21 +331,35 @@ async function generateDirectResponse(
     querySpec
   );
   
-  // Select model based on token count
-  const modelSelection = selectModelByTokenCount(
-    ragMessages,
-    options.model
-  );
+  // ✅ LAYER 3: Force Gemini for all response generation (when hybrid mode enabled)
+  // Layer 1-2 uses AI_TYPE (OpenAI/Claude), Layer 3 always uses Gemini
+  let selectedModel: string;
   
-  const selectedModel = modelSelection.switched 
-    ? modelSelection.model 
-    : (options.model || getDefaultModel());
-  
-  if (modelSelection.switched) {
-    logger.info('🔄 Model switched for large context:', {
-      reason: modelSelection.reason,
-      newModel: selectedModel
+  if (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE) {
+    // Force Gemini for Layer 3 (response generation)
+    selectedModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    logger.info('✅ Using Gemini for Layer 3 (response generation):', {
+      model: selectedModel,
+      reason: 'Hybrid mode: Layer 3 always uses Gemini',
+      chunkCount: ragContext.chunks.length
     });
+  } else {
+    // Fallback: Use model selection based on token count (original behavior)
+    const modelSelection = selectModelByTokenCount(
+      ragMessages,
+      options.model
+    );
+    
+    selectedModel = modelSelection.switched 
+      ? modelSelection.model 
+      : (options.model || getDefaultModel());
+    
+    if (modelSelection.switched) {
+      logger.info('🔄 Model switched for large context:', {
+        reason: modelSelection.reason,
+        newModel: selectedModel
+      });
+    }
   }
   
   // Generate response
@@ -326,12 +373,18 @@ async function generateDirectResponse(
   
   // Build sources and document matches
   const sources = await buildSources(ragContext.chunks);
-  const documentMatches = aggregateDocumentMatches(ragContext.chunks);
   
   // Extract LLM context chunk IDs
   const llmContextChunkIds = ragContext.chunks
     .map(chunk => chunk.chunk_id)
     .filter(Boolean) as string[];
+  
+  // Use enhanced document matching with response text
+  const documentMatches = aggregateDocumentMatches(ragContext.chunks, {
+    llmContextChunkIds,
+    responseText: response.text,
+    useEnhancedRanking: true
+  });
   
   return {
     text: response.text,
@@ -431,9 +484,16 @@ async function generateStructuredResponse(
         querySpec
       );
       
-      // Use a single LLM call with the full structured data
-      // For very large datasets, we could split, but let's try single call first
-      const selectedModel = options.model || getDefaultModel();
+      // ✅ LAYER 3: Force Gemini for structured response formatting
+      const selectedModel = (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE)
+        ? (process.env.GEMINI_MODEL || 'gemini-2.5-flash')
+        : (options.model || getDefaultModel());
+      
+      logger.info('✅ Using Gemini for Layer 3 (structured response formatting):', {
+        model: selectedModel,
+        lineItems: structuredData.length
+      });
+      
       const response = await aiService.chat([
         { 
           role: 'system', 
@@ -461,7 +521,16 @@ async function generateStructuredResponse(
         querySpec
       );
       
-      const selectedModel = options.model || getDefaultModel();
+      // ✅ LAYER 3: Force Gemini for structured response formatting
+      const selectedModel = (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE)
+        ? (process.env.GEMINI_MODEL || 'gemini-2.5-flash')
+        : (options.model || getDefaultModel());
+      
+      logger.info('✅ Using Gemini for Layer 3 (structured response formatting):', {
+        model: selectedModel,
+        lineItems: structuredData.length
+      });
+      
       const response = await aiService.chat([
         { role: 'system', content: 'You are a helpful assistant that formats structured data clearly and accurately.' },
         { role: 'user', content: formattingPrompt }
@@ -475,15 +544,26 @@ async function generateStructuredResponse(
     
     // Build sources and document matches
     const sources = await buildSources(ragContext.chunks);
-    const documentMatches = aggregateDocumentMatches(ragContext.chunks);
     
     const llmContextChunkIds = ragContext.chunks
       .map(chunk => chunk.chunk_id)
       .filter(Boolean) as string[];
     
+    // Use enhanced document matching with formatted response
+    const documentMatches = aggregateDocumentMatches(ragContext.chunks, {
+      llmContextChunkIds,
+      responseText: formattedResponse,
+      useEnhancedRanking: true
+    });
+    
+    // ✅ LAYER 3: Use Gemini model name for consistency
+    const responseModel = (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE)
+      ? (process.env.GEMINI_MODEL || 'gemini-2.5-flash')
+      : (options.model || getDefaultModel());
+    
     return {
       text: formattedResponse,
-      model: options.model || getDefaultModel(),
+      model: responseModel,
       sources,
       documentMatches,
       llmContextChunkIds,
@@ -671,9 +751,15 @@ Instructions:
 
 Enhanced response:`;
 
+    // ✅ LAYER 3: Use Gemini for response enhancement
+    const enhancementModel = (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE)
+      ? (process.env.GEMINI_MODEL || 'gemini-2.5-flash')
+      : getDefaultModel();
+    
     const enhancedResponse = await aiService.chat([
       { role: 'user', content: enhancementPrompt }
     ], {
+      model: enhancementModel,
       maxTokens: 500,
       temperature: 0.3 // Lower temperature for more focused enhancement
     });

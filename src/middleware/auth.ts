@@ -3,7 +3,7 @@ import jwt from 'jsonwebtoken';
 import { AppDataSource } from '../Database/config/database';
 import { User } from '../Database/models/User';
 import logger from '../utils/logger';
-import { getSession, isSessionServiceAvailable } from '../services/sessionService';
+import { getSession, isSessionServiceAvailable, createSession } from '../services/sessionService';
 
 export const authenticateToken = async (req: Request, res: Response, next: NextFunction): Promise<Response | void> => {
   try {
@@ -177,7 +177,6 @@ export const authenticateToken = async (req: Request, res: Response, next: NextF
     // Create/refresh session in Redis for future requests
     // This ensures subsequent requests use the fast path
     if (isSessionServiceAvailable()) {
-      const { createSession } = await import('../services/sessionService');
       await createSession(token, {
         userId: user.id,
         email: user.email,

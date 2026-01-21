@@ -28,7 +28,7 @@ const MODEL_CONTEXT_LIMITS: Record<string, number> = {
   'claude-sonnet-4-5': 200000,  // Claude 4.5 Sonnet
   'gemini-pro': 32768,
   'gemini-2.5-pro': 1048576,  // 1,048,576 tokens (1M) - Official per Google Cloud docs
-  'gemini-2.5-flash': 1048576,  // 1,048,576 tokens (1M) - Official per Google Cloud docs
+  'gemini-3-flash-preview': 1048576,  // 1,048,576 tokens (1M) - Official per Google Cloud docs
   'gemini-2.0-flash-exp': 1048576,  // 1M tokens
   'gemini-3-pro-preview': 2097152,  // 2M tokens
   'gemini-1.5-pro': 2097152,  // 2M tokens

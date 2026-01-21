@@ -156,8 +156,8 @@ export const CACHE_TTL = {
  *   - When Flash confidence is low or context insufficient
  */
 export const MODEL_CONFIG = {
-  /** Default model for Gemini (1M context, 65k output) - gemini-2.5-flash for speed, gemini-2.5-pro for deep reasoning */
-  DEFAULT_GEMINI_MODEL: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+  /** Default model for Gemini (1M context, 65k output) - gemini-3-flash-preview for speed, gemini-2.5-pro for deep reasoning */
+  DEFAULT_GEMINI_MODEL: process.env.GEMINI_MODEL || 'gemini-3-flash-preview',
   /** Default model for Claude (200k context) */
   DEFAULT_CLAUDE_MODEL: process.env.CLAUDE_MODEL || 'claude-sonnet-4-5',
   /** Default model for GPT (400k context) */
@@ -175,15 +175,17 @@ export const MODEL_CONFIG = {
 /**
  * Hybrid OpenAI + Gemini Architecture Configuration
  * 
- * Layer 1-2 (OpenAI): Classification, extraction, entity extraction, translation, query analysis
- * Layer 3 (Gemini): Master-slave aggregation/synthesis (large context, 1M tokens)
+ * Layer 1-2 (OpenAI/Claude based on AI_TYPE): Classification, extraction, entity extraction, translation, query analysis
+ * Layer 3 (Gemini - ALWAYS): All final response generation (direct, temporal, structured, master-slave)
  */
 export const HYBRID_MODEL_CONFIG = {
-  /** Enable hybrid model routing (OpenAI for Layer 1-2, Gemini for Layer 3) */
+  /** Enable hybrid model routing (OpenAI/Claude for Layer 1-2, Gemini for Layer 3) */
   ENABLE_HYBRID_MODE: process.env.ENABLE_HYBRID_MODEL_ROUTING !== 'false', // Default: true
   /** Force OpenAI for structured extraction tasks (Layer 1-2) */
   FORCE_OPENAI_FOR_EXTRACTION: true,
-  /** Force Gemini for master-slave aggregation (Layer 3) */
+  /** Force Gemini for ALL Layer 3 response generation (direct, temporal, structured, master-slave) */
+  FORCE_GEMINI_FOR_RESPONSE_GENERATION: process.env.FORCE_GEMINI_FOR_RESPONSE_GENERATION !== 'false', // Default: true
+  /** Force Gemini for master-slave aggregation (Layer 3) - kept for backward compatibility */
   FORCE_GEMINI_FOR_MASTERSLAVE: true,
   /** Disable compression when using Gemini for master-slave (trust 1M context window) */
   DISABLE_COMPRESSION_FOR_GEMINI_MASTERSLAVE: true,
