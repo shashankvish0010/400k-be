@@ -60,19 +60,31 @@ async function cleanupExpiredRAGCache(): Promise<{
 
     // Scan each cache key pattern
     for (const pattern of CACHE_KEY_PATTERNS) {
-      let cursor = '0';
+      let cursor = 0; // Start with 0 (number, not string)
 
       do {
         const result = await executeRedisCommand(
           async (client) => {
-            const [nextCursor, keys] = await client.scan(cursor, {
+            const scanResult = await client.scan(cursor, {
               MATCH: pattern,
               COUNT: 100 // Process 100 keys at a time
             });
-            return { cursor: nextCursor, keys: keys as string[] };
+            // scan returns object with cursor and keys properties
+            // Convert cursor to number for next iteration
+            const nextCursor = typeof scanResult.cursor === 'string' 
+              ? parseInt(scanResult.cursor, 10) 
+              : (typeof scanResult.cursor === 'number' ? scanResult.cursor : 0);
+            return { 
+              cursor: nextCursor, 
+              keys: (scanResult.keys || []) as string[] 
+            };
           },
-          { cursor: '0', keys: [] }
+          { cursor: 0, keys: [] }
         );
+
+        if (!result) {
+          break; // Fallback returned, exit loop
+        }
 
         cursor = result.cursor;
         const keys = result.keys || [];
@@ -87,6 +99,11 @@ async function cleanupExpiredRAGCache(): Promise<{
               (c) => c.ttl(key),
               -1
             );
+
+            // Handle null/undefined ttl (shouldn't happen with fallback, but be safe)
+            if (ttl === null || ttl === undefined) {
+              continue;
+            }
 
             // Delete if:
             // 1. TTL is -2 (key doesn't exist - shouldn't happen but handle it)
@@ -133,7 +150,7 @@ async function cleanupExpiredRAGCache(): Promise<{
             logger.debug(`Failed to check cache key ${key}:`, keyError);
           }
         }
-      } while (cursor !== '0');
+      } while (cursor !== 0);
     }
 
     // Delete expired keys in batches

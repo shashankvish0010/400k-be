@@ -60,7 +60,7 @@ async function cleanupOldProgress(): Promise<{
         const age = now - finishedOn;
         
         if (age > completedAge && job.progress) {
-          await job.updateProgress(null); // Clear progress
+          await job.updateProgress(null as any); // Clear progress (BullMQ accepts null to clear)
           standardCleaned++;
         }
       } catch (error) {
@@ -76,7 +76,7 @@ async function cleanupOldProgress(): Promise<{
         const age = now - finishedOn;
         
         if (age > completedAge && job.progress) {
-          await job.updateProgress(null); // Clear progress
+          await job.updateProgress(null as any); // Clear progress (BullMQ accepts null to clear)
           priorityCleaned++;
         }
       } catch (error) {
@@ -95,7 +95,7 @@ async function cleanupOldProgress(): Promise<{
         const age = now - finishedOn;
         
         if (age > failedAge && job.progress) {
-          await job.updateProgress(null); // Clear progress
+          await job.updateProgress(null as any); // Clear progress (BullMQ accepts null to clear)
           standardCleaned++;
         }
       } catch (error) {
@@ -110,7 +110,7 @@ async function cleanupOldProgress(): Promise<{
         const age = now - finishedOn;
         
         if (age > failedAge && job.progress) {
-          await job.updateProgress(null); // Clear progress
+          await job.updateProgress(null as any); // Clear progress (BullMQ accepts null to clear)
           priorityCleaned++;
         }
       } catch (error) {

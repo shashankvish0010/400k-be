@@ -52,20 +52,32 @@ async function cleanupOldMasterSlaveResults(): Promise<{
 
     // Use SCAN to find all master-slave keys (more efficient than KEYS)
     const keysToDelete: string[] = [];
-    let cursor = '0';
+    let cursor = 0; // Start with 0 (number, not string)
     const now = Date.now();
 
     do {
       const result = await executeRedisCommand(
         async (client) => {
-          const [nextCursor, keys] = await client.scan(cursor, {
+          const scanResult = await client.scan(cursor, {
             MATCH: MASTERSLAVE_KEY_PATTERN,
             COUNT: 100 // Process 100 keys at a time
           });
-          return { cursor: nextCursor, keys: keys as string[] };
+          // scan returns object with cursor and keys properties
+          // Convert cursor to number for next iteration
+          const nextCursor = typeof scanResult.cursor === 'string' 
+            ? parseInt(scanResult.cursor, 10) 
+            : (typeof scanResult.cursor === 'number' ? scanResult.cursor : 0);
+          return { 
+            cursor: nextCursor, 
+            keys: (scanResult.keys || []) as string[] 
+          };
         },
-        { cursor: '0', keys: [] }
+        { cursor: 0, keys: [] }
       );
+
+      if (!result) {
+        break; // Fallback returned, exit loop
+      }
 
       cursor = result.cursor;
       const keys = result.keys || [];
@@ -80,6 +92,11 @@ async function cleanupOldMasterSlaveResults(): Promise<{
             (c) => c.ttl(key),
             -1
           );
+
+          // Handle null/undefined ttl (shouldn't happen with fallback, but be safe)
+          if (ttl === null || ttl === undefined) {
+            continue;
+          }
 
           // If TTL is -1 (no expiration) or -2 (key doesn't exist), skip
           if (ttl === -1 || ttl === -2) {
@@ -119,7 +136,7 @@ async function cleanupOldMasterSlaveResults(): Promise<{
           logger.debug(`Failed to check key ${key}:`, keyError);
         }
       }
-    } while (cursor !== '0');
+    } while (cursor !== 0);
 
     // Delete old keys in batches
     if (keysToDelete.length > 0) {
