@@ -180,25 +180,6 @@ export function createGeminiAdapter(): AIProviderAdapter {
           
           logger.info('🔧 Gemini final generation config:', JSON.stringify(generationConfig));
 
-          // ✅ Use Gemini's official countTokens API for accurate token counting
-          // This ensures we get the exact token count that Gemini will use
-          let officialTokenCount: number | null = null;
-          try {
-            const tokenCountResult = await genModel.countTokens({ contents: geminiMessages });
-            officialTokenCount = tokenCountResult.totalTokens || null;
-            logger.info('📊 Gemini official token count (pre-send):', {
-              model,
-              totalMessages: geminiMessages.length,
-              officialTokenCount,
-              maxContextTokens: 1048576, // 1M for gemini-3-flash-preview
-              withinLimit: officialTokenCount ? officialTokenCount <= 1048576 : null
-            });
-          } catch (tokenError) {
-            logger.warn('⚠️ Failed to get official Gemini token count, using estimation:', {
-              error: tokenError instanceof Error ? tokenError.message : String(tokenError)
-            });
-          }
-
           // Smart history selection based on tokens
           const lastMessage = geminiMessages[geminiMessages.length - 1];
           const currentMessageTokens = countTokens(lastMessage.parts[0]?.text || '');
@@ -208,35 +189,10 @@ export function createGeminiAdapter(): AIProviderAdapter {
             model
           );
 
-          // ✅ Validate token count before sending to prevent errors
+          // Prepare final messages for sending
           const finalMessages = useChatSession && history.length > 0
             ? [...history, lastMessage]
             : geminiMessages;
-          
-          let finalTokenCount = officialTokenCount;
-          if (!finalTokenCount) {
-            // Fallback: count tokens for final messages using official API
-            try {
-              const finalTokenResult = await genModel.countTokens({ contents: finalMessages });
-              finalTokenCount = finalTokenResult.totalTokens || null;
-            } catch (error) {
-              // Use estimated count as last resort
-              finalTokenCount = stats.totalPayloadTokens;
-            }
-          }
-
-          const MAX_GEMINI_TOKENS = 1048576; // 1M tokens for gemini-3-flash-preview
-          if (finalTokenCount && finalTokenCount > MAX_GEMINI_TOKENS) {
-            const errorMsg = `Token count (${finalTokenCount}) exceeds Gemini model limit (${MAX_GEMINI_TOKENS}). Context too large for DIRECT workflow.`;
-            logger.error('❌ Token limit exceeded:', {
-              officialTokenCount: finalTokenCount,
-              maxTokens: MAX_GEMINI_TOKENS,
-              excess: finalTokenCount - MAX_GEMINI_TOKENS,
-              messageCount: finalMessages.length,
-              model
-            });
-            throw new Error(errorMsg);
-          }
 
           logger.info('📊 Gemini history selection:', {
             totalMessages: geminiMessages.length,
@@ -245,9 +201,7 @@ export function createGeminiAdapter(): AIProviderAdapter {
             reason,
             currentMessageTokens: stats.currentMessageTokens,
             estimatedHistoryTokens: stats.estimatedHistoryTokens,
-            totalPayloadTokens: stats.totalPayloadTokens,
-            officialTokenCount: finalTokenCount,
-            withinLimit: finalTokenCount ? finalTokenCount <= MAX_GEMINI_TOKENS : null
+            totalPayloadTokens: stats.totalPayloadTokens
           });
 
           // Create timeout promise
@@ -269,7 +223,6 @@ export function createGeminiAdapter(): AIProviderAdapter {
               response = await chat.sendMessage(lastMessage.parts[0].text);
             } else {
               // Use generateContent for single messages or large payloads (more efficient)
-              // Use finalMessages (validated token count) instead of geminiMessages
               response = await genModel.generateContent({
                 contents: finalMessages,
                 generationConfig
@@ -540,24 +493,6 @@ export function createGeminiAdapter(): AIProviderAdapter {
             generationConfig.responseMimeType = options.response_mime_type;
           }
           
-          // ✅ Use Gemini's official countTokens API for accurate token counting
-          let officialTokenCount: number | null = null;
-          try {
-            const tokenCountResult = await genModel.countTokens({ contents: geminiMessages });
-            officialTokenCount = tokenCountResult.totalTokens || null;
-            logger.info('📊 Gemini official token count (pre-stream):', {
-              model,
-              totalMessages: geminiMessages.length,
-              officialTokenCount,
-              maxContextTokens: 1048576,
-              withinLimit: officialTokenCount ? officialTokenCount <= 1048576 : null
-            });
-          } catch (tokenError) {
-            logger.warn('⚠️ Failed to get official Gemini token count, using estimation:', {
-              error: tokenError instanceof Error ? tokenError.message : String(tokenError)
-            });
-          }
-
           // Smart history selection based on tokens
           const lastMessage = geminiMessages[geminiMessages.length - 1];
           const currentMessageTokens = countTokens(lastMessage.parts[0]?.text || '');
@@ -567,33 +502,10 @@ export function createGeminiAdapter(): AIProviderAdapter {
             model
           );
 
-          // ✅ Validate token count before sending to prevent errors
+          // Prepare final messages for sending
           const finalMessages = useChatSession && history.length > 0
             ? [...history, lastMessage]
             : geminiMessages;
-          
-          let finalTokenCount = officialTokenCount;
-          if (!finalTokenCount) {
-            try {
-              const finalTokenResult = await genModel.countTokens({ contents: finalMessages });
-              finalTokenCount = finalTokenResult.totalTokens || null;
-            } catch (error) {
-              finalTokenCount = stats.totalPayloadTokens;
-            }
-          }
-
-          const MAX_GEMINI_TOKENS = 1048576;
-          if (finalTokenCount && finalTokenCount > MAX_GEMINI_TOKENS) {
-            const errorMsg = `Token count (${finalTokenCount}) exceeds Gemini model limit (${MAX_GEMINI_TOKENS}). Context too large for DIRECT workflow.`;
-            logger.error('❌ Token limit exceeded (stream):', {
-              officialTokenCount: finalTokenCount,
-              maxTokens: MAX_GEMINI_TOKENS,
-              excess: finalTokenCount - MAX_GEMINI_TOKENS,
-              messageCount: finalMessages.length,
-              model
-            });
-            throw new Error(errorMsg);
-          }
 
           // Start streaming
           const nodeStream = new Readable({
@@ -621,7 +533,6 @@ export function createGeminiAdapter(): AIProviderAdapter {
                   streamResult = await chat.sendMessageStream(lastMessage.parts[0].text);
                 } else {
                   // Use generateContentStream for single messages or large payloads
-                  // Use finalMessages (validated token count) instead of geminiMessages
                   streamResult = await genModel.generateContentStream({
                     contents: finalMessages,
                     generationConfig
