@@ -1912,7 +1912,30 @@ RULES:
 
 DO NOT write anything except the JSON object. Start with { and end with }`;
 
-    const response = await aiService.chat([
+    // ✅ TIMEOUT PROTECTION: Add explicit timeout wrapper to prevent hanging
+    // Master aggregation timeout: 120 seconds (2 minutes) - configurable via env
+    const MASTER_AGGREGATION_TIMEOUT_MS = parseInt(process.env.MASTER_AGGREGATION_TIMEOUT_MS || '120000');
+    
+    logger.info('👑 Starting master aggregation call with timeout protection:', {
+      model: masterModel,
+      timeoutMs: MASTER_AGGREGATION_TIMEOUT_MS,
+      maxTokens: optimalMaxTokens,
+      slaveCount: slaveContexts.length,
+      iteration: currentIteration
+    });
+
+    const masterCallStartTime = Date.now();
+    
+    // Create timeout promise
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      setTimeout(() => {
+        const elapsed = Date.now() - masterCallStartTime;
+        reject(new Error(`Master aggregation timeout after ${elapsed}ms (${MASTER_AGGREGATION_TIMEOUT_MS}ms limit)`));
+      }, MASTER_AGGREGATION_TIMEOUT_MS);
+    });
+
+    // Wrap the actual API call
+    const apiCallPromise = aiService.chat([
       { 
         role: 'system', 
         content: 'You are a STRICT EXPERT ATTORNEY. Respond with ONLY a raw JSON object. No markdown, no code blocks, no explanations. Start with { and end with }.' 
@@ -1925,6 +1948,28 @@ DO NOT write anything except the JSON object. Start with { and end with }`;
       operation: 'master-slave-aggregation',
       response_mime_type: 'application/json'
     });
+
+    // Race between API call and timeout
+    let response;
+    try {
+      response = await Promise.race([apiCallPromise, timeoutPromise]);
+      const elapsed = Date.now() - masterCallStartTime;
+      logger.info('✅ Master aggregation API call completed:', {
+        elapsedMs: elapsed,
+        responseLength: response?.text?.length || 0,
+        hasResponse: !!response
+      });
+    } catch (timeoutError: any) {
+      const elapsed = Date.now() - masterCallStartTime;
+      logger.error('⏱️ Master aggregation call timed out or failed:', {
+        elapsedMs: elapsed,
+        timeoutMs: MASTER_AGGREGATION_TIMEOUT_MS,
+        error: timeoutError?.message || String(timeoutError),
+        model: masterModel
+      });
+      // Re-throw to trigger fallback
+      throw timeoutError;
+    }
 
     // Parse combined response
     if (!response.text || typeof response.text !== 'string') {
@@ -1964,9 +2009,22 @@ DO NOT write anything except the JSON object. Start with { and end with }`;
     });
 
     return { analysis, aggregation, isTruncated };
-  } catch (error) {
-    logger.error('❌ Combined master operation failed, falling back to separate operations:', error);
-    // Fallback to separate operations
+  } catch (error: any) {
+    const errorMessage = error?.message || String(error);
+    const isTimeout = errorMessage.includes('timeout') || errorMessage.includes('Timeout');
+    
+    logger.error('❌ Combined master operation failed, falling back to separate operations:', {
+      error: errorMessage,
+      isTimeout,
+      errorType: error?.constructor?.name || typeof error,
+      stack: error?.stack?.substring(0, 500), // First 500 chars of stack
+      model: getDefaultModel(),
+      slaveCount: slaveContexts.length,
+      iteration: currentIteration
+    });
+    
+    // Fallback to separate operations with their own timeout protection
+    logger.info('🔄 Falling back to separate master operations (analysis + aggregation)');
     const [analysisResult, aggregationResult] = await Promise.allSettled([
       analyzeWithMaster(userQuery, allResponses, slaveContexts, querySpec, currentIteration, chunksProcessedSoFar, totalChunks),
       aggregateWithMaster(userQuery, slaveContexts, querySpec, currentIteration)
@@ -2019,7 +2077,27 @@ async function analyzeWithMaster(
     ? (process.env.GEMINI_MODEL || 'gemini-3-flash-preview')
     : getDefaultModel();
 
-  const response = await aiService.chat([
+  // ✅ TIMEOUT PROTECTION: Add explicit timeout wrapper
+  const MASTER_ANALYSIS_TIMEOUT_MS = parseInt(process.env.MASTER_ANALYSIS_TIMEOUT_MS || '90000'); // 90 seconds for analysis
+  
+  logger.info('🔍 Starting master analysis call with timeout protection:', {
+    model: masterModel,
+    timeoutMs: MASTER_ANALYSIS_TIMEOUT_MS,
+    slaveCount: allResponses.length
+  });
+
+  const analysisStartTime = Date.now();
+  
+  // Create timeout promise
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(() => {
+      const elapsed = Date.now() - analysisStartTime;
+      reject(new Error(`Master analysis timeout after ${elapsed}ms (${MASTER_ANALYSIS_TIMEOUT_MS}ms limit)`));
+    }, MASTER_ANALYSIS_TIMEOUT_MS);
+  });
+
+  // Wrap the actual API call
+  const apiCallPromise = aiService.chat([
     { role: 'system', content: `You are a STRICT EXPERT ATTORNEY reviewing responses from your research team.
 
 CRITICAL OUTPUT REQUIREMENT:
@@ -2063,6 +2141,26 @@ DO NOT write anything except the JSON object. Start with { and end with }` },
       response_mime_type: 'application/json'  // ✅ FORCE Gemini to return JSON!
   });
 
+  // Race between API call and timeout
+  let response;
+  try {
+    response = await Promise.race([apiCallPromise, timeoutPromise]);
+    const elapsed = Date.now() - analysisStartTime;
+    logger.info('✅ Master analysis API call completed:', {
+      elapsedMs: elapsed,
+      responseLength: response?.text?.length || 0
+    });
+  } catch (timeoutError: any) {
+    const elapsed = Date.now() - analysisStartTime;
+    logger.error('⏱️ Master analysis call timed out or failed:', {
+      elapsedMs: elapsed,
+      timeoutMs: MASTER_ANALYSIS_TIMEOUT_MS,
+      error: timeoutError?.message || String(timeoutError),
+      model: masterModel
+    });
+    throw timeoutError;
+  }
+
   // ✅ DEFENSIVE LOGGING - Check what we actually got
   logger.info('🔍 Master analysis response object type:', typeof response);
   logger.info('🔍 Master analysis response keys:', Object.keys(response));
@@ -2095,19 +2193,32 @@ DO NOT write anything except the JSON object. Start with { and end with }` },
   );
 
   return analysis;
-  } catch (error) {
-    logger.error('❌ Master analysis failed:', error);
+  } catch (error: any) {
+    const errorMessage = error?.message || String(error);
+    const isTimeout = errorMessage.includes('timeout') || errorMessage.includes('Timeout');
+    
+    logger.error('❌ Master analysis failed:', {
+      error: errorMessage,
+      isTimeout,
+      errorType: error?.constructor?.name || typeof error,
+      stack: error?.stack?.substring(0, 500)
+    });
+    
     // Return safe fallback analysis
     return {
       completeness: {
         isComplete: false,
-        chunksProcessed: 0,
-        totalChunks: 0,
-        gaps: ['Analysis failed - unable to determine completeness']
+        chunksProcessed: chunksProcessedSoFar || 0,
+        totalChunks: totalChunks || 0,
+        gaps: isTimeout 
+          ? ['Master analysis timed out - unable to determine completeness'] 
+          : ['Analysis failed - unable to determine completeness']
       },
       quality: {
         confidence: 0.5,
-        issues: ['Master analysis error occurred']
+        issues: isTimeout 
+          ? ['Master analysis timed out'] 
+          : ['Master analysis error occurred']
       },
       needsMoreData: true
     };
@@ -2219,9 +2330,29 @@ async function aggregateWithMaster(
     ? (process.env.GEMINI_MODEL || 'gemini-3-flash-preview')
     : getDefaultModel();
 
+  // ✅ TIMEOUT PROTECTION: Add explicit timeout wrapper
+  const MASTER_AGGREGATION_TIMEOUT_MS = parseInt(process.env.MASTER_AGGREGATION_TIMEOUT_MS || '120000'); // 120 seconds for aggregation
+  
+  logger.info('📝 Starting master aggregation call with timeout protection:', {
+    model: masterModel,
+    timeoutMs: MASTER_AGGREGATION_TIMEOUT_MS,
+    maxTokens: optimalMaxTokens,
+    aggregationContextLength: aggregationContext.length
+  });
+
   // Track latency for aggregation call
   const aggregationStartTime = Date.now();
-  let response = await aiService.chat([
+  
+  // Create timeout promise
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(() => {
+      const elapsed = Date.now() - aggregationStartTime;
+      reject(new Error(`Master aggregation timeout after ${elapsed}ms (${MASTER_AGGREGATION_TIMEOUT_MS}ms limit)`));
+    }, MASTER_AGGREGATION_TIMEOUT_MS);
+  });
+
+  // Wrap the actual API call
+  const apiCallPromise = aiService.chat([
     { role: 'system', content: 'You are a STRICT EXPERT ATTORNEY synthesizing a final response from your research team. Create a comprehensive, accurate, and well-structured answer that would stand up in court. Include all relevant information, remove duplicates, and ensure clarity and completeness.' },
     { role: 'user', content: aggregationPrompt }
   ], {
@@ -2230,6 +2361,26 @@ async function aggregateWithMaster(
       temperature: 0.2, // Lower temperature for more consistent, attorney-like responses
       operation: 'master-slave-aggregation'
   });
+
+  // Race between API call and timeout
+  let response;
+  try {
+    response = await Promise.race([apiCallPromise, timeoutPromise]);
+    const elapsed = Date.now() - aggregationStartTime;
+    logger.info('✅ Master aggregation API call completed:', {
+      elapsedMs: elapsed,
+      responseLength: response?.text?.length || 0
+    });
+  } catch (timeoutError: any) {
+    const elapsed = Date.now() - aggregationStartTime;
+    logger.error('⏱️ Master aggregation call timed out or failed:', {
+      elapsedMs: elapsed,
+      timeoutMs: MASTER_AGGREGATION_TIMEOUT_MS,
+      error: timeoutError?.message || String(timeoutError),
+      model: masterModel
+    });
+    throw timeoutError;
+  }
   
   // Track cost and latency
   const aggregationLatency = Date.now() - aggregationStartTime;
@@ -2324,12 +2475,27 @@ async function aggregateWithMaster(
     }
 
   return { response: response.text, isTruncated };
-  } catch (error) {
-    logger.error('❌ Master aggregation failed:', error);
+  } catch (error: any) {
+    const errorMessage = error?.message || String(error);
+    const isTimeout = errorMessage.includes('timeout') || errorMessage.includes('Timeout');
+    
+    logger.error('❌ Master aggregation failed:', {
+      error: errorMessage,
+      isTimeout,
+      errorType: error?.constructor?.name || typeof error,
+      stack: error?.stack?.substring(0, 500),
+      model: getDefaultModel(),
+      slaveCount: slaveContexts.length,
+      iteration: currentIteration
+    });
+    
     // Critical fallback: Combine all slave responses manually
     try {
       const allResponses = getAllSlaveResponses(slaveContexts);
       if (allResponses.length > 0) {
+        logger.info('🔄 Using fallback aggregation (combining slave responses manually)', {
+          slaveCount: allResponses.length
+        });
         return {
           response: allResponses
             .map(r => `[Slave ${r.slaveId}]: ${r.response}`)
@@ -2337,11 +2503,20 @@ async function aggregateWithMaster(
           isTruncated: false
         };
       }
-    } catch (fallbackError) {
-      logger.error('❌ Fallback aggregation also failed:', fallbackError);
+    } catch (fallbackError: any) {
+      logger.error('❌ Fallback aggregation also failed:', {
+        error: fallbackError?.message || String(fallbackError),
+        errorType: fallbackError?.constructor?.name || typeof fallbackError
+      });
     }
     // Last resort fallback
-    return { response: 'Unable to aggregate responses. Please try again.', isTruncated: false };
+    logger.warn('⚠️ Using last resort fallback - returning generic message');
+    return { 
+      response: isTimeout 
+        ? 'Master aggregation timed out. Please try again with a simpler query or fewer documents.' 
+        : 'Unable to aggregate responses. Please try again.', 
+      isTruncated: false 
+    };
   }
 }
 

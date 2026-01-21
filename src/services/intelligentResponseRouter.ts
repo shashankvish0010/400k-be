@@ -20,6 +20,7 @@ export interface RoutingDecision {
     temporalQuery?: TemporalQuery;
     needsStructuredFields?: string[];
     complexityScore?: number;
+    forcedBySize?: boolean;
   };
 }
 
@@ -69,6 +70,46 @@ export async function routeToResponseWorkflow(
     };
   }
 
+  // ✅ HARD OVERRIDE: Force MASTER_SLAVE for large contexts that exceed DIRECT workflow limits
+  // DIRECT workflow cannot handle contexts >500 chunks or >500k tokens due to Gemini token limits
+  // Reduced from 800/700k to 500/500k for safety: token estimation can be 98% inaccurate (actual = 1.98x estimated)
+  // This prevents "token count exceeds maximum" errors by routing to MASTER_SLAVE which distributes chunks
+  const chunkCount = ragContext.chunks.length;
+  const estimatedTokens = ragContext.metadata?.estimatedTokens || 0;
+  const MAX_CHUNKS_FOR_DIRECT = 500;  // Safer limit: 500 chunks ≈ 360k tokens estimated, ~710k actual (safe for 1M limit)
+  const MAX_TOKENS_FOR_DIRECT = 500000; // Safer limit: 500k tokens estimated, ~990k actual (leaves ~50k buffer for overhead)
+  
+  const exceedsChunkLimit = chunkCount > MAX_CHUNKS_FOR_DIRECT;
+  const exceedsTokenLimit = estimatedTokens > MAX_TOKENS_FOR_DIRECT;
+  
+  if (exceedsChunkLimit || exceedsTokenLimit) {
+    const reason = exceedsChunkLimit && exceedsTokenLimit
+      ? `Context too large for DIRECT workflow: ${chunkCount} chunks (limit: ${MAX_CHUNKS_FOR_DIRECT}) and ${estimatedTokens} tokens (limit: ${MAX_TOKENS_FOR_DIRECT})`
+      : exceedsChunkLimit
+      ? `Context too large for DIRECT workflow: ${chunkCount} chunks exceeds limit of ${MAX_CHUNKS_FOR_DIRECT}`
+      : `Context too large for DIRECT workflow: ${estimatedTokens} tokens exceeds limit of ${MAX_TOKENS_FOR_DIRECT}`;
+    
+    logger.info('🎯 HARD OVERRIDE: Large context detected - forcing MASTER_SLAVE to prevent token limit errors', {
+      chunkCount,
+      estimatedTokens,
+      maxChunksForDirect: MAX_CHUNKS_FOR_DIRECT,
+      maxTokensForDirect: MAX_TOKENS_FOR_DIRECT,
+      exceedsChunkLimit,
+      exceedsTokenLimit,
+      reason
+    });
+    
+    return {
+      workflow: 'MASTER_SLAVE',
+      confidence: 0.95,
+      reasoning: `${reason}. MASTER_SLAVE workflow distributes chunks across multiple slave agents to stay within token limits.`,
+      metadata: {
+        complexityScore: 0.85,
+        forcedBySize: true
+      }
+    };
+  }
+
   // Edge case: Very large context - consider MASTER_SLAVE even if not explicitly complex
   if (ragContext.chunks.length > 1000) {
     logger.info('🎯 Edge case: Very large context detected, will consider MASTER_SLAVE');
@@ -78,7 +119,7 @@ export async function routeToResponseWorkflow(
   // HARD OVERRIDE: Force MASTER_SLAVE for complex structured queries (even on medium contexts)
   // This ensures comprehensive aggregation for queries asking for "all/every" with multiple fields
   const queryLower = userQuery.toLowerCase();
-  const chunkCount = ragContext.chunks.length;
+  // chunkCount already defined above in large context check
   const hasAllEvery = /\b(all|every|each)\b/.test(queryLower);
   const hasMultipleFields = (
     /\b(part number|quantity|manufacturer|amount|price|invoice|purchase order)\b/i.test(userQuery) &&

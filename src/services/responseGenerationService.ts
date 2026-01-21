@@ -3,7 +3,7 @@ import { CleanRAGContext } from './retrievalService';
 import { ChatResponse, ChatRequestOptions, ChatMessage } from './aiService';
 import { buildRagMessages } from './helpers/ragHelpers';
 import { buildSources, aggregateDocumentMatches } from './helpers/responseHelpers';
-import { selectModelByTokenCount } from '../utils/contextWindowManager';
+import { selectModelByTokenCount, selectChunksForLLM } from '../utils/contextWindowManager';
 import { getDefaultModel } from '../utils/modelUtils';
 import { HYBRID_MODEL_CONFIG } from '../config/retrievalConfig';
 import {
@@ -309,11 +309,53 @@ async function generateDirectResponse(
     };
   }
   
-  // Build RAG messages
+  // ✅ LAYER 3: Force Gemini for all response generation (when hybrid mode enabled)
+  // Layer 1-2 uses AI_TYPE (OpenAI/Claude), Layer 3 always uses Gemini
+  let selectedModel: string;
+  
+  if (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE) {
+    // Force Gemini for Layer 3 (response generation)
+    selectedModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+    logger.info('✅ Using Gemini for Layer 3 (response generation):', {
+      model: selectedModel,
+      reason: 'Hybrid mode: Layer 3 always uses Gemini',
+      chunkCount: ragContext.chunks.length
+    });
+  } else {
+    selectedModel = options.model || getDefaultModel();
+  }
+
+  // ✅ SAFETY: Select chunks based on token limits to prevent exceeding model context window
+  // This is critical because DIRECT flow sends all chunks in one request
+  // Token estimation can be inaccurate (actual = 1.98x estimated), so we need proactive truncation
+  const chunkSelection = selectChunksForLLM(
+    ragContext.chunks,
+    selectedModel,
+    userQuery,
+    options.conversationHistory
+  );
+
+  if (chunkSelection.truncated) {
+    logger.warn('⚠️ DIRECT flow: Chunks truncated to fit within token limits', {
+      originalChunks: ragContext.chunks.length,
+      selectedChunks: chunkSelection.selectedChunks.length,
+      totalTokens: chunkSelection.totalTokens,
+      model: selectedModel,
+      note: 'Some chunks were excluded to prevent token limit errors'
+    });
+  } else {
+    logger.info('✅ DIRECT flow: All chunks fit within token limits', {
+      chunkCount: chunkSelection.selectedChunks.length,
+      totalTokens: chunkSelection.totalTokens,
+      model: selectedModel
+    });
+  }
+
+  // Build RAG messages with selected (potentially truncated) chunks
   const ragMessages = buildRagMessages(
     userQuery,
     {
-      retrievedContexts: ragContext.chunks.map(chunk => ({
+      retrievedContexts: chunkSelection.selectedChunks.map(chunk => ({
         id: chunk.chunk_id || '', // Map chunk_id to id for RagContext
         chunk_id: chunk.chunk_id,
         doc_id: chunk.doc_id,
@@ -331,30 +373,15 @@ async function generateDirectResponse(
     querySpec
   );
   
-  // ✅ LAYER 3: Force Gemini for all response generation (when hybrid mode enabled)
-  // Layer 1-2 uses AI_TYPE (OpenAI/Claude), Layer 3 always uses Gemini
-  let selectedModel: string;
-  
-  if (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE) {
-    // Force Gemini for Layer 3 (response generation)
-    selectedModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-    logger.info('✅ Using Gemini for Layer 3 (response generation):', {
-      model: selectedModel,
-      reason: 'Hybrid mode: Layer 3 always uses Gemini',
-      chunkCount: ragContext.chunks.length
-    });
-  } else {
-    // Fallback: Use model selection based on token count (original behavior)
+  // Check if model needs to be switched based on final token count
+  if (!(HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE)) {
     const modelSelection = selectModelByTokenCount(
       ragMessages,
-      options.model
+      selectedModel
     );
     
-    selectedModel = modelSelection.switched 
-      ? modelSelection.model 
-      : (options.model || getDefaultModel());
-    
     if (modelSelection.switched) {
+      selectedModel = modelSelection.model;
       logger.info('🔄 Model switched for large context:', {
         reason: modelSelection.reason,
         newModel: selectedModel
@@ -371,11 +398,12 @@ async function generateDirectResponse(
   // Cache the response (quality validation will be applied in generateResponse)
   await setCachedLLMResponse(cacheKey, response.text);
   
-  // Build sources and document matches
-  const sources = await buildSources(ragContext.chunks);
+  // Build sources and document matches (use selected chunks, not all chunks)
+  // Note: We use selectedChunks for sources to match what was sent to LLM
+  const sources = await buildSources(chunkSelection.selectedChunks);
   
-  // Extract LLM context chunk IDs
-  const llmContextChunkIds = ragContext.chunks
+  // Extract LLM context chunk IDs (from selected chunks that were actually sent)
+  const llmContextChunkIds = chunkSelection.selectedChunks
     .map(chunk => chunk.chunk_id)
     .filter(Boolean) as string[];
   
