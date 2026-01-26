@@ -61,31 +61,31 @@ class GeminiKeyPool {
 
     this.keys = keys;
     this.keyStats = new Map();
-    
+
     // Configurable rate limit window
     this.RATE_LIMIT_WINDOW = parseInt(process.env.GEMINI_RATE_LIMIT_WINDOW || '60000'); // 60 seconds
-    
+
     // Get project-level RPM limit from env, or use default based on model
     // If GEMINI_PROJECT_RPM_LIMIT is set, use it; otherwise calculate from model
-    const envProjectLimit = process.env.GEMINI_PROJECT_RPM_LIMIT 
+    const envProjectLimit = process.env.GEMINI_PROJECT_RPM_LIMIT
       ? parseInt(process.env.GEMINI_PROJECT_RPM_LIMIT)
       : null;
-    
+
     // Get model-specific limit if available
     const defaultModel = process.env.GEMINI_MODEL || 'gemini-3-flash';
     const modelLimit = MODEL_RATE_LIMITS[defaultModel] || MODEL_RATE_LIMITS['default'];
-    
+
     // Use explicit project limit if set, otherwise use model-specific limit
     this.PROJECT_RPM_LIMIT = envProjectLimit || modelLimit;
-    
+
     // Calculate per-key limit: divide project limit by number of keys
     // This ensures we don't exceed the project-level limit
     // Add 10% headroom for safety
     const perKeyLimit = Math.floor((this.PROJECT_RPM_LIMIT / keys.length) * 0.9);
-    
+
     // Allow override via env var, but default to calculated value
     this.MAX_REQUESTS_PER_WINDOW = parseInt(
-      process.env.GEMINI_MAX_REQUESTS_PER_MINUTE || 
+      process.env.GEMINI_MAX_REQUESTS_PER_MINUTE ||
       perKeyLimit.toString()
     );
 
@@ -110,10 +110,10 @@ class GeminiKeyPool {
   private getRecentRequestCount(key: string, now: number): number {
     const stats = this.keyStats.get(key)!;
     const cutoffTime = now - this.RATE_LIMIT_WINDOW;
-    
+
     // Filter out timestamps older than 60 seconds
     stats.requestTimestamps = stats.requestTimestamps.filter(ts => ts > cutoffTime);
-    
+
     return stats.requestTimestamps.length;
   }
 
@@ -127,32 +127,32 @@ class GeminiKeyPool {
       const keyIndex = (this.currentIndex + i) % this.keys.length;
       const key = this.keys[keyIndex];
       const recentCount = this.getRecentRequestCount(key, now);
-      
+
       if (recentCount < this.MAX_REQUESTS_PER_WINDOW) {
         // Found an available key, update index for next round-robin
         this.currentIndex = (keyIndex + 1) % this.keys.length;
         return { key, requestCount: recentCount };
       }
     }
-    
+
     // All keys are at limit - calculate when the next key becomes available
     let earliestAvailableTime = Infinity;
     let earliestKey: string | null = null;
-    
+
     for (const key of this.keys) {
       const stats = this.keyStats.get(key)!;
       if (stats.requestTimestamps.length > 0) {
         // The oldest request timestamp + 60 seconds = when this key becomes available
         const oldestTimestamp = Math.min(...stats.requestTimestamps);
         const availableAt = oldestTimestamp + this.RATE_LIMIT_WINDOW;
-        
+
         if (availableAt < earliestAvailableTime) {
           earliestAvailableTime = availableAt;
           earliestKey = key;
         }
       }
     }
-    
+
     return { key: null, nextAvailableTime: earliestAvailableTime };
   }
 
@@ -171,33 +171,33 @@ class GeminiKeyPool {
    */
   async getKeyWithWait(): Promise<string> {
     let waitLogged = false;
-    
+
     while (true) {
       const now = Date.now();
       const result = this.findAvailableKey(now);
-      
+
       if (result.key) {
         // Found an available key
         this.recordRequest(result.key, now);
-        
+
         const stats = this.keyStats.get(result.key)!;
         logger.debug(`🔑 Selected API key ${this.maskKey(result.key)} (${stats.requestTimestamps.length}/${this.MAX_REQUESTS_PER_WINDOW} requests in last 60s, rotating to index ${this.currentIndex} for next call)`);
-        
+
         return result.key;
       }
-      
+
       // All keys are at limit - calculate wait time
       const waitUntil = result.nextAvailableTime!;
       const waitTime = Math.max(0, waitUntil - now);
-      
+
       if (!waitLogged) {
         logger.warn(`⏳ All ${this.keys.length} API keys at per-key rate limit (${this.MAX_REQUESTS_PER_WINDOW} RPM/key, ${this.PROJECT_RPM_LIMIT} RPM project limit). Waiting ${Math.ceil(waitTime / 1000)}s for next available key...`);
         waitLogged = true;
       }
-      
+
       // Wait for the oldest request to expire (plus small buffer)
       await new Promise(resolve => setTimeout(resolve, waitTime + 100));
-      
+
       // Loop will check again after waiting
     }
   }
@@ -209,16 +209,16 @@ class GeminiKeyPool {
   getNextKey(): string {
     const now = Date.now();
     const result = this.findAvailableKey(now);
-    
+
     if (result.key) {
       this.recordRequest(result.key, now);
-      
+
       const stats = this.keyStats.get(result.key)!;
       logger.debug(`🔑 Selected API key ${this.maskKey(result.key)} (${stats.requestTimestamps.length}/${this.MAX_REQUESTS_PER_WINDOW} requests in last 60s, rotating to index ${this.currentIndex} for next call)`);
-      
+
       return result.key;
     }
-    
+
     // All keys are at limit - throw error (legacy behavior)
     const waitTime = Math.max(0, result.nextAvailableTime! - now);
     throw new Error(`All ${this.keys.length} Gemini API keys are at rate limit. Please wait ${Math.ceil(waitTime / 1000)} seconds or use getKeyWithWait() instead.`);
@@ -237,7 +237,7 @@ class GeminiKeyPool {
       // Find key with fewest recent requests
       for (const key of this.keys) {
         const recentCount = this.getRecentRequestCount(key, now);
-        
+
         if (recentCount < lowestCount) {
           lowestCount = recentCount;
           bestKey = key;
@@ -247,17 +247,17 @@ class GeminiKeyPool {
       // Check if the best key is available
       if (lowestCount < this.MAX_REQUESTS_PER_WINDOW) {
         this.recordRequest(bestKey, now);
-        
+
         const stats = this.keyStats.get(bestKey)!;
         logger.debug(`🔑 Selected least-used API key ${this.maskKey(bestKey)} (${stats.requestTimestamps.length}/${this.MAX_REQUESTS_PER_WINDOW} requests in last 60s)`);
-        
+
         return bestKey;
       }
 
       // All keys at limit - wait for the oldest request to expire
       const result = this.findAvailableKey(now);
       const waitTime = Math.max(0, result.nextAvailableTime! - now);
-      
+
       logger.warn(`⏳ All keys at limit. Waiting ${Math.ceil(waitTime / 1000)}s for least-used key...`);
       await new Promise(resolve => setTimeout(resolve, waitTime + 100));
     }
@@ -268,15 +268,15 @@ class GeminiKeyPool {
    */
   getStats(): Array<{ key: string; requestCount: number; lastUsed: Date; oldestRequest?: Date }> {
     const now = Date.now();
-    
+
     return Array.from(this.keyStats.values()).map(stats => {
       // Clean up old timestamps
       this.getRecentRequestCount(stats.key, now);
-      
-      const oldestTimestamp = stats.requestTimestamps.length > 0 
+
+      const oldestTimestamp = stats.requestTimestamps.length > 0
         ? Math.min(...stats.requestTimestamps)
         : null;
-      
+
       return {
         key: this.maskKey(stats.key),
         requestCount: stats.requestTimestamps.length,
@@ -291,17 +291,17 @@ class GeminiKeyPool {
    */
   getDetailedStats(): Array<{ key: string; requestCount: number; availableIn: number; isAvailable: boolean }> {
     const now = Date.now();
-    
+
     return Array.from(this.keyStats.values()).map(stats => {
       const recentCount = this.getRecentRequestCount(stats.key, now);
       const isAvailable = recentCount < this.MAX_REQUESTS_PER_WINDOW;
-      
+
       let availableIn = 0;
       if (!isAvailable && stats.requestTimestamps.length > 0) {
         const oldestTimestamp = Math.min(...stats.requestTimestamps);
         availableIn = Math.max(0, (oldestTimestamp + this.RATE_LIMIT_WINDOW) - now);
       }
-      
+
       return {
         key: this.maskKey(stats.key),
         requestCount: recentCount,
@@ -353,84 +353,133 @@ class GeminiKeyPool {
   }
 }
 
-// Singleton instances for primary and backup clusters
+// Registry of key pools by name
+const poolRegistry = new Map<string, GeminiKeyPool>();
+
+// Legacy singletons (mapped to 'default' and 'backup')
 let primaryKeyPoolInstance: GeminiKeyPool | null = null;
 let backupKeyPoolInstance: GeminiKeyPool | null = null;
 let currentCluster: 'primary' | 'backup' = 'primary';
 
 /**
- * Initialize the Gemini key pool from environment variable
- * Parses comma-separated keys from GEMINI_API_KEY (primary cluster)
- * Optionally supports GEMINI_API_KEY_BACKUP (secondary cluster) for failover
+ * Initialize all defined key pools from environment variables
  */
-export function initializeKeyPool(): GeminiKeyPool {
-  if (primaryKeyPoolInstance) {
-    return primaryKeyPoolInstance;
+export function initializeKeyPools(): void {
+  // 1. Initialize Default Pool (GEMINI_API_KEY)
+  const defaultKeys = parseKeysFromEnv('GEMINI_API_KEY');
+  if (defaultKeys.length > 0) {
+    const pool = new GeminiKeyPool(defaultKeys);
+    poolRegistry.set('default', pool);
+    primaryKeyPoolInstance = pool; // For backward compatibility
+    logger.info(`✅ Default Gemini pool initialized with ${defaultKeys.length} keys`);
   }
 
-  const primaryKeysString = process.env.GEMINI_API_KEY || '';
-  
-  if (!primaryKeysString) {
-    throw new Error('GEMINI_API_KEY is required but not set in environment variables');
+  // 2. Initialize Backup Pool (GEMINI_API_KEY_BACKUP)
+  const backupKeys = parseKeysFromEnv('GEMINI_API_KEY_BACKUP');
+  if (backupKeys.length > 0) {
+    const pool = new GeminiKeyPool(backupKeys);
+    poolRegistry.set('backup', pool);
+    backupKeyPoolInstance = pool; // For backward compatibility
+    logger.info(`✅ Backup Gemini pool initialized with ${backupKeys.length} keys`);
   }
 
-  // Parse comma-separated keys and trim whitespace
-  const primaryKeys = primaryKeysString
-    .split(',')
-    .map(key => key.trim())
-    .filter(key => key.length > 0);
+  // 3. Initialize Slave Pools (SLAVE_API_POOL_1 to 5)
+  for (let i = 1; i <= 2; i++) {
+    const poolName = `slave_pool_${i}`;
+    const envVar = `SLAVE_API_POOL_${i}`;
+    const keys = parseKeysFromEnv(envVar);
 
-  if (primaryKeys.length === 0) {
-    throw new Error('No valid Gemini API keys found in GEMINI_API_KEY');
-  }
-
-  primaryKeyPoolInstance = new GeminiKeyPool(primaryKeys);
-  
-  const keyPool = primaryKeyPoolInstance!;
-  const rateLimitConfig = keyPool.getRateLimitConfig();
-  
-  if (primaryKeys.length > 1) {
-    logger.info(`✅ Gemini primary cluster initialized: ${primaryKeys.length} keys with intelligent rate limit management`);
-    logger.info(`📊 Project-level limit: ${rateLimitConfig.projectLimit} RPM (shared across all keys)`);
-    logger.info(`📊 Per-key limit: ${rateLimitConfig.perKeyLimit} RPM (${rateLimitConfig.projectLimit} ÷ ${primaryKeys.length} keys)`);
-    logger.info(`⏱️ Sliding window: Each key enforces ${rateLimitConfig.perKeyLimit} req/60s with automatic queuing`);
-  } else {
-    logger.info(`ℹ️ Single Gemini API key configured in primary cluster with rate limit enforcement`);
-    logger.info(`📊 Project-level limit: ${rateLimitConfig.projectLimit} RPM, Per-key limit: ${rateLimitConfig.perKeyLimit} RPM`);
-  }
-
-  // Initialize backup cluster if available
-  const backupKeysString = process.env.GEMINI_API_KEY_BACKUP || '';
-  if (backupKeysString) {
-    const backupKeys = backupKeysString
-      .split(',')
-      .map(key => key.trim())
-      .filter(key => key.length > 0);
-    
-    if (backupKeys.length > 0) {
-      backupKeyPoolInstance = new GeminiKeyPool(backupKeys);
-      logger.info(`✅ Gemini backup cluster initialized: ${backupKeys.length} keys available for failover`);
+    if (keys.length > 0) {
+      poolRegistry.set(poolName, new GeminiKeyPool(keys));
+      logger.info(`✅ ${poolName} initialized with ${keys.length} keys from ${envVar}`);
     }
   }
 
-  return primaryKeyPoolInstance;
+  // 4. Initialize Master Pool (MASTER_API_KEY_POOL)
+  const masterKeys = parseKeysFromEnv('MASTER_API_KEY_POOL');
+  if (masterKeys.length > 0) {
+    poolRegistry.set('master_pool', new GeminiKeyPool(masterKeys));
+    logger.info(`✅ Master pool initialized with ${masterKeys.length} keys`);
+  } else if (defaultKeys.length > 0) {
+    // Fallback to default if no specific master pool
+    poolRegistry.set('master_pool', poolRegistry.get('default')!);
+    logger.info(`ℹ️ Master pool using default keys (no MASTER_API_KEY_POOL set)`);
+  }
 }
 
 /**
- * Get the key pool instance (initializes if needed)
- * Supports cluster failover - automatically switches to backup on 503 errors
+ * Helper to parse comma-separated keys from env var
  */
-export function getKeyPool(): GeminiKeyPool {
-  if (!primaryKeyPoolInstance) {
-    return initializeKeyPool();
+function parseKeysFromEnv(envVarName: string): string[] {
+  const keysString = process.env[envVarName] || '';
+  return keysString
+    .split(',')
+    .map(key => key.trim())
+    .filter(key => key.length > 0);
+}
+
+/**
+ * Initialize the Gemini key pool (Legacy Wrapper)
+ * Ensures pools are initialized
+ */
+export function initializeKeyPool(): GeminiKeyPool {
+  if (poolRegistry.size === 0) {
+    initializeKeyPools();
   }
-  
-  // Return current cluster (primary or backup)
-  if (currentCluster === 'backup' && backupKeyPoolInstance) {
+
+  const defaultPool = poolRegistry.get('default');
+  if (!defaultPool) {
+    // Try to re-initialize or throw
+    const keys = parseKeysFromEnv('GEMINI_API_KEY');
+    if (keys.length === 0) {
+      throw new Error('GEMINI_API_KEY is required but not set/valid in environment variables');
+    }
+    const pool = new GeminiKeyPool(keys);
+    poolRegistry.set('default', pool);
+    primaryKeyPoolInstance = pool;
+    return pool;
+  }
+  return defaultPool;
+}
+
+/**
+ * Get a specific key pool instance
+ * @param poolName Optional pool name (default: 'default')
+ */
+export function getKeyPool(poolName: string = 'default'): GeminiKeyPool {
+  // Ensure initialized
+  if (poolRegistry.size === 0) {
+    initializeKeyPools();
+  }
+
+  // Handle backup failover logic for 'default' request
+  if (poolName === 'default' && currentCluster === 'backup' && backupKeyPoolInstance) {
     return backupKeyPoolInstance;
   }
-  
-  return primaryKeyPoolInstance;
+
+  // Retrieve requested pool
+  const pool = poolRegistry.get(poolName);
+
+  if (!pool) {
+    // Fallback chain
+    if (poolName.startsWith('slave_pool_')) {
+      // If specific slave pool missing, fallback to default
+      logger.warn(`⚠️ Requested pool '${poolName}' not found, falling back to default`);
+      return getKeyPool('default');
+    }
+    if (poolName === 'master_pool') {
+      return getKeyPool('default');
+    }
+
+    // Last resort
+    const defaultPool = poolRegistry.get('default');
+    if (!defaultPool) {
+      throw new Error(`Key pool '${poolName}' not found and no default pool available`);
+    }
+    return defaultPool;
+  }
+
+  return pool;
 }
 
 /**
@@ -475,6 +524,7 @@ export function hasBackupCluster(): boolean {
  * Reset the key pool singleton (useful for testing)
  */
 export function resetKeyPool(): void {
+  poolRegistry.clear();
   primaryKeyPoolInstance = null;
   backupKeyPoolInstance = null;
   currentCluster = 'primary';

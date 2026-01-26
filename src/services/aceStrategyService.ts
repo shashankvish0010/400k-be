@@ -11,6 +11,7 @@ import logger from '../utils/logger';
 import { isExhaustiveQuery } from '../utils/querySpecUtils';
 import { enrichQuerySpecWithCharacteristics } from './helpers/querySpecHelpers';
 import { logExhaustiveFlagStatus, logQuerySpecCharacteristics } from './helpers/loggingHelpers';
+import { deduplicateQuestionsForACE } from '../utils/semanticDeduplication';
 
 // Lazy import to avoid circular dependencies
 let aiService: any = null;
@@ -28,10 +29,10 @@ export async function extractDirectQuestion(query: string): Promise<DirectQuesti
   try {
     const service = await getAIService();
     const prompt = getDirectQuestionExtractionPrompt(query);
-    
+
     const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
     const initialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '1000', 10);
-    
+
     const response = await callWithRetry<ChatResponse>(
       () => service.chat([
         { role: 'user', content: prompt }
@@ -90,16 +91,16 @@ export async function extractDirectQuestionAndSubQuestions(query: string): Promi
   confidence: number;
 }> {
   const featureName = 'combined_ace_extraction';
-  
+
   // Check circuit breaker
   if (isCircuitOpen(featureName)) {
     logger.warn('Circuit breaker open for combined ACE extraction, falling back to separate calls');
     throw new Error('Circuit breaker open');
   }
-  
+
   try {
     const service = await getAIService();
-    
+
     const prompt = `You are an intelligent query analyzer. Analyze the following query and extract:
 1. The direct question (core intent without references to previous results)
 2. Sub-questions that explore different aspects of the query for robust retrieval
@@ -126,7 +127,7 @@ Return ONLY valid JSON, no other text.`;
 
     const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
     const initialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '1000', 10);
-    
+
     const response = await callWithRetry<ChatResponse>(
       () => service.chat([
         { role: 'user', content: prompt }
@@ -150,20 +151,20 @@ Return ONLY valid JSON, no other text.`;
       const parsed = JSON.parse(jsonMatch[0]);
       // ✅ FIX: Limit to max 2 sub-questions to avoid OpenSearch "too_many_nested_clauses" error
       const limitedSubQuestions = (parsed.subQuestions || []).slice(0, 2);
-      
+
       logger.info('✅ Combined ACE extraction complete:', {
         directQuestion: parsed.directQuestion,
         subQuestionsCount: limitedSubQuestions.length,
         originalCount: parsed.subQuestions?.length || 0,
         confidence: parsed.confidence
       });
-      
+
       if (parsed.subQuestions?.length > 2) {
         logger.warn(`⚠️ Truncated ${parsed.subQuestions.length} sub-questions to 2 to avoid OpenSearch nested clause limit`);
       }
-      
+
       recordSuccess(featureName);
-      
+
       return {
         directQuestion: parsed.directQuestion || query,
         removedReferences: parsed.removedReferences || [],
@@ -173,7 +174,7 @@ Return ONLY valid JSON, no other text.`;
         confidence: parsed.confidence || 0.8
       };
     }
-    
+
     throw new Error('No JSON found in response');
   } catch (error) {
     recordFailure(featureName);
@@ -189,10 +190,10 @@ export async function generateSubQuestions(query: string, directQuestion: string
   try {
     const service = await getAIService();
     const prompt = getSubQuestionGenerationPrompt(query, directQuestion);
-    
+
     const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
     const initialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '1000', 10);
-    
+
     const response = await callWithRetry<ChatResponse>(
       () => service.chat([
         { role: 'user', content: prompt }
@@ -214,21 +215,21 @@ export async function generateSubQuestions(query: string, directQuestion: string
     const jsonMatch = response.text.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       const parsed = JSON.parse(jsonMatch[0]);
-      
+
       // ✅ FIX: Limit to max 2 sub-questions to avoid OpenSearch "too_many_nested_clauses" error
       const limitedSubQuestions = (parsed.subQuestions || []).slice(0, 2);
-      
+
       logger.info('✅ Sub-questions generated:', {
         count: limitedSubQuestions.length,
         originalCount: parsed.subQuestions?.length || 0,
         questionTypes: parsed.questionTypes?.slice(0, 2),
         reasoning: parsed.reasoning
       });
-      
+
       if (parsed.subQuestions?.length > 2) {
         logger.warn(`⚠️ Truncated ${parsed.subQuestions.length} sub-questions to 2 to avoid OpenSearch nested clause limit`);
       }
-      
+
       return {
         subQuestions: limitedSubQuestions,
         questionTypes: parsed.questionTypes?.slice(0, 2) || [],
@@ -264,7 +265,7 @@ const CACHE_TTL = 5 * 60 * 1000; // 5 minutes
 async function translateQueryIfNeeded(question: string): Promise<string> {
   // Check if multilingual translation is enabled
   const enableTranslation = process.env.ENABLE_ACE_QUERY_TRANSLATION === 'true';
-  
+
   if (!enableTranslation) {
     return question;
   }
@@ -274,7 +275,7 @@ async function translateQueryIfNeeded(question: string): Promise<string> {
     const cached = languageDetectionCache.get(question);
     const now = Date.now();
     let langResult;
-    
+
     if (cached && (now - cached.timestamp) < CACHE_TTL) {
       logger.debug('Using cached language detection:', {
         question: question.substring(0, 50),
@@ -282,24 +283,24 @@ async function translateQueryIfNeeded(question: string): Promise<string> {
       });
       langResult = cached;
     } else {
-    const service = await getAIService();
-    
+      const service = await getAIService();
+
       // Detect language with timeout and retry logic
       try {
         langResult = await Promise.race([
           detectLanguage(question),
-          new Promise<{ language: string; confidence: number }>((_, reject) => 
+          new Promise<{ language: string; confidence: number }>((_, reject) =>
             setTimeout(() => reject(new Error('Language detection timeout')), 5000)
           )
         ]);
-        
+
         // Cache the result
         languageDetectionCache.set(question, {
           language: langResult.language,
           confidence: langResult.confidence,
           timestamp: now
         });
-        
+
         // Clean old cache entries (keep only last 100)
         if (languageDetectionCache.size > 100) {
           const entries = Array.from(languageDetectionCache.entries());
@@ -319,9 +320,9 @@ async function translateQueryIfNeeded(question: string): Promise<string> {
         };
       }
     }
-    
+
     const isEnglish = langResult.language === 'en' || langResult.language === 'en-US';
-    
+
     if (!isEnglish) {
       logger.debug('Query is not in English, skipping translation:', {
         language: langResult.language
@@ -359,7 +360,7 @@ Only return the translated text, nothing else.`;
       process.env.OPENAI_TRANSLATION_MODEL ||
       process.env.OPENAI_MODEL ||
       'gpt-4o-mini';
-    
+
     const response = await service.chat([
       { role: 'system', content: systemPrompt },
       { role: 'user', content: question }
@@ -395,7 +396,7 @@ export async function aceRetrieve(
   options: AceRetrievalOptions
 ): Promise<AceRetrievalResult> {
   const startTime = Date.now();
-  
+
   logger.info('🔄 Starting ACE retrieval:', {
     query: query.substring(0, 100),
     directQuestion: directQuestion.substring(0, 100),
@@ -405,20 +406,41 @@ export async function aceRetrieve(
 
   // Translate direct question to Korean if needed
   const translatedDirectQuestion = await translateQueryIfNeeded(directQuestion);
-  
+
   // Translate sub-questions to Korean if needed
   const translatedSubQuestions = await Promise.all(
     subQuestions.map(q => translateQueryIfNeeded(q))
   );
 
-  // Combine all questions (use translated versions)
-  const allQuestions = [translatedDirectQuestion, ...translatedSubQuestions];
+  // ✅ FIX: Deduplicate questions AFTER translation to catch redundant searches
+  // This prevents the issue where 3 Korean-translated questions all retrieve the same chunks
+  const allQuestionsBeforeDedup = [translatedDirectQuestion, ...translatedSubQuestions];
+
+  logger.info('🔄 Deduplicating ACE questions before search:', {
+    beforeDedup: allQuestionsBeforeDedup.length,
+    isExhaustive: isExhaustiveQuery(options.querySpec)
+  });
+
+  const allQuestions = await deduplicateQuestionsForACE(
+    allQuestionsBeforeDedup,
+    isExhaustiveQuery(options.querySpec) || false
+  );
+
+  if (allQuestions.length < allQuestionsBeforeDedup.length) {
+    const savedCalls = allQuestionsBeforeDedup.length - allQuestions.length;
+    const savedSeconds = savedCalls * 2.5; // Estimate ~2.5s per OpenSearch call
+    logger.info(`✅ Semantic deduplication saved ${savedCalls} OpenSearch calls (~${savedSeconds.toFixed(1)}s)`, {
+      beforeDedup: allQuestionsBeforeDedup.length,
+      afterDedup: allQuestions.length
+    });
+  }
+
   const queriesUsed: string[] = [];
   const retrievalCounts: Record<string, number> = {};
 
   // Transform each question to extract entities and create QuerySpec for better filtering
   logger.info('🔄 Transforming ACE questions to extract entities...');
-  
+
   const transformedQuestions = await Promise.all(
     allQuestions.map(async (question, index) => {
       try {
@@ -445,12 +467,12 @@ export async function aceRetrieve(
   // ✅ CRITICAL: Get retrieval characteristics from original QuerySpec FIRST
   const originalCharacteristics = options.querySpec?.retrievalCharacteristics;
   const originalRequiresExhaustive = isExhaustiveQuery(options.querySpec);
-  
+
   // ✅ Use logging helper for consistent format
   logQuerySpecCharacteristics(options.querySpec, {
     context: 'ACE original QuerySpec'
   });
-  
+
   // ✅ CRITICAL: Merge original QuerySpec characteristics into each transformed QuerySpec
   // Use helper function instead of inline logic
   const enrichedQuestions = transformedQuestions.map(({ question, querySpec }, index) => {
@@ -462,7 +484,7 @@ export async function aceRetrieve(
       });
       return { question, querySpec: undefined };
     }
-    
+
     // QuerySpec exists - enrich it if we have original characteristics
     if (originalCharacteristics) {
       // ✅ Use helper function for characteristic merging
@@ -486,7 +508,7 @@ export async function aceRetrieve(
   // Use the first enriched QuerySpec or fallback to original
   const characteristics = enrichedQuestions[0]?.querySpec?.retrievalCharacteristics || originalCharacteristics;
   const requiresExhaustive = isExhaustiveQuery(enrichedQuestions[0]?.querySpec) || originalRequiresExhaustive;
-  
+
   // ✅ Use logging helper for exhaustive flag status
   logExhaustiveFlagStatus(
     enrichedQuestions[0]?.querySpec || options.querySpec,
@@ -501,25 +523,25 @@ export async function aceRetrieve(
       }
     }
   );
-  
+
   // ✅ Validate that all enriched questions have characteristics
   const questionsWithCharacteristics = enrichedQuestions.filter(eq => eq.querySpec?.retrievalCharacteristics).length;
   logger.info('✅ QuerySpec characteristics validation:', {
     totalQuestions: enrichedQuestions.length,
     questionsWithCharacteristics,
     questionsWithoutCharacteristics: enrichedQuestions.length - questionsWithCharacteristics,
-    allHaveExhaustiveFlag: enrichedQuestions.every(eq => 
+    allHaveExhaustiveFlag: enrichedQuestions.every(eq =>
       isExhaustiveQuery(eq.querySpec) === requiresExhaustive
     )
   });
-  
+
   // ✅ For exhaustive queries, fetch significantly more chunks (at least 2000)
   // For non-exhaustive, use provided maxRetrievalSize or default to 200 (increased from 100)
   const maxRetrievalSize = requiresExhaustive
     ? Math.max(characteristics?.maxRetrievalSize || 2000, 2000)  // At least 2000 for exhaustive
     : (characteristics?.maxRetrievalSize || options.maxResults || 200);  // Default 200 for normal queries (increased from 100)
   const disableExpansion = characteristics?.disableQueryExpansion === true;
-  
+
   // ✅ Log size calculation reasoning
   logger.info('📊 ACE size calculation:', {
     requiresExhaustive,
@@ -530,7 +552,7 @@ export async function aceRetrieve(
     optionsMaxResults: options.maxResults,
     characteristicsMaxRetrievalSize: characteristics?.maxRetrievalSize
   });
-  
+
   // If expansion is disabled, skip ACE rewriting for exact codes
   // But still use ACE for the main query structure
   const shouldUseACE = !disableExpansion || !characteristics?.hasExactCodes || characteristics.hasExactCodes.length === 0;
@@ -538,7 +560,7 @@ export async function aceRetrieve(
   // ✅ CRITICAL: ALWAYS use the original `query` parameter (English) for search, NOT querySpec.query_text
   // The querySpec.query_text may have been translated to Korean, but we need English for OpenSearch
   // The `query` parameter is the original user query in English, which is what we need for search
-  
+
   // ✅ SAFETY CHECK: Ensure query parameter is not empty
   if (!query || query.trim().length === 0) {
     logger.error('❌ CRITICAL: query parameter is empty in ACE retrieval!', {
@@ -548,9 +570,9 @@ export async function aceRetrieve(
     });
     throw new Error('Query parameter is required for ACE retrieval');
   }
-  
+
   const originalQuery = query; // ✅ ALWAYS use the original query parameter (English)
-  
+
   logger.info('🔍 ACE retrieval query selection:', {
     providedQuery: query.substring(0, 100),
     querySpecQueryText: options.querySpec?.query_text?.substring(0, 100) || 'MISSING',
@@ -567,7 +589,7 @@ export async function aceRetrieve(
       // The translated question is only for entity extraction, but search MUST use original English
       // querySpec.query_text may be Korean, so we ignore it and use the original `query` parameter
       const searchQuery = originalQuery; // ✅ ALWAYS use original English query, never querySpec.query_text
-      
+
       logger.info('🔍 ACE search query selection:', {
         translatedQuestion: question, // FULL text, not truncated
         querySpecQueryText: querySpec?.query_text || 'MISSING', // FULL text
@@ -577,17 +599,17 @@ export async function aceRetrieve(
         isKorean: /[\uAC00-\uD7A3]/.test(searchQuery), // Detect if Korean
         queryLength: searchQuery.length
       });
-      
+
       // Generate embedding for original English query (not translated Korean question)
       const embeddingResult = await embed(searchQuery);
-      const queryVector = Array.isArray(embeddingResult) 
-        ? embeddingResult[0].vector 
+      const queryVector = Array.isArray(embeddingResult)
+        ? embeddingResult[0].vector
         : embeddingResult.vector;
 
       // ✅ QuerySpec already has merged characteristics from enrichment step above
       // Just use it directly, or fallback to original if missing
       let mergedQuerySpec = querySpec || options.querySpec;
-      
+
       // ✅ Validate that exhaustive flag is preserved - use helper if needed
       if (originalRequiresExhaustive && mergedQuerySpec && !isExhaustiveQuery(mergedQuerySpec)) {
         logger.warn('⚠️ Exhaustive flag lost in QuerySpec merge, forcing it:', {
@@ -614,7 +636,7 @@ export async function aceRetrieve(
         requiresExhaustive,
         searchFunction: requiresExhaustive ? 'exhaustive' : 'hybrid'
       });
-      
+
       const searchResults = await searchFunction(
         queryVector,
         searchQuery, // Use original English query, not translated question
@@ -650,7 +672,7 @@ export async function aceRetrieve(
 
   // Wait for all retrievals to complete
   const allResults = await Promise.all(retrievalPromises);
-  
+
   // Flatten and combine all results
   const combinedChunks: SearchResult[] = [];
   for (const results of allResults) {
@@ -668,18 +690,18 @@ export async function aceRetrieve(
 
   // Use the requiresExhaustive already declared above (line 323)
   // Calculate maxResults based on exhaustive flag
-  const maxResults = requiresExhaustive 
+  const maxResults = requiresExhaustive
     ? (characteristics?.maxRetrievalSize || 5000)  // High limit for exhaustive
     : (options.maxResults || 100);  // Increased default from 50 to 100
 
   const uniqueChunks = Array.from(chunkMap.values())
     .sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-  
+
   // Only slice if not exhaustive retrieval
-  const finalChunks = requiresExhaustive 
+  const finalChunks = requiresExhaustive
     ? uniqueChunks  // Keep all chunks for exhaustive retrieval
     : uniqueChunks.slice(0, maxResults);
-  
+
   if (requiresExhaustive) {
     logger.info('✅ Exhaustive retrieval enabled for ACE - keeping all chunks:', {
       totalChunks: finalChunks.length,
@@ -691,7 +713,7 @@ export async function aceRetrieve(
   const docMap = new Map<string, { doc_id: string; doc_name: string; chunk_count: number; best_score: number }>();
   for (const chunk of uniqueChunks) {
     if (!chunk.doc_id) continue;
-    
+
     const existing = docMap.get(chunk.doc_id);
     if (!existing) {
       docMap.set(chunk.doc_id, {

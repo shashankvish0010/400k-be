@@ -54,7 +54,7 @@ export function buildArgumentEvidencePrompt(
   // Extract the legal position/argument from query
   const argumentMatch = query.match(/argument|evidence.*support|position|contention|defend|prove/i);
   const isDefenseArgument = /defend|defense|refute|counter/i.test(query);
-  
+
   return `${LEGAL_ARGUMENT_SYSTEM_PROMPT}
 
 LEGAL POSITION TO ANALYZE: ${query}
@@ -409,22 +409,24 @@ For EACH relevant fact you find:
 5. CRITICAL: Also report any CONTRARY evidence (facts that hurt the argument)
 
 Use this format:
-**FACT:** [Clear statement]
-**SOURCE:** (Doc: [name], Date: [YYYY-MM-DD], Page: [X])
-**RELEVANCE:** [Why this matters - which element it proves]
-**STRENGTH:** [Direct/Circumstantial/Weak]
-**QUOTE:** "[Exact text from document]"
+FACT: [Clear statement]
+SOURCE: (Doc: [name], Date: [YYYY-MM-DD], Page: [X])
+RELEVANCE: [Why this matters - which element it proves]
+STRENGTH: [Direct/Circumstantial/Weak]
+QUOTE: "[Exact text from document]"
 
 If you find contrary evidence:
-**CONTRARY FACT:** [Statement]
-**SOURCE:** (Doc: [name], Date, Page)
-**IMPACT:** [How this hurts our argument]
+CONTRARY FACT: [Statement]
+SOURCE: (Doc: [name], Date, Page)
+IMPACT: [How this hurts our argument]
 
 BE HONEST:
 - Don't overstate weak evidence
 - Report contrary evidence even if it hurts
 - If a fact is ambiguous, say so
 - If you're making an inference, label it as such
+
+**CLEAN OUTPUT**: Avoid unnecessary markdown symbols like bolding (**). The response should be clean and professional.
 
 Remember: An attorney will use your findings in court. Accuracy > Optimism.`;
 

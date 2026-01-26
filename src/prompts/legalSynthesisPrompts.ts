@@ -57,7 +57,7 @@ export function buildCaseOverviewPrompt(
   const needsDefenses = /defense|respond|answer|opposition/i.test(query);
   const needsProcedural = /procedural|status|posture|stage/i.test(query);
   const needsRelief = /relief|remedy|damages|seek/i.test(query);
-  
+
   return `${LEGAL_SYNTHESIS_SYSTEM_PROMPT}
 
 USER REQUEST: ${query}
@@ -142,9 +142,10 @@ ${needsRisks ? `
    In 2-3 sentences, provide a neutral summary of where the case stands.
 
 Format Requirements:
-- Use **bold** for section headers and claim names
-- Use bullet points for lists
+- Use clear section headers and bullet points
 - Citation format: (Doc: [filename], Page: [X]) or (Doc: [filename], Date: [YYYY-MM-DD])
+- **CLEAN OUTPUT**: Avoid unnecessary markdown symbols like bolding (** ) or excessive italics. The response should be clean, professional, and easy to read.
+- **SOURCE BACKING**: Every finding MUST be backed by a specific document citation.
 - If information is NOT in documents, state: "*Not addressed in available documents*"
 
 CRITICAL REMINDERS:
@@ -197,7 +198,9 @@ Required Structure:
    - [What strategic issues emerge from the documents?]
    - [Settlement considerations mentioned in docs?]
 
-Format: Use bullet points, bold headers, and citations.
+Format: Use bullet points, clear headers, and citations.
+
+**CLEAN OUTPUT**: Avoid unnecessary markdown symbols like bolding (**). The response should be clean and professional.
 
 REMINDER: Base analysis ONLY on documents provided. Do not speculate about facts not in evidence.`;
 }
@@ -223,17 +226,17 @@ Extract and analyze all causes of action asserted in this matter.
 
 Required Format for EACH cause of action:
 
-**Cause of Action #[X]: [Name of Claim]**
+Cause of Action #[X]: [Name of Claim]
 
-- **Legal Basis:** [Statute, regulation, common law]
-- **Elements Required:** [List elements that must be proven]
-- **Factual Allegations:**
+- Legal Basis: [Statute, regulation, common law]
+- Elements Required: [List elements that must be proven]
+- Factual Allegations:
   - [Key fact 1 supporting this claim]
   - [Key fact 2 supporting this claim]
   - [Key fact 3 supporting this claim]
-- **Relief Sought:** [What plaintiff wants for this specific claim]
-- **Defendant's Response:** [If mentioned in docs - admitted, denied, affirmative defenses]
-- **Document Source:** (Doc: [filename], Filed: [date])
+- Relief Sought: [What plaintiff wants for this specific claim]
+- Defendant's Response: [If mentioned in docs - admitted, denied, affirmative defenses]
+- Document Source: (Doc: [filename], Filed: [date])
 
 ---
 

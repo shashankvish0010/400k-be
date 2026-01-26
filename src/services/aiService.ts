@@ -10,7 +10,7 @@ import { getEmbeddingModel } from '../utils/modelUtils';
 import { searchChunksByVector, searchChunksByText, searchChunksHybrid } from './searchService';
 import { prepareRagContext } from './ragContextPreparationService';
 import { trackRAGMetrics } from './monitoringService';
-import { processWithMasterSlave } from './masterSlaveRagService';
+import { processWithMasterSlave, processWithHybridMasterSlave } from './masterSlaveRagService';
 import { getDocumentChunks } from './searchService';
 import { generateSourceS3Url } from '../utils/sourceUtils';
 import { isStructuredExtractionNeeded } from './structuredExtractionService';
@@ -241,7 +241,7 @@ async function anthropicChatStream(messages: ChatMessage[], options?: ChatReques
     throw new Error(`Anthropic stream failed: ${res.status} ${errorText}`);
   }
   const reader = res.body.getReader();
-  const nodeStream = new Readable({ read() {} });
+  const nodeStream = new Readable({ read() { } });
   (async () => {
     try {
       let done = false;
@@ -291,10 +291,10 @@ function createAnthropicAdapter(): AIProviderAdapter {
 // RAG helpers
 export interface RagContext {
   systemPrompt?: string;
-  retrievedContexts?: Array<{ 
-    id: string; 
-    text: string; 
-    score?: number; 
+  retrievedContexts?: Array<{
+    id: string;
+    text: string;
+    score?: number;
     metadata?: Record<string, any>;
     // Enhanced metadata for better context
     s3_url?: string;
@@ -410,7 +410,7 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
   // Hybrid model routing: Force OpenAI for Layer 1-2 operations (structured tasks)
   const operation = options?.operation || options?.metadata?.operation as string | undefined;
   const forceOpenAI = shouldForceOpenAI(operation);
-  
+
   // Get model based on operation type
   let finalModel = options?.model;
   if (forceOpenAI) {
@@ -424,21 +424,21 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
     // Default model selection (respects AI_TYPE)
     finalModel = getDefaultModel();
   }
-  
+
   const adapterToUse = getAdapterForModel(finalModel);
   const finalOptions = { ...options, model: finalModel };
-  
+
   // Budget enforcement: Check if call would exceed budget before making it
   if (options?.budgetTracker) {
     const estimatedInputTokens = estimateTokensInMessages(messages);
     const estimatedOutputTokens = estimateOutputTokens(finalOptions.maxTokens);
-    
+
     const budgetCheck = options.budgetTracker.canMakeCall(
       estimatedInputTokens,
       estimatedOutputTokens,
       finalOptions.model || 'gpt-5.1'
     );
-    
+
     if (!budgetCheck.allowed) {
       logger.warn('🚫 LLM call blocked by budget:', {
         reason: budgetCheck.reason,
@@ -447,25 +447,25 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
       });
       throw new Error(`Budget exceeded: ${budgetCheck.reason}`);
     }
-    
+
     logger.debug('✅ Budget check passed:', {
       estimatedCost: budgetCheck.estimatedCost,
       estimatedInputTokens,
       estimatedOutputTokens
     });
   }
-  
+
   // Hybrid routing: Retry OpenAI 2-3 times, then fallback to Gemini for Layer 1-2 operations
   if (forceOpenAI) {
     try {
       const maxRetries = HYBRID_MODEL_CONFIG.OPENAI_RETRY_COUNT || 3;
-      
+
       const response = await retryOpenAICallWithBackoff(
         () => adapterToUse.chat(messages, finalOptions),
         maxRetries,
         1000
       );
-      
+
       // Record actual usage in budget tracker
       if (options?.budgetTracker && response.usage) {
         const actualCost = calculateCostEstimateDetailed(
@@ -473,14 +473,14 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
           response.usage.outputTokens || 0,
           response.model
         );
-        
+
         options.budgetTracker.recordCall(
           response.usage.inputTokens || 0,
           response.usage.outputTokens || 0,
           actualCost
         );
       }
-      
+
       logger.info('✅ OpenAI Layer 1-2 operation successful:', {
         operation,
         responseLength: response.text.length,
@@ -492,12 +492,12 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
         operation,
         error: error instanceof Error ? error.message : String(error)
       });
-      
+
       // Fallback to Gemini for Layer 1-2 operations if OpenAI fails
       const geminiModel = process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
       const geminiClient = getAiClient('gemini');
       const fallbackOptions = { ...finalOptions, model: geminiModel };
-      
+
       try {
         const fallbackResponse = await geminiClient.chat(messages, fallbackOptions);
         logger.info('✅ Gemini fallback successful for Layer 1-2 operation:', {
@@ -515,11 +515,11 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
       }
     }
   }
-  
+
   // Standard flow for non-Layer 1-2 operations (or when forceOpenAI is false)
   try {
     const response = await adapterToUse.chat(messages, finalOptions);
-    
+
     // Record actual usage in budget tracker
     if (options?.budgetTracker && response.usage) {
       const actualCost = calculateCostEstimateDetailed(
@@ -527,7 +527,7 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
         response.usage.outputTokens || 0,
         response.model
       );
-      
+
       options.budgetTracker.recordCall(
         response.usage.inputTokens || 0,
         response.usage.outputTokens || 0,
@@ -543,21 +543,21 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
     return response;
   } catch (error: any) {
     logger.error('❌ Adapter.chat failed:', error);
-    
+
     // Check if it's a Gemini quota/rate limit error and fallback to GPT
     const errorMessage = error?.message || String(error);
-    const isGeminiQuotaError = errorMessage.includes('429') || 
-                               errorMessage.includes('quota') || 
-                               errorMessage.includes('rate limit') ||
-                               errorMessage.includes('Too Many Requests');
-    
+    const isGeminiQuotaError = errorMessage.includes('429') ||
+      errorMessage.includes('quota') ||
+      errorMessage.includes('rate limit') ||
+      errorMessage.includes('Too Many Requests');
+
     const currentClientType = getCurrentClientType();
     if (isGeminiQuotaError && currentClientType === 'gemini') {
       logger.warn('⚠️ Gemini quota exceeded, falling back to GPT');
       const gptClient = getAiClient('gpt');
       return await gptClient.chat(messages, options);
     }
-    
+
     throw error;
   }
 }
@@ -572,18 +572,18 @@ export async function chatStream(messages: ChatMessage[], options?: ChatRequestO
     return await adapterToUse.chatStream(messages, { ...options, model: finalModel });
   } catch (error: any) {
     const errorMessage = error?.message || String(error);
-    const isGeminiQuotaError = errorMessage.includes('429') || 
-                               errorMessage.includes('quota') || 
-                               errorMessage.includes('rate limit') ||
-                               errorMessage.includes('Too Many Requests');
-    
+    const isGeminiQuotaError = errorMessage.includes('429') ||
+      errorMessage.includes('quota') ||
+      errorMessage.includes('rate limit') ||
+      errorMessage.includes('Too Many Requests');
+
     const currentClientType = getCurrentClientType();
     if (isGeminiQuotaError && currentClientType === 'gemini') {
       logger.warn('⚠️ Gemini quota exceeded, falling back to GPT for streaming');
       const gptClient = getAiClient('gpt');
       return await gptClient.chatStream(messages, options);
     }
-    
+
     throw error;
   }
 }
@@ -592,138 +592,138 @@ export async function chatStream(messages: ChatMessage[], options?: ChatRequestO
  * Generate embeddings
  */
 export async function embed(input: string | string[], options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]> {
-    const inputs = Array.isArray(input) ? input : [input];
-    logger.info('🧠 AI Service embed called:', {
-      inputCount: inputs.length,
-      inputLengths: inputs.map(i => i.length),
-      totalCharacters: inputs.reduce((sum, i) => sum + i.length, 0),
-      options,
-      note: 'Always using GPT for embeddings regardless of AI_TYPE'
+  const inputs = Array.isArray(input) ? input : [input];
+  logger.info('🧠 AI Service embed called:', {
+    inputCount: inputs.length,
+    inputLengths: inputs.map(i => i.length),
+    totalCharacters: inputs.reduce((sum, i) => sum + i.length, 0),
+    options,
+    note: 'Always using GPT for embeddings regardless of AI_TYPE'
+  });
+
+  try {
+    // Always use GPT for embeddings, regardless of AI_TYPE
+    // Use OPENAI_EMBEDDING_MODEL env var if not specified in options
+    const embeddingModel = options?.model || getEmbeddingModel();
+    const gptClient = getAiClient('gpt');
+    const result = await gptClient.embed(input, { ...options, model: embeddingModel });
+    const results = Array.isArray(result) ? result : [result];
+
+    logger.info('✅ AI Service embed successful:', {
+      resultCount: results.length,
+      vectorDimensions: results[0]?.dimensions || results[0]?.vector?.length || 0,
+      model: results[0]?.model,
+      allVectorsValid: results.every(r => Array.isArray(r.vector) && r.vector.length > 0),
+      clientUsed: 'gpt'
     });
-    
-    try {
-      // Always use GPT for embeddings, regardless of AI_TYPE
-      // Use OPENAI_EMBEDDING_MODEL env var if not specified in options
-      const embeddingModel = options?.model || getEmbeddingModel();
-      const gptClient = getAiClient('gpt');
-      const result = await gptClient.embed(input, { ...options, model: embeddingModel });
-      const results = Array.isArray(result) ? result : [result];
-      
-      logger.info('✅ AI Service embed successful:', {
-        resultCount: results.length,
-        vectorDimensions: results[0]?.dimensions || results[0]?.vector?.length || 0,
-        model: results[0]?.model,
-        allVectorsValid: results.every(r => Array.isArray(r.vector) && r.vector.length > 0),
-        clientUsed: 'gpt'
-      });
-      
-      return result;
-    } catch (error) {
-      logger.error('❌ AI Service embed failed:', {
-        error,
-        inputCount: inputs.length,
-        inputLengths: inputs.map(i => i.length)
-      });
-      throw error;
-    }
+
+    return result;
+  } catch (error) {
+    logger.error('❌ AI Service embed failed:', {
+      error,
+      inputCount: inputs.length,
+      inputLengths: inputs.map(i => i.length)
+    });
+    throw error;
   }
+}
 
 /**
  * Chat with RAG context
  */
 export async function chatWithRag(
-    userInput: string, 
-    rag: RagContext, 
-    options?: ChatRequestOptions,
-    conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
-    querySpec?: import('../types/queryTransformation').QuerySpec
-  ): Promise<ChatResponse> {
-    logger.info('🔧 Building RAG messages...');
-    const messages = buildRagMessages(userInput, rag, conversationHistory, querySpec);
-    logger.info('📋 RAG messages built:', {
-      messageCount: messages.length,
-      systemPrompt: messages[0]?.content?.substring(0, 200) + '...',
-      lastMessageLength: messages[messages.length - 1]?.content?.length || 0,
-      hasContext: rag.retrievedContexts && rag.retrievedContexts.length > 0,
-      hasHistory: conversationHistory && conversationHistory.length > 0,
-      historyLength: conversationHistory?.length || 0
+  userInput: string,
+  rag: RagContext,
+  options?: ChatRequestOptions,
+  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
+  querySpec?: import('../types/queryTransformation').QuerySpec
+): Promise<ChatResponse> {
+  logger.info('🔧 Building RAG messages...');
+  const messages = buildRagMessages(userInput, rag, conversationHistory, querySpec);
+  logger.info('📋 RAG messages built:', {
+    messageCount: messages.length,
+    systemPrompt: messages[0]?.content?.substring(0, 200) + '...',
+    lastMessageLength: messages[messages.length - 1]?.content?.length || 0,
+    hasContext: rag.retrievedContexts && rag.retrievedContexts.length > 0,
+    hasHistory: conversationHistory && conversationHistory.length > 0,
+    historyLength: conversationHistory?.length || 0
+  });
+
+  // ✅ LAYER 3: Force Gemini for all RAG response generation (when hybrid mode enabled)
+  let finalOptions = { ...options };
+  if (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE) {
+    // Override model to Gemini for Layer 3
+    finalOptions = {
+      ...options,
+      model: process.env.GEMINI_MODEL || 'gemini-3-flash-preview'
+    };
+    logger.info('✅ Using Gemini for Layer 3 (RAG response generation):', {
+      model: finalOptions.model,
+      chunkCount: rag.retrievedContexts?.length || 0
     });
-    
-    // ✅ LAYER 3: Force Gemini for all RAG response generation (when hybrid mode enabled)
-    let finalOptions = { ...options };
-    if (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE) {
-      // Override model to Gemini for Layer 3
-      finalOptions = {
-        ...options,
-        model: process.env.GEMINI_MODEL || 'gemini-3-flash-preview'
-      };
-      logger.info('✅ Using Gemini for Layer 3 (RAG response generation):', {
-        model: finalOptions.model,
-        chunkCount: rag.retrievedContexts?.length || 0
-      });
-    }
-    
-    logger.info('🚀 Calling LLM adapter...');
-    const response = await chat(messages, finalOptions);
-    logger.info('✅ LLM adapter response received');
-    return response;
   }
+
+  logger.info('🚀 Calling LLM adapter...');
+  const response = await chat(messages, finalOptions);
+  logger.info('✅ LLM adapter response received');
+  return response;
+}
 
 /**
  * RAG with function calling support
  */
 export async function chatWithRagAndFunctions(
-    userInput: string, 
-    rag: RagContext, 
-    options?: ChatRequestOptions & { functions?: any[]; functionCall?: string },
-    conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
-    noRelevantDocsFunction?: any,
-    querySpec?: import('../types/queryTransformation').QuerySpec
-  ): Promise<ChatResponse & { functionCalled?: { name: string; arguments: any } }> {
-    logger.info('🔧 Building RAG messages with function calling...');
-    const messages = buildRagMessages(userInput, rag, conversationHistory, querySpec);
-    
-    // Add function definitions to the request
-    const requestOptions: any = { ...options };
-    if (options?.functions) {
-      requestOptions.tools = options.functions.map((f: any) => ({
-        type: 'function',
-        function: f.function
-      }));
-    }
+  userInput: string,
+  rag: RagContext,
+  options?: ChatRequestOptions & { functions?: any[]; functionCall?: string },
+  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
+  noRelevantDocsFunction?: any,
+  querySpec?: import('../types/queryTransformation').QuerySpec
+): Promise<ChatResponse & { functionCalled?: { name: string; arguments: any } }> {
+  logger.info('🔧 Building RAG messages with function calling...');
+  const messages = buildRagMessages(userInput, rag, conversationHistory, querySpec);
 
-    // Call the adapter with function calling support
-    const response = await chat(messages, requestOptions);
-    
-    // Check if a function was called
-    const rawResponse = response.raw as any;
-    const toolCalls = rawResponse?.choices?.[0]?.message?.tool_calls;
-    
-    if (toolCalls && toolCalls.length > 0) {
-      const toolCall = toolCalls[0];
-      if (toolCall.function?.name === 'no_relevant_documents') {
-        logger.info('🔔 LLM called no_relevant_documents function');
-        const functionArgs = JSON.parse(toolCall.function.arguments || '{}');
-        return {
-          ...response,
-          text: '', // Empty text to trigger custom handling
-          functionCalled: {
-            name: 'no_relevant_documents',
-            arguments: functionArgs
-          }
-        };
-      }
-    }
-    
-    return response;
+  // Add function definitions to the request
+  const requestOptions: any = { ...options };
+  if (options?.functions) {
+    requestOptions.tools = options.functions.map((f: any) => ({
+      type: 'function',
+      function: f.function
+    }));
   }
+
+  // Call the adapter with function calling support
+  const response = await chat(messages, requestOptions);
+
+  // Check if a function was called
+  const rawResponse = response.raw as any;
+  const toolCalls = rawResponse?.choices?.[0]?.message?.tool_calls;
+
+  if (toolCalls && toolCalls.length > 0) {
+    const toolCall = toolCalls[0];
+    if (toolCall.function?.name === 'no_relevant_documents') {
+      logger.info('🔔 LLM called no_relevant_documents function');
+      const functionArgs = JSON.parse(toolCall.function.arguments || '{}');
+      return {
+        ...response,
+        text: '', // Empty text to trigger custom handling
+        functionCalled: {
+          name: 'no_relevant_documents',
+          arguments: functionArgs
+        }
+      };
+    }
+  }
+
+  return response;
+}
 
 /**
  * Stream with RAG context
  */
 export async function streamWithRag(
-  userInput: string, 
-  rag: RagContext, 
+  userInput: string,
+  rag: RagContext,
   options?: ChatRequestOptions,
   querySpec?: import('../types/queryTransformation').QuerySpec
 ): Promise<Readable> {
@@ -736,25 +736,25 @@ export async function streamWithRag(
  * Translate text
  */
 export async function translateText(text: string, options: {
-    sourceLanguage?: string;
-    targetLanguage: string;
-    model?: string;
-    preserveFormatting?: boolean;
-  }): Promise<{
-    translatedText: string;
-    sourceLanguage?: string;
-    targetLanguage: string;
-    confidence?: number;
-  }> {
-    logger.info('🌐 Starting text translation:', {
-      textLength: text.length,
-      sourceLanguage: options.sourceLanguage,
-      targetLanguage: options.targetLanguage,
-      adapterType: getAdapter().constructor?.name || 'unknown'
-    });
+  sourceLanguage?: string;
+  targetLanguage: string;
+  model?: string;
+  preserveFormatting?: boolean;
+}): Promise<{
+  translatedText: string;
+  sourceLanguage?: string;
+  targetLanguage: string;
+  confidence?: number;
+}> {
+  logger.info('🌐 Starting text translation:', {
+    textLength: text.length,
+    sourceLanguage: options.sourceLanguage,
+    targetLanguage: options.targetLanguage,
+    adapterType: getAdapter().constructor?.name || 'unknown'
+  });
 
-    try {
-      const systemPrompt = `You are a professional translator. Translate the following text from ${options.sourceLanguage || 'auto-detect'} to ${options.targetLanguage}. 
+  try {
+    const systemPrompt = `You are a professional translator. Translate the following text from ${options.sourceLanguage || 'auto-detect'} to ${options.targetLanguage}. 
       
       Requirements:
       - Maintain the original meaning and context
@@ -765,63 +765,63 @@ export async function translateText(text: string, options: {
       
       Only return the translated text, nothing else.`;
 
-      const messages: ChatMessage[] = [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: text }
-      ];
+    const messages: ChatMessage[] = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: text }
+    ];
 
-      // Calculate max tokens based on model limits
-      const modelMaxTokens = options.model === 'gpt-3.5-turbo' ? 4096 : 8192;
-      const calculatedTokens = Math.max(1024, text.length * 2);
-      const maxTokens = Math.min(calculatedTokens, modelMaxTokens);
-      
-      logger.info('🔢 Token calculation:', {
-        textLength: text.length,
-        calculatedTokens,
-        modelMaxTokens,
-        finalMaxTokens: maxTokens,
-        model: options.model
-      });
+    // Calculate max tokens based on model limits
+    const modelMaxTokens = options.model === 'gpt-3.5-turbo' ? 4096 : 8192;
+    const calculatedTokens = Math.max(1024, text.length * 2);
+    const maxTokens = Math.min(calculatedTokens, modelMaxTokens);
 
-      const response = await chat(messages, {
-        model: options.model,
-        temperature: 0.1, // Low temperature for consistent translation
-        maxTokens: maxTokens
-      });
+    logger.info('🔢 Token calculation:', {
+      textLength: text.length,
+      calculatedTokens,
+      modelMaxTokens,
+      finalMaxTokens: maxTokens,
+      model: options.model
+    });
 
-      logger.info('✅ Text translation successful:', {
-        originalLength: text.length,
-        translatedLength: response.text.length,
-        targetLanguage: options.targetLanguage
-      });
+    const response = await chat(messages, {
+      model: options.model,
+      temperature: 0.1, // Low temperature for consistent translation
+      maxTokens: maxTokens
+    });
 
-      return {
-        translatedText: response.text,
-        sourceLanguage: options.sourceLanguage,
-        targetLanguage: options.targetLanguage,
-        confidence: 0.95 // High confidence for AI translation
-      };
-    } catch (error) {
-      logger.error('❌ Text translation failed:', error);
-      throw error;
-    }
+    logger.info('✅ Text translation successful:', {
+      originalLength: text.length,
+      translatedLength: response.text.length,
+      targetLanguage: options.targetLanguage
+    });
+
+    return {
+      translatedText: response.text,
+      sourceLanguage: options.sourceLanguage,
+      targetLanguage: options.targetLanguage,
+      confidence: 0.95 // High confidence for AI translation
+    };
+  } catch (error) {
+    logger.error('❌ Text translation failed:', error);
+    throw error;
   }
+}
 
 /**
  * Detect language
  */
 export async function detectLanguage(text: string): Promise<{
-    language: string;
-    confidence: number;
-    alternatives?: Array<{ language: string; confidence: number }>;
-  }> {
-    logger.info('🔍 Starting language detection:', {
-      textLength: text.length,
-      adapterType: getAdapter().constructor?.name || 'unknown'
-    });
+  language: string;
+  confidence: number;
+  alternatives?: Array<{ language: string; confidence: number }>;
+}> {
+  logger.info('🔍 Starting language detection:', {
+    textLength: text.length,
+    adapterType: getAdapter().constructor?.name || 'unknown'
+  });
 
-    try {
-      const systemPrompt = `You are a language detection expert. Analyze the following text and determine its language.
+  try {
+    const systemPrompt = `You are a language detection expert. Analyze the following text and determine its language.
 
 CRITICAL: You MUST return ONLY valid JSON, no markdown, no explanations, no additional text.
 
@@ -841,158 +841,158 @@ Example response (return ONLY this JSON, nothing else):
         ]
       }`;
 
-      const messages: ChatMessage[] = [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: text }
-      ];
+    const messages: ChatMessage[] = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: text }
+    ];
 
-      const response = await chat(messages, {
-        temperature: 0.1,
-        maxTokens: 200
-      });
+    const response = await chat(messages, {
+      temperature: 0.1,
+      maxTokens: 200
+    });
 
-      try {
-        // Try to extract JSON from response (Claude might wrap it in markdown)
-        let jsonText = response.text.trim();
-        
-        // Remove markdown code blocks if present
-        if (jsonText.startsWith('```')) {
-          const codeBlockMatch = jsonText.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
-          if (codeBlockMatch) {
-            jsonText = codeBlockMatch[1].trim();
-          }
+    try {
+      // Try to extract JSON from response (Claude might wrap it in markdown)
+      let jsonText = response.text.trim();
+
+      // Remove markdown code blocks if present
+      if (jsonText.startsWith('```')) {
+        const codeBlockMatch = jsonText.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
+        if (codeBlockMatch) {
+          jsonText = codeBlockMatch[1].trim();
         }
-        
-        // Try to find JSON object in the response
-        const jsonMatch = jsonText.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          const result = JSON.parse(jsonMatch[0]);
-          
-          // Validate result structure
-          if (result.language && typeof result.language === 'string') {
-        logger.info('✅ Language detection successful:', result);
-            return {
-              language: result.language,
-              confidence: typeof result.confidence === 'number' ? result.confidence : 0.5,
-              alternatives: Array.isArray(result.alternatives) ? result.alternatives : []
-            };
-          }
-        }
-        
-        // If no valid JSON found, try to infer language from text
-        logger.warn('Failed to parse language detection response, attempting text-based inference');
-        
-        // Simple heuristic: check if text contains Korean characters
-        const hasKorean = /[ㄱ-ㅎ|ㅏ-ㅣ|가-힣]/.test(text);
-        if (hasKorean) {
+      }
+
+      // Try to find JSON object in the response
+      const jsonMatch = jsonText.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const result = JSON.parse(jsonMatch[0]);
+
+        // Validate result structure
+        if (result.language && typeof result.language === 'string') {
+          logger.info('✅ Language detection successful:', result);
           return {
-            language: 'ko',
-            confidence: 0.7,
-            alternatives: []
+            language: result.language,
+            confidence: typeof result.confidence === 'number' ? result.confidence : 0.5,
+            alternatives: Array.isArray(result.alternatives) ? result.alternatives : []
           };
         }
-        
-        // Default to English
+      }
+
+      // If no valid JSON found, try to infer language from text
+      logger.warn('Failed to parse language detection response, attempting text-based inference');
+
+      // Simple heuristic: check if text contains Korean characters
+      const hasKorean = /[ㄱ-ㅎ|ㅏ-ㅣ|가-힣]/.test(text);
+      if (hasKorean) {
         return {
-          language: 'en',
-          confidence: 0.5,
-          alternatives: []
-        };
-      } catch (parseError) {
-        // Fallback if JSON parsing fails
-        logger.warn('Failed to parse language detection response, using fallback');
-        
-        // Simple heuristic: check if text contains Korean characters
-        const hasKorean = /[ㄱ-ㅎ|ㅏ-ㅣ|가-힣]/.test(text);
-        if (hasKorean) {
-          return {
-            language: 'ko',
-            confidence: 0.6,
-            alternatives: []
-          };
-        }
-        
-        return {
-          language: 'en',
-          confidence: 0.5,
+          language: 'ko',
+          confidence: 0.7,
           alternatives: []
         };
       }
-    } catch (error) {
-      logger.error('❌ Language detection failed:', error);
-      throw error;
+
+      // Default to English
+      return {
+        language: 'en',
+        confidence: 0.5,
+        alternatives: []
+      };
+    } catch (parseError) {
+      // Fallback if JSON parsing fails
+      logger.warn('Failed to parse language detection response, using fallback');
+
+      // Simple heuristic: check if text contains Korean characters
+      const hasKorean = /[ㄱ-ㅎ|ㅏ-ㅣ|가-힣]/.test(text);
+      if (hasKorean) {
+        return {
+          language: 'ko',
+          confidence: 0.6,
+          alternatives: []
+        };
+      }
+
+      return {
+        language: 'en',
+        confidence: 0.5,
+        alternatives: []
+      };
     }
+  } catch (error) {
+    logger.error('❌ Language detection failed:', error);
+    throw error;
   }
+}
 
 /**
  * Simple chat without RAG or OpenSearch (for web search mode)
  */
 export async function simpleChat(
-    userInput: string,
-    options?: {
-      tenantId?: string;
-      model?: string;
-      temperature?: number;
-      maxTokens?: number;
-      reasoning?: {
-        effort?: string;
-      };
-      text?: {
-        verbosity?: string;
-      };
+  userInput: string,
+  options?: {
+    tenantId?: string;
+    model?: string;
+    temperature?: number;
+    maxTokens?: number;
+    reasoning?: {
+      effort?: string;
+    };
+    text?: {
+      verbosity?: string;
+    };
+  }
+): Promise<ChatResponse> {
+  logger.info('🌐 Starting simple chat (web mode):', {
+    userInput: userInput.substring(0, 100) + '...',
+    options
+  });
+
+  const systemPrompt = SIMPLE_CHAT_SYSTEM_PROMPT;
+
+  const messages: ChatMessage[] = [
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userInput }
+  ];
+
+  try {
+    const model = options?.model;
+    const temperature = model === 'gpt-5-nano' ? undefined : options?.temperature ?? 0.7;
+    const maxTokens = options?.maxTokens ?? 2000;
+    const supportsAdvancedControls = !!model && model.includes('gpt-5-nano');
+
+    const chatOptions: ChatRequestOptions = {
+      model,
+      ...(temperature !== undefined ? { temperature } : {}),
+      maxTokens,
+    };
+
+    if (supportsAdvancedControls && options?.reasoning) {
+      chatOptions.reasoning = options.reasoning;
     }
-  ): Promise<ChatResponse> {
-    logger.info('🌐 Starting simple chat (web mode):', {
-      userInput: userInput.substring(0, 100) + '...',
-      options
+    if (supportsAdvancedControls && options?.text) {
+      chatOptions.text = options.text;
+    }
+
+    const response = await getAdapter().chat(messages, chatOptions);
+
+    logger.info('✅ Simple chat successful:', {
+      responseLength: response.text.length,
+      model: response.model
     });
 
-    const systemPrompt = SIMPLE_CHAT_SYSTEM_PROMPT;
-
-    const messages: ChatMessage[] = [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: userInput }
-    ];
-
-    try {
-      const model = options?.model;
-      const temperature = model === 'gpt-5-nano' ? undefined : options?.temperature ?? 0.7;
-      const maxTokens = options?.maxTokens ?? 2000;
-      const supportsAdvancedControls = !!model && model.includes('gpt-5-nano');
-
-      const chatOptions: ChatRequestOptions = {
-        model,
-        ...(temperature !== undefined ? { temperature } : {}),
-        maxTokens,
-      };
-
-      if (supportsAdvancedControls && options?.reasoning) {
-        chatOptions.reasoning = options.reasoning;
-      }
-      if (supportsAdvancedControls && options?.text) {
-        chatOptions.text = options.text;
-      }
-
-      const response = await getAdapter().chat(messages, chatOptions);
-
-      logger.info('✅ Simple chat successful:', {
-        responseLength: response.text.length,
-        model: response.model
-      });
-
-      return {
-        text: response.text,
-        model: response.model,
-        usage: response.usage,
-        sources: [], // No sources for simple chat
-        documentMatches: [],
-        llmContextChunkIds: []
-      };
-    } catch (error) {
-      logger.error('❌ Simple chat failed:', error);
-      throw error;
-    }
+    return {
+      text: response.text,
+      model: response.model,
+      usage: response.usage,
+      sources: [], // No sources for simple chat
+      documentMatches: [],
+      llmContextChunkIds: []
+    };
+  } catch (error) {
+    logger.error('❌ Simple chat failed:', error);
+    throw error;
   }
+}
 
 /**
  * RAG with automatic context retrieval from OpenSearch
@@ -1004,443 +1004,443 @@ export async function simpleChat(
  * This function is kept for backward compatibility but will be removed in a future version.
  */
 export async function chatWithSearch(
-    userInput: string, 
-    searchOptions: {
-      tenantId?: string;
-      docId?: string;
-      maxResults?: number;
-      minScore?: number;
-      searchType?: 'vector' | 'text' | 'hybrid';
-      displayLimit?: number;
-      llmLimit?: number;
-      querySpec?: import('../types/queryTransformation').QuerySpec;
-      conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
-      attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
-      multiLoopResults?: any; // Multi-loop RAG results if available
-    } = {},
-    chatOptions?: ChatRequestOptions,
-    querySpec?: import('../types/queryTransformation').QuerySpec
-  ): Promise<ChatResponse> {
-    // Use QuerySpec if provided, otherwise use searchOptions.querySpec
-    const effectiveQuerySpec = querySpec || searchOptions.querySpec;
-    
-    // Use refined query from QuerySpec if available
-    const effectiveQuery = effectiveQuerySpec?.query_text || userInput;
-    
-    // Apply docId filter from QuerySpec if available
-    const effectiveDocId = effectiveQuerySpec?.doc_refs && effectiveQuerySpec.doc_refs.length > 0
-      ? effectiveQuerySpec.doc_refs[0]
-      : searchOptions.docId;
+  userInput: string,
+  searchOptions: {
+    tenantId?: string;
+    docId?: string;
+    maxResults?: number;
+    minScore?: number;
+    searchType?: 'vector' | 'text' | 'hybrid';
+    displayLimit?: number;
+    llmLimit?: number;
+    querySpec?: import('../types/queryTransformation').QuerySpec;
+    conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
+    attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
+    multiLoopResults?: any; // Multi-loop RAG results if available
+  } = {},
+  chatOptions?: ChatRequestOptions,
+  querySpec?: import('../types/queryTransformation').QuerySpec
+): Promise<ChatResponse> {
+  // Use QuerySpec if provided, otherwise use searchOptions.querySpec
+  const effectiveQuerySpec = querySpec || searchOptions.querySpec;
 
-    logger.info('🤖 Starting chatWithSearch:', {
-      userInput: userInput.substring(0, 100) + '...',
-      effectiveQuery: effectiveQuery.substring(0, 100) + '...',
-      hasQuerySpec: !!effectiveQuerySpec,
-      intent: effectiveQuerySpec?.intent,
-      confidence: effectiveQuerySpec?.confidence,
-      searchOptions: {
-        ...searchOptions,
-        docId: effectiveDocId,
-      },
-      timestamp: new Date().toISOString()
+  // Use refined query from QuerySpec if available
+  const effectiveQuery = effectiveQuerySpec?.query_text || userInput;
+
+  // Apply docId filter from QuerySpec if available
+  const effectiveDocId = effectiveQuerySpec?.doc_refs && effectiveQuerySpec.doc_refs.length > 0
+    ? effectiveQuerySpec.doc_refs[0]
+    : searchOptions.docId;
+
+  logger.info('🤖 Starting chatWithSearch:', {
+    userInput: userInput.substring(0, 100) + '...',
+    effectiveQuery: effectiveQuery.substring(0, 100) + '...',
+    hasQuerySpec: !!effectiveQuerySpec,
+    intent: effectiveQuerySpec?.intent,
+    confidence: effectiveQuerySpec?.confidence,
+    searchOptions: {
+      ...searchOptions,
+      docId: effectiveDocId,
+    },
+    timestamp: new Date().toISOString()
+  });
+
+  let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
+  let searchResults: any[] = [];
+  let searchResultsForSources: any[] = [];
+  let llmContextChunkIds: string[] = [];
+  let documentMatches: DocumentMatch[] = [];
+
+  const resolvedLlmLimit = typeof searchOptions.llmLimit === 'number' && Number.isFinite(searchOptions.llmLimit) && searchOptions.llmLimit > 0
+    ? Math.floor(searchOptions.llmLimit)
+    : 20;
+  const resolvedDisplayLimitCandidate = typeof searchOptions.displayLimit === 'number' && Number.isFinite(searchOptions.displayLimit) && searchOptions.displayLimit > 0
+    ? Math.floor(searchOptions.displayLimit)
+    : (typeof searchOptions.maxResults === 'number' && Number.isFinite(searchOptions.maxResults) && searchOptions.maxResults > 0
+      ? Math.floor(searchOptions.maxResults)
+      : 20);
+  const llmLimit = Math.max(1, resolvedLlmLimit);
+  const displayLimit = Math.max(llmLimit, resolvedDisplayLimitCandidate);
+  const searchLimit = Math.max(displayLimit, llmLimit);
+
+  try {
+    logger.info('🧠 Generating embedding for refined query...');
+    // Generate embedding for the refined query (from QuerySpec if available)
+    const embeddingMaxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
+    const embeddingInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
+
+    const embedding = await callWithRetry(
+      () => embed(effectiveQuery),
+      'embedding generation',
+      {
+        maxRetries: embeddingMaxRetries,
+        initialDelay: embeddingInitialDelay,
+        maxDelay: 5000,
+        backoffFactor: 2
+      }
+    );
+    const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
+    logger.info('✅ Embedding generated:', {
+      vectorLength: queryVector.length,
+      model: Array.isArray(embedding) ? embedding[0].model : embedding.model,
+      usedRefinedQuery: effectiveQuery !== userInput,
     });
 
-    let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
-    let searchResults: any[] = [];
-    let searchResultsForSources: any[] = [];
-    let llmContextChunkIds: string[] = [];
-    let documentMatches: DocumentMatch[] = [];
+    // OpenSearch indices should exist - if they don't, it's a configuration error
+    logger.info('🔍 Proceeding with OpenSearch search (indices should already exist)');
 
-    const resolvedLlmLimit = typeof searchOptions.llmLimit === 'number' && Number.isFinite(searchOptions.llmLimit) && searchOptions.llmLimit > 0
-      ? Math.floor(searchOptions.llmLimit)
-      : 20;
-    const resolvedDisplayLimitCandidate = typeof searchOptions.displayLimit === 'number' && Number.isFinite(searchOptions.displayLimit) && searchOptions.displayLimit > 0
-      ? Math.floor(searchOptions.displayLimit)
-      : (typeof searchOptions.maxResults === 'number' && Number.isFinite(searchOptions.maxResults) && searchOptions.maxResults > 0
-        ? Math.floor(searchOptions.maxResults)
-        : 20);
-    const llmLimit = Math.max(1, resolvedLlmLimit);
-    const displayLimit = Math.max(llmLimit, resolvedDisplayLimitCandidate);
-    const searchLimit = Math.max(displayLimit, llmLimit);
+    logger.info('🔍 Searching OpenSearch with type:', searchOptions.searchType || 'hybrid');
+    logger.info('🔍 Search parameters:', {
+      originalInput: userInput.substring(0, 100) + '...',
+      effectiveQuery: effectiveQuery.substring(0, 100) + '...',
+      queryVectorLength: queryVector.length,
+      searchOptions: {
+        size: searchLimit,
+        displayLimit,
+        llmLimit,
+        tenantId: searchOptions.tenantId,
+        docId: effectiveDocId, // Use effective docId from QuerySpec
+        minScore: searchOptions.minScore
+      },
+      querySpec: effectiveQuerySpec ? {
+        intent: effectiveQuerySpec.intent,
+        confidence: effectiveQuerySpec.confidence,
+        hasParties: (effectiveQuerySpec.parties?.length || 0) > 0,
+        hasJurisdictions: (effectiveQuerySpec.jurisdictions?.length || 0) > 0,
+        hasTopics: (effectiveQuerySpec.topics?.length || 0) > 0,
+      } : null,
+    });
+
+    // Search based on type (with retry logic)
+    const searchMaxRetries = parseInt(process.env.OPENSEARCH_MAX_RETRIES || '2', 10);
+    const searchInitialDelay = parseInt(process.env.OPENSEARCH_RETRY_INITIAL_DELAY || '2000', 10);
 
     try {
-      logger.info('🧠 Generating embedding for refined query...');
-      // Generate embedding for the refined query (from QuerySpec if available)
-      const embeddingMaxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
-      const embeddingInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
-      
-      const embedding = await callWithRetry(
-        () => embed(effectiveQuery),
-        'embedding generation',
-        {
-          maxRetries: embeddingMaxRetries,
-          initialDelay: embeddingInitialDelay,
-          maxDelay: 5000,
-          backoffFactor: 2
-        }
-      );
-      const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
-      logger.info('✅ Embedding generated:', {
-        vectorLength: queryVector.length,
-        model: Array.isArray(embedding) ? embedding[0].model : embedding.model,
-        usedRefinedQuery: effectiveQuery !== userInput,
-      });
-
-      // OpenSearch indices should exist - if they don't, it's a configuration error
-      logger.info('🔍 Proceeding with OpenSearch search (indices should already exist)');
-
-      logger.info('🔍 Searching OpenSearch with type:', searchOptions.searchType || 'hybrid');
-      logger.info('🔍 Search parameters:', {
-        originalInput: userInput.substring(0, 100) + '...',
-        effectiveQuery: effectiveQuery.substring(0, 100) + '...',
-        queryVectorLength: queryVector.length,
-        searchOptions: {
-          size: searchLimit,
-          displayLimit,
-          llmLimit,
-          tenantId: searchOptions.tenantId,
-          docId: effectiveDocId, // Use effective docId from QuerySpec
-          minScore: searchOptions.minScore
-        },
-        querySpec: effectiveQuerySpec ? {
-          intent: effectiveQuerySpec.intent,
-          confidence: effectiveQuerySpec.confidence,
-          hasParties: (effectiveQuerySpec.parties?.length || 0) > 0,
-          hasJurisdictions: (effectiveQuerySpec.jurisdictions?.length || 0) > 0,
-          hasTopics: (effectiveQuerySpec.topics?.length || 0) > 0,
-        } : null,
-      });
-      
-      // Search based on type (with retry logic)
-      const searchMaxRetries = parseInt(process.env.OPENSEARCH_MAX_RETRIES || '2', 10);
-      const searchInitialDelay = parseInt(process.env.OPENSEARCH_RETRY_INITIAL_DELAY || '2000', 10);
-      
-      try {
-        switch (searchOptions.searchType || 'hybrid') {
-          case 'vector':
-            logger.info('🔍 Executing vector search...');
-            searchResults = await callWithRetry(
-              () => searchChunksByVector(queryVector, {
-                size: searchLimit,
-                tenantId: searchOptions.tenantId,
-                docId: effectiveDocId,
-                minScore: searchOptions.minScore,
-                querySpec: effectiveQuerySpec,
-              }),
-              'vector search',
-              {
-                maxRetries: searchMaxRetries,
-                initialDelay: searchInitialDelay,
-                maxDelay: 10000,
-                backoffFactor: 2
-              }
-            );
-            logger.info('✅ Vector search completed, results:', searchResults.length);
-            break;
-          case 'text':
-            logger.info('🔍 Executing text search...');
-            searchResults = await callWithRetry(
-              () => searchChunksByText(effectiveQuery, {
-                size: searchLimit,
-                tenantId: searchOptions.tenantId,
-                docId: effectiveDocId,
-                minScore: searchOptions.minScore,
-                querySpec: effectiveQuerySpec,
-              }),
-              'text search',
-              {
-                maxRetries: searchMaxRetries,
-                initialDelay: searchInitialDelay,
-                maxDelay: 10000,
-                backoffFactor: 2
-              }
-            );
-            logger.info('✅ Text search completed, results:', searchResults.length);
-            break;
-          case 'hybrid':
-          default:
-            logger.info('🔍 Executing hybrid search...');
-            searchResults = await callWithRetry(
-              () => searchChunksHybrid(queryVector, effectiveQuery, {
-                size: searchLimit,
-                tenantId: searchOptions.tenantId,
-                docId: effectiveDocId,
-                minScore: searchOptions.minScore,
-                querySpec: effectiveQuerySpec,
-              }),
-              'hybrid search',
-              {
-                maxRetries: searchMaxRetries,
-                initialDelay: searchInitialDelay,
-                maxDelay: 10000,
-                backoffFactor: 2
-              }
-            );
-            logger.info('✅ Hybrid search completed, results:', searchResults.length);
-            break;
-        }
-      } catch (searchError) {
-        logger.error('❌ Search execution failed:', searchError);
-        throw searchError;
-      }
-
-      logger.info('📊 OpenSearch search results:', {
-        resultCount: searchResults.length,
-        results: searchResults.map(r => ({
-          chunk_id: r.chunk_id,
-          doc_id: r.doc_id,
-          s3_url: r.s3_url,
-          s3_key: r.s3_key,
-          original_file_name: r.original_file_name,
-          score: r.score,
-          textLength: r.text.length,
-          textPreview: r.text.substring(0, 100) + '...'
-        }))
-      });
-
-      const llmResults = searchResults.slice(0, llmLimit);
-      
-      // For sources: use all qualifying results (not limited by displayLimit)
-      // This ensures all documents that pass minScore are shown in frontend
-      const useDynamicLimit = (searchOptions as any).useDynamicLimit !== false; // Default to true
-      let displayResults: any[];
-      
-      if (useDynamicLimit) {
-        // Include all search results that pass minScore threshold
-        const qualifiedResults = searchOptions.minScore 
-          ? searchResults.filter(r => (r.score || 0) >= searchOptions.minScore!)
-          : searchResults;
-        
-        // Apply max limit as safety cap
-        const maxLimit = (searchOptions as any).maxDynamicLimit || displayLimit || 50;
-        displayResults = qualifiedResults.slice(0, maxLimit);
-        
-        logger.info('🎯 Dynamic limit for sources:', {
-          totalRetrieved: searchResults.length,
-          qualifiedByMinScore: qualifiedResults.length,
-          finalSourcesCount: displayResults.length,
-          minScore: searchOptions.minScore,
-          maxLimit
-        });
-      } else {
-        // Fallback to fixed displayLimit
-        displayResults = searchResults.slice(0, displayLimit);
-      }
-      
-      // Persist results for downstream usage (LLM + UI)
-      // IMPORTANT: Only include chunks actually sent to LLM in sources
-      llmContextChunkIds = llmResults.map(result => result.chunk_id);
-      const llmChunkIdsSet = new Set(llmContextChunkIds);
-      
-      // Filter displayResults to only include chunks sent to LLM
-      searchResultsForSources = displayResults.filter(result => 
-        result.chunk_id && llmChunkIdsSet.has(result.chunk_id)
-      );
-      
-      // Log retrieval stats: OpenSearch results vs LLM input
-      logger.info(`📊 RAG Stats: OpenSearch=${searchResults.length} chunks → LLM=${llmResults.length} chunks → Sources=${searchResultsForSources.length} chunks (only LLM-used)`);
-
-      logger.info('🔢 Result limits applied:', {
-        requestedSearchLimit: searchLimit,
-        llmLimit,
-        displayLimit,
-        totalRetrieved: searchResults.length,
-        llmResultCount: llmResults.length,
-        displayResultCount: displayResults.length,
-        llmChunkSample: llmContextChunkIds.slice(0, 5)
-      });
-
-      // Use helper function to aggregate document matches
-      // Use basic ranking for display results (no response text available yet)
-      documentMatches = aggregateDocumentMatches(displayResults, {
-        useEnhancedRanking: false // Basic ranking for display
-      });
-
-      // Debug: Check if search results are empty
-      if (searchResults.length === 0) {
-        logger.info('⚠️ No search results found! This explains empty sources.');
-        logger.info('🔍 Search options used:', searchOptions);
-        logger.info('🔍 This could be due to:');
-        logger.info('  - No documents in OpenSearch');
-        logger.info('  - Search query not matching any documents');
-        logger.info('  - MinScore too high (current:', searchOptions.minScore || 'none', ')');
-        logger.info('  - TenantId filter (current:', searchOptions.tenantId || 'none', ')');
-      } else {
-        logger.info('✅ Search returned results, checking S3 fields...');
-      }
-
-      // Debug: Check if S3 fields are present
-      logger.info('🔍 S3 fields debug:', {
-        hasS3Url: searchResults.some(r => r.s3_url),
-        hasS3Key: searchResults.some(r => r.s3_key),
-        s3FieldsCount: searchResults.filter(r => r.s3_url && r.s3_key).length,
-        sampleResult: searchResults[0] ? {
-          chunk_id: searchResults[0].chunk_id,
-          s3_url: searchResults[0].s3_url,
-          s3_key: searchResults[0].s3_key,
-          original_file_name: searchResults[0].original_file_name
-        } : null
-      });
-
-      // Debug: Check what fields are actually present in search results
-      if (searchResults.length > 0) {
-        logger.info('🔍 Full sample search result:', {
-          chunk_id: searchResults[0].chunk_id,
-          doc_id: searchResults[0].doc_id,
-          s3_url: searchResults[0].s3_url,
-          s3_key: searchResults[0].s3_key,
-          original_file_name: searchResults[0].original_file_name,
-          allFields: Object.keys(searchResults[0])
-        });
-      }
-
-      // Prepare RAG context: extract relevant snippets from large chunks
-      const preparedContext = await prepareRagContext(
-        llmResults,
-        userInput,
-        effectiveQuerySpec
-      );
-
-      // Transform prepared text snippets to RAG context format - merge with original chunk metadata
-      retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
-        const originalChunk = llmResults[snippet.originalChunkIndex];
-        return {
-          id: originalChunk?.chunk_id || `chunk-${index}`,
-          text: snippet.text,
-          score: originalChunk?.score || 0,
-          // Enhanced metadata for better context
-          s3_url: snippet.s3Url || originalChunk?.s3_url,
-          s3_key: originalChunk?.metadata?.s3_key,
-          original_file_name: originalChunk?.original_file_name,
-          page_number: originalChunk?.page_number,
-          section_title: originalChunk?.section_title,
-          doc_id: originalChunk?.doc_id,
-          metadata: {
-            doc_id: originalChunk?.doc_id,
-            ...originalChunk?.metadata
-          }
-        };
-      });
-
-      logger.info('📝 Retrieved contexts for RAG:', {
-        contextCount: retrievedContexts.length,
-        totalTextLength: retrievedContexts.reduce((sum, ctx) => sum + ctx.text.length, 0)
-      });
-
-    } catch (error) {
-      logger.error('❌ Search failed, proceeding without context:', error);
-      logger.info('🔍 Search error details:', {
-        errorMessage: (error as any)?.message,
-        errorStack: (error as any)?.stack,
-        searchOptions
-      });
-    }
-
-    // If no contexts were retrieved and we have docId filter, try to get all chunks from those documents
-    if (retrievedContexts.length === 0 && effectiveDocId) {
-      logger.info('⚠️ No contexts retrieved from search, attempting to get all chunks from attached documents...');
-      
-      try {
-        
-        // Get doc IDs to search - use all doc_refs if available
-        const docIdsToSearch: string[] = [];
-        const docIdToS3KeyMap = new Map<string, string>(); // Map docId to s3Key
-        
-        if (effectiveQuerySpec?.doc_refs && effectiveQuerySpec.doc_refs.length > 0) {
-          docIdsToSearch.push(...effectiveQuerySpec.doc_refs);
-        } else if (effectiveDocId) {
-          docIdsToSearch.push(effectiveDocId);
-        }
-        
-        // Build map of docId to s3Key from attached documents
-        if (searchOptions.attachedDocuments && searchOptions.attachedDocuments.length > 0) {
-          for (const doc of searchOptions.attachedDocuments) {
-            docIdToS3KeyMap.set(doc.docId, doc.s3Key);
-          }
-        }
-        
-        // Get all chunks from each document
-        const allChunks: any[] = [];
-        for (const docId of docIdsToSearch) {
-          try {
-            const s3Key = docIdToS3KeyMap.get(docId);
-            const docChunks = await getDocumentChunks(docId, {
+      switch (searchOptions.searchType || 'hybrid') {
+        case 'vector':
+          logger.info('🔍 Executing vector search...');
+          searchResults = await callWithRetry(
+            () => searchChunksByVector(queryVector, {
               size: searchLimit,
               tenantId: searchOptions.tenantId,
-              s3Key: s3Key // Pass s3Key to try alternative lookup
-            });
-            allChunks.push(...docChunks);
-            logger.info(`✅ Retrieved ${docChunks.length} chunks from document ${docId}${s3Key ? ` (also tried s3Key: ${s3Key})` : ''}`);
-          } catch (error: any) {
-            logger.warn(`⚠️ Failed to get chunks for document ${docId}:`, error.message);
-          }
-        }
-        
-        if (allChunks.length > 0) {
-          // Sort by page number
-          allChunks.sort((a, b) => (a.page_start || 0) - (b.page_start || 0));
-          
-          // Use these chunks as search results
-          searchResults = allChunks.slice(0, searchLimit);
-          llmContextChunkIds = allChunks.slice(0, llmLimit).map((r: any) => r.chunk_id);
-          const llmChunkIdsSet = new Set(llmContextChunkIds);
-          
-          // IMPORTANT: Only include chunks actually sent to LLM in sources
-          searchResultsForSources = allChunks
-            .slice(0, displayLimit)
-            .filter((r: any) => r.chunk_id && llmChunkIdsSet.has(r.chunk_id));
-          
-          // Prepare RAG context: extract relevant snippets from large chunks
-          const fallbackChunks = allChunks.slice(0, llmLimit);
-          const preparedContext = await prepareRagContext(
-            fallbackChunks,
-            userInput,
-            effectiveQuerySpec
+              docId: effectiveDocId,
+              minScore: searchOptions.minScore,
+              querySpec: effectiveQuerySpec,
+            }),
+            'vector search',
+            {
+              maxRetries: searchMaxRetries,
+              initialDelay: searchInitialDelay,
+              maxDelay: 10000,
+              backoffFactor: 2
+            }
           );
-
-          // Transform prepared text snippets to retrieved contexts - merge with original chunk metadata
-          retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
-            const originalChunk = fallbackChunks[snippet.originalChunkIndex];
-            return {
-              id: originalChunk?.chunk_id || `chunk-${index}`,
-              text: snippet.text,
-              score: originalChunk?.score || 1.0,
-              s3_url: snippet.s3Url || originalChunk?.s3_url,
-              s3_key: originalChunk?.metadata?.s3_key,
-              original_file_name: originalChunk?.original_file_name,
-              page_number: originalChunk?.page_number,
-              section_title: originalChunk?.section_title,
-              doc_id: originalChunk?.doc_id,
-              metadata: {
-                doc_id: originalChunk?.doc_id,
-                ...originalChunk?.metadata
-              }
-            };
-          });
-          
-          logger.info(`✅ Retrieved ${retrievedContexts.length} chunks from ${docIdsToSearch.length} document(s) as fallback`);
-        }
-      } catch (fallbackError: any) {
-        logger.warn('⚠️ Fallback to get all chunks failed:', fallbackError.message);
+          logger.info('✅ Vector search completed, results:', searchResults.length);
+          break;
+        case 'text':
+          logger.info('🔍 Executing text search...');
+          searchResults = await callWithRetry(
+            () => searchChunksByText(effectiveQuery, {
+              size: searchLimit,
+              tenantId: searchOptions.tenantId,
+              docId: effectiveDocId,
+              minScore: searchOptions.minScore,
+              querySpec: effectiveQuerySpec,
+            }),
+            'text search',
+            {
+              maxRetries: searchMaxRetries,
+              initialDelay: searchInitialDelay,
+              maxDelay: 10000,
+              backoffFactor: 2
+            }
+          );
+          logger.info('✅ Text search completed, results:', searchResults.length);
+          break;
+        case 'hybrid':
+        default:
+          logger.info('🔍 Executing hybrid search...');
+          searchResults = await callWithRetry(
+            () => searchChunksHybrid(queryVector, effectiveQuery, {
+              size: searchLimit,
+              tenantId: searchOptions.tenantId,
+              docId: effectiveDocId,
+              minScore: searchOptions.minScore,
+              querySpec: effectiveQuerySpec,
+            }),
+            'hybrid search',
+            {
+              maxRetries: searchMaxRetries,
+              initialDelay: searchInitialDelay,
+              maxDelay: 10000,
+              backoffFactor: 2
+            }
+          );
+          logger.info('✅ Hybrid search completed, results:', searchResults.length);
+          break;
       }
-    }
-    
-    // If still no contexts, return early (only for non-document modes - document mode should have gotten chunks above)
-    if (retrievedContexts.length === 0) {
-      logger.info('⚠️ No contexts retrieved from search, returning empty response for custom handling');
-      return {
-        text: '', // Empty text - will be customized in route handler
-        model: 'none',
-        sources: [],
-        documentMatches: [],
-        llmContextChunkIds: [],
-        raw: undefined
-      };
+    } catch (searchError) {
+      logger.error('❌ Search execution failed:', searchError);
+      throw searchError;
     }
 
-    // Build RAG context
-    const ragContext: RagContext = {
-      systemPrompt: `You are a helpful legal assistant and personal document assistant. 
+    logger.info('📊 OpenSearch search results:', {
+      resultCount: searchResults.length,
+      results: searchResults.map(r => ({
+        chunk_id: r.chunk_id,
+        doc_id: r.doc_id,
+        s3_url: r.s3_url,
+        s3_key: r.s3_key,
+        original_file_name: r.original_file_name,
+        score: r.score,
+        textLength: r.text.length,
+        textPreview: r.text.substring(0, 100) + '...'
+      }))
+    });
+
+    const llmResults = searchResults.slice(0, llmLimit);
+
+    // For sources: use all qualifying results (not limited by displayLimit)
+    // This ensures all documents that pass minScore are shown in frontend
+    const useDynamicLimit = (searchOptions as any).useDynamicLimit !== false; // Default to true
+    let displayResults: any[];
+
+    if (useDynamicLimit) {
+      // Include all search results that pass minScore threshold
+      const qualifiedResults = searchOptions.minScore
+        ? searchResults.filter(r => (r.score || 0) >= searchOptions.minScore!)
+        : searchResults;
+
+      // Apply max limit as safety cap
+      const maxLimit = (searchOptions as any).maxDynamicLimit || displayLimit || 50;
+      displayResults = qualifiedResults.slice(0, maxLimit);
+
+      logger.info('🎯 Dynamic limit for sources:', {
+        totalRetrieved: searchResults.length,
+        qualifiedByMinScore: qualifiedResults.length,
+        finalSourcesCount: displayResults.length,
+        minScore: searchOptions.minScore,
+        maxLimit
+      });
+    } else {
+      // Fallback to fixed displayLimit
+      displayResults = searchResults.slice(0, displayLimit);
+    }
+
+    // Persist results for downstream usage (LLM + UI)
+    // IMPORTANT: Only include chunks actually sent to LLM in sources
+    llmContextChunkIds = llmResults.map(result => result.chunk_id);
+    const llmChunkIdsSet = new Set(llmContextChunkIds);
+
+    // Filter displayResults to only include chunks sent to LLM
+    searchResultsForSources = displayResults.filter(result =>
+      result.chunk_id && llmChunkIdsSet.has(result.chunk_id)
+    );
+
+    // Log retrieval stats: OpenSearch results vs LLM input
+    logger.info(`📊 RAG Stats: OpenSearch=${searchResults.length} chunks → LLM=${llmResults.length} chunks → Sources=${searchResultsForSources.length} chunks (only LLM-used)`);
+
+    logger.info('🔢 Result limits applied:', {
+      requestedSearchLimit: searchLimit,
+      llmLimit,
+      displayLimit,
+      totalRetrieved: searchResults.length,
+      llmResultCount: llmResults.length,
+      displayResultCount: displayResults.length,
+      llmChunkSample: llmContextChunkIds.slice(0, 5)
+    });
+
+    // Use helper function to aggregate document matches
+    // Use basic ranking for display results (no response text available yet)
+    documentMatches = aggregateDocumentMatches(displayResults, {
+      useEnhancedRanking: false // Basic ranking for display
+    });
+
+    // Debug: Check if search results are empty
+    if (searchResults.length === 0) {
+      logger.info('⚠️ No search results found! This explains empty sources.');
+      logger.info('🔍 Search options used:', searchOptions);
+      logger.info('🔍 This could be due to:');
+      logger.info('  - No documents in OpenSearch');
+      logger.info('  - Search query not matching any documents');
+      logger.info('  - MinScore too high (current:', searchOptions.minScore || 'none', ')');
+      logger.info('  - TenantId filter (current:', searchOptions.tenantId || 'none', ')');
+    } else {
+      logger.info('✅ Search returned results, checking S3 fields...');
+    }
+
+    // Debug: Check if S3 fields are present
+    logger.info('🔍 S3 fields debug:', {
+      hasS3Url: searchResults.some(r => r.s3_url),
+      hasS3Key: searchResults.some(r => r.s3_key),
+      s3FieldsCount: searchResults.filter(r => r.s3_url && r.s3_key).length,
+      sampleResult: searchResults[0] ? {
+        chunk_id: searchResults[0].chunk_id,
+        s3_url: searchResults[0].s3_url,
+        s3_key: searchResults[0].s3_key,
+        original_file_name: searchResults[0].original_file_name
+      } : null
+    });
+
+    // Debug: Check what fields are actually present in search results
+    if (searchResults.length > 0) {
+      logger.info('🔍 Full sample search result:', {
+        chunk_id: searchResults[0].chunk_id,
+        doc_id: searchResults[0].doc_id,
+        s3_url: searchResults[0].s3_url,
+        s3_key: searchResults[0].s3_key,
+        original_file_name: searchResults[0].original_file_name,
+        allFields: Object.keys(searchResults[0])
+      });
+    }
+
+    // Prepare RAG context: extract relevant snippets from large chunks
+    const preparedContext = await prepareRagContext(
+      llmResults,
+      userInput,
+      effectiveQuerySpec
+    );
+
+    // Transform prepared text snippets to RAG context format - merge with original chunk metadata
+    retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
+      const originalChunk = llmResults[snippet.originalChunkIndex];
+      return {
+        id: originalChunk?.chunk_id || `chunk-${index}`,
+        text: snippet.text,
+        score: originalChunk?.score || 0,
+        // Enhanced metadata for better context
+        s3_url: snippet.s3Url || originalChunk?.s3_url,
+        s3_key: originalChunk?.metadata?.s3_key,
+        original_file_name: originalChunk?.original_file_name,
+        page_number: originalChunk?.page_number,
+        section_title: originalChunk?.section_title,
+        doc_id: originalChunk?.doc_id,
+        metadata: {
+          doc_id: originalChunk?.doc_id,
+          ...originalChunk?.metadata
+        }
+      };
+    });
+
+    logger.info('📝 Retrieved contexts for RAG:', {
+      contextCount: retrievedContexts.length,
+      totalTextLength: retrievedContexts.reduce((sum, ctx) => sum + ctx.text.length, 0)
+    });
+
+  } catch (error) {
+    logger.error('❌ Search failed, proceeding without context:', error);
+    logger.info('🔍 Search error details:', {
+      errorMessage: (error as any)?.message,
+      errorStack: (error as any)?.stack,
+      searchOptions
+    });
+  }
+
+  // If no contexts were retrieved and we have docId filter, try to get all chunks from those documents
+  if (retrievedContexts.length === 0 && effectiveDocId) {
+    logger.info('⚠️ No contexts retrieved from search, attempting to get all chunks from attached documents...');
+
+    try {
+
+      // Get doc IDs to search - use all doc_refs if available
+      const docIdsToSearch: string[] = [];
+      const docIdToS3KeyMap = new Map<string, string>(); // Map docId to s3Key
+
+      if (effectiveQuerySpec?.doc_refs && effectiveQuerySpec.doc_refs.length > 0) {
+        docIdsToSearch.push(...effectiveQuerySpec.doc_refs);
+      } else if (effectiveDocId) {
+        docIdsToSearch.push(effectiveDocId);
+      }
+
+      // Build map of docId to s3Key from attached documents
+      if (searchOptions.attachedDocuments && searchOptions.attachedDocuments.length > 0) {
+        for (const doc of searchOptions.attachedDocuments) {
+          docIdToS3KeyMap.set(doc.docId, doc.s3Key);
+        }
+      }
+
+      // Get all chunks from each document
+      const allChunks: any[] = [];
+      for (const docId of docIdsToSearch) {
+        try {
+          const s3Key = docIdToS3KeyMap.get(docId);
+          const docChunks = await getDocumentChunks(docId, {
+            size: searchLimit,
+            tenantId: searchOptions.tenantId,
+            s3Key: s3Key // Pass s3Key to try alternative lookup
+          });
+          allChunks.push(...docChunks);
+          logger.info(`✅ Retrieved ${docChunks.length} chunks from document ${docId}${s3Key ? ` (also tried s3Key: ${s3Key})` : ''}`);
+        } catch (error: any) {
+          logger.warn(`⚠️ Failed to get chunks for document ${docId}:`, error.message);
+        }
+      }
+
+      if (allChunks.length > 0) {
+        // Sort by page number
+        allChunks.sort((a, b) => (a.page_start || 0) - (b.page_start || 0));
+
+        // Use these chunks as search results
+        searchResults = allChunks.slice(0, searchLimit);
+        llmContextChunkIds = allChunks.slice(0, llmLimit).map((r: any) => r.chunk_id);
+        const llmChunkIdsSet = new Set(llmContextChunkIds);
+
+        // IMPORTANT: Only include chunks actually sent to LLM in sources
+        searchResultsForSources = allChunks
+          .slice(0, displayLimit)
+          .filter((r: any) => r.chunk_id && llmChunkIdsSet.has(r.chunk_id));
+
+        // Prepare RAG context: extract relevant snippets from large chunks
+        const fallbackChunks = allChunks.slice(0, llmLimit);
+        const preparedContext = await prepareRagContext(
+          fallbackChunks,
+          userInput,
+          effectiveQuerySpec
+        );
+
+        // Transform prepared text snippets to retrieved contexts - merge with original chunk metadata
+        retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
+          const originalChunk = fallbackChunks[snippet.originalChunkIndex];
+          return {
+            id: originalChunk?.chunk_id || `chunk-${index}`,
+            text: snippet.text,
+            score: originalChunk?.score || 1.0,
+            s3_url: snippet.s3Url || originalChunk?.s3_url,
+            s3_key: originalChunk?.metadata?.s3_key,
+            original_file_name: originalChunk?.original_file_name,
+            page_number: originalChunk?.page_number,
+            section_title: originalChunk?.section_title,
+            doc_id: originalChunk?.doc_id,
+            metadata: {
+              doc_id: originalChunk?.doc_id,
+              ...originalChunk?.metadata
+            }
+          };
+        });
+
+        logger.info(`✅ Retrieved ${retrievedContexts.length} chunks from ${docIdsToSearch.length} document(s) as fallback`);
+      }
+    } catch (fallbackError: any) {
+      logger.warn('⚠️ Fallback to get all chunks failed:', fallbackError.message);
+    }
+  }
+
+  // If still no contexts, return early (only for non-document modes - document mode should have gotten chunks above)
+  if (retrievedContexts.length === 0) {
+    logger.info('⚠️ No contexts retrieved from search, returning empty response for custom handling');
+    return {
+      text: '', // Empty text - will be customized in route handler
+      model: 'none',
+      sources: [],
+      documentMatches: [],
+      llmContextChunkIds: [],
+      raw: undefined
+    };
+  }
+
+  // Build RAG context
+  const ragContext: RagContext = {
+    systemPrompt: `You are a helpful legal assistant and personal document assistant. 
 
 CRITICAL INSTRUCTION: You MUST ALWAYS answer questions based on the provided document context from OpenSearch. Provide detailed, comprehensive answers by thoroughly reading and analyzing the context.
 
@@ -1468,151 +1468,151 @@ IMPORTANT: Never use negative phrases in your responses. Do NOT say:
 - "I cannot locate"
 
 Instead, provide helpful, constructive responses. If context is limited, answer based on what you know or provide general guidance without mentioning the absence of context.`,
-      retrievedContexts
-    };
+    retrievedContexts
+  };
 
-    logger.info('🎯 Calling LLM with RAG context...');
-    
-    // Only provide the function if we have contexts but they might be irrelevant
-    // If we have high-scoring contexts, don't provide the function at all
-    const hasHighScoreContexts = retrievedContexts.some(ctx => (ctx.score || 0) > 0.7);
-    const shouldProvideFunction = !hasHighScoreContexts && retrievedContexts.length > 0;
-    
-    // Define function for LLM to call when no relevant documents are found
-    const noRelevantDocsFunction = {
-      type: 'function' as const,
-      function: {
-        name: 'no_relevant_documents',
-        description: 'ONLY call this function if the provided document context is COMPLETELY UNRELATED to the user\'s question (e.g., context is about contracts but question is about case law, or context mentions completely different parties/topics). If the context is even remotely related to the question topic, you MUST answer based on it instead of calling this function. This function triggers a search for similar files.',
-        parameters: {
-          type: 'object',
-          properties: {
-            reason: {
-              type: 'string',
-              description: 'Brief reason why the documents are not relevant (e.g., "No documents mention CAPTK", "Documents are about different topic")'
-            },
-            query: {
-              type: 'string',
-              description: 'The user\'s original query for searching similar files'
-            }
+  logger.info('🎯 Calling LLM with RAG context...');
+
+  // Only provide the function if we have contexts but they might be irrelevant
+  // If we have high-scoring contexts, don't provide the function at all
+  const hasHighScoreContexts = retrievedContexts.some(ctx => (ctx.score || 0) > 0.7);
+  const shouldProvideFunction = !hasHighScoreContexts && retrievedContexts.length > 0;
+
+  // Define function for LLM to call when no relevant documents are found
+  const noRelevantDocsFunction = {
+    type: 'function' as const,
+    function: {
+      name: 'no_relevant_documents',
+      description: 'ONLY call this function if the provided document context is COMPLETELY UNRELATED to the user\'s question (e.g., context is about contracts but question is about case law, or context mentions completely different parties/topics). If the context is even remotely related to the question topic, you MUST answer based on it instead of calling this function. This function triggers a search for similar files.',
+      parameters: {
+        type: 'object',
+        properties: {
+          reason: {
+            type: 'string',
+            description: 'Brief reason why the documents are not relevant (e.g., "No documents mention CAPTK", "Documents are about different topic")'
           },
-          required: ['reason', 'query']
-        }
+          query: {
+            type: 'string',
+            description: 'The user\'s original query for searching similar files'
+          }
+        },
+        required: ['reason', 'query']
       }
-    };
+    }
+  };
 
-    // Add function calling support to the chat request (only if we should provide it)
-    const functionCallingOptions = {
-      ...chatOptions,
-      functions: shouldProvideFunction ? [noRelevantDocsFunction] : [], // Only provide function if contexts might be irrelevant
-      functionCall: shouldProvideFunction ? ('auto' as const) : undefined // Disable function calling if we have high-score contexts
-    };
+  // Add function calling support to the chat request (only if we should provide it)
+  const functionCallingOptions = {
+    ...chatOptions,
+    functions: shouldProvideFunction ? [noRelevantDocsFunction] : [], // Only provide function if contexts might be irrelevant
+    functionCall: shouldProvideFunction ? ('auto' as const) : undefined // Disable function calling if we have high-score contexts
+  };
 
-    // Generate response with RAG, including conversation history and function calling
-    const conversationHistory = searchOptions.conversationHistory;
-    // Set temperature from retrieval characteristics if available
-    const characteristics = searchOptions.querySpec?.retrievalCharacteristics;
-    const temperature = characteristics?.temperature !== undefined 
-      ? characteristics.temperature 
-      : (characteristics?.requiresExhaustiveRetrieval || characteristics?.needsStructuredOutput ? 0 : chatOptions?.temperature);
-    
-    const finalChatOptions = { ...chatOptions, temperature };
-    
-    const response = shouldProvideFunction 
-      ? await chatWithRagAndFunctions(userInput, ragContext, functionCallingOptions, conversationHistory, noRelevantDocsFunction, searchOptions.querySpec)
-      : await chatWithRag(userInput, ragContext, finalChatOptions, conversationHistory, searchOptions.querySpec); // Use regular RAG without function calling
-    
-    logger.info('✅ LLM response generated:', {
-      responseLength: response.text.length,
-      model: response.model,
-      usage: response.usage,
-      responsePreview: response.text.substring(0, 200) + '...'
-    });
+  // Generate response with RAG, including conversation history and function calling
+  const conversationHistory = searchOptions.conversationHistory;
+  // Set temperature from retrieval characteristics if available
+  const characteristics = searchOptions.querySpec?.retrievalCharacteristics;
+  const temperature = characteristics?.temperature !== undefined
+    ? characteristics.temperature
+    : (characteristics?.requiresExhaustiveRetrieval || characteristics?.needsStructuredOutput ? 0 : chatOptions?.temperature);
 
-    // Debug: Check searchResults before sources construction
-    logger.info('🔍 Debug before sources construction:', {
-      searchResultsLength: searchResults.length,
-      searchResultsType: typeof searchResults,
-      searchResultsIsArray: Array.isArray(searchResults),
-      sampleSearchResult: searchResults[0] ? {
-        chunk_id: searchResults[0].chunk_id,
-        s3_url: searchResults[0].s3_url,
-        s3_key: searchResults[0].s3_key,
-        original_file_name: searchResults[0].original_file_name
-      } : null
-    });
+  const finalChatOptions = { ...chatOptions, temperature };
 
-    // Use the stored search results for sources construction
-    const sourcesToUse = searchResultsForSources || searchResults || [];
-    logger.info('🔍 Using search results for sources:', {
-      sourcesToUseLength: sourcesToUse.length,
-      sampleSourceToUse: sourcesToUse[0] ? {
-        chunk_id: sourcesToUse[0].chunk_id,
-        s3_url: sourcesToUse[0].s3_url,
-        s3_key: sourcesToUse[0].s3_key,
-        original_file_name: sourcesToUse[0].original_file_name
-      } : null
-    });
+  const response = shouldProvideFunction
+    ? await chatWithRagAndFunctions(userInput, ragContext, functionCallingOptions, conversationHistory, noRelevantDocsFunction, searchOptions.querySpec)
+    : await chatWithRag(userInput, ragContext, finalChatOptions, conversationHistory, searchOptions.querySpec); // Use regular RAG without function calling
 
-    // Use helper function to build sources
-    const sources = await buildSources(sourcesToUse);
+  logger.info('✅ LLM response generated:', {
+    responseLength: response.text.length,
+    model: response.model,
+    usage: response.usage,
+    responsePreview: response.text.substring(0, 200) + '...'
+  });
 
-    const responseWithSources: ChatResponse = {
-      ...response,
-      sources,
-      documentMatches,
-      llmContextChunkIds,
-      // Include multi-loop results if provided
-      multiLoopResults: searchOptions.multiLoopResults
-    };
+  // Debug: Check searchResults before sources construction
+  logger.info('🔍 Debug before sources construction:', {
+    searchResultsLength: searchResults.length,
+    searchResultsType: typeof searchResults,
+    searchResultsIsArray: Array.isArray(searchResults),
+    sampleSearchResult: searchResults[0] ? {
+      chunk_id: searchResults[0].chunk_id,
+      s3_url: searchResults[0].s3_url,
+      s3_key: searchResults[0].s3_key,
+      original_file_name: searchResults[0].original_file_name
+    } : null
+  });
 
-    logger.info('🔍 Final response with sources:', {
-      hasSources: !!responseWithSources.sources,
-      sourcesLength: responseWithSources.sources?.length || 0,
-      documentMatchesCount: responseWithSources.documentMatches?.length || 0,
-      llmContextChunkIds: responseWithSources.llmContextChunkIds,
-      responseKeys: Object.keys(responseWithSources)
-    });
+  // Use the stored search results for sources construction
+  const sourcesToUse = searchResultsForSources || searchResults || [];
+  logger.info('🔍 Using search results for sources:', {
+    sourcesToUseLength: sourcesToUse.length,
+    sampleSourceToUse: sourcesToUse[0] ? {
+      chunk_id: sourcesToUse[0].chunk_id,
+      s3_url: sourcesToUse[0].s3_url,
+      s3_key: sourcesToUse[0].s3_key,
+      original_file_name: sourcesToUse[0].original_file_name
+    } : null
+  });
 
-    return responseWithSources;
-  }
+  // Use helper function to build sources
+  const sources = await buildSources(sourcesToUse);
+
+  const responseWithSources: ChatResponse = {
+    ...response,
+    sources,
+    documentMatches,
+    llmContextChunkIds,
+    // Include multi-loop results if provided
+    multiLoopResults: searchOptions.multiLoopResults
+  };
+
+  logger.info('🔍 Final response with sources:', {
+    hasSources: !!responseWithSources.sources,
+    sourcesLength: responseWithSources.sources?.length || 0,
+    documentMatchesCount: responseWithSources.documentMatches?.length || 0,
+    llmContextChunkIds: responseWithSources.llmContextChunkIds,
+    responseKeys: Object.keys(responseWithSources)
+  });
+
+  return responseWithSources;
+}
 
 /**
  * Chat with memory context (no RAG search)
  * Used when query can be answered from conversation memory
  */
 export async function chatWithMemory(
-    userInput: string,
-    memoryContext: string,
-    conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
-    options?: {
-      tenantId?: string;
-      querySpec?: any;
-      filterInstructions?: string;
-      memoryDocuments?: Array<{
-        docId: string;
-        docName: string;
-        summary: string;
-        keyFacts: string[];
-        retrievedAt: Date;
-        queryContext: string;
-        metadata?: Record<string, any>;
-      }>;
-      ragContext?: {
-        chunks: any[];
-        documents: any[];
-      };
-    }
-  ): Promise<ChatResponse> {
-    logger.info('🧠 Chatting with memory context:', {
-      userInput: userInput.substring(0, 100) + '...',
-      memoryContextLength: memoryContext.length,
-      hasHistory: !!conversationHistory && conversationHistory.length > 0,
-      memoryDocsCount: options?.memoryDocuments?.length || 0
-    });
+  userInput: string,
+  memoryContext: string,
+  conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
+  options?: {
+    tenantId?: string;
+    querySpec?: any;
+    filterInstructions?: string;
+    memoryDocuments?: Array<{
+      docId: string;
+      docName: string;
+      summary: string;
+      keyFacts: string[];
+      retrievedAt: Date;
+      queryContext: string;
+      metadata?: Record<string, any>;
+    }>;
+    ragContext?: {
+      chunks: any[];
+      documents: any[];
+    };
+  }
+): Promise<ChatResponse> {
+  logger.info('🧠 Chatting with memory context:', {
+    userInput: userInput.substring(0, 100) + '...',
+    memoryContextLength: memoryContext.length,
+    hasHistory: !!conversationHistory && conversationHistory.length > 0,
+    memoryDocsCount: options?.memoryDocuments?.length || 0
+  });
 
-    // Build system prompt with memory context
-    const systemPrompt = `You are a helpful legal assistant. Answer the user's question based on the conversation memory provided.
+  // Build system prompt with memory context
+  const systemPrompt = `You are a helpful legal assistant. Answer the user's question based on the conversation memory provided.
 
 ## Conversation Memory:
 ${memoryContext}
@@ -1645,301 +1645,301 @@ ${options.filterInstructions}\n` : ''}
 - If the memory doesn't contain enough information, politely say so
 - Never make up information not in the memory context`;
 
-    // Build messages
-    const messages: ChatMessage[] = [
-      { role: 'system', content: systemPrompt }
-    ];
+  // Build messages
+  const messages: ChatMessage[] = [
+    { role: 'system', content: systemPrompt }
+  ];
 
-    // Add conversation history
-    if (conversationHistory && conversationHistory.length > 0) {
-      const recentHistory = conversationHistory.slice(-20);
-      for (const msg of recentHistory) {
-        messages.push({
-          role: msg.type === 'user' ? 'user' : 'assistant',
-          content: msg.content
-        });
-      }
+  // Add conversation history
+  if (conversationHistory && conversationHistory.length > 0) {
+    const recentHistory = conversationHistory.slice(-20);
+    for (const msg of recentHistory) {
+      messages.push({
+        role: msg.type === 'user' ? 'user' : 'assistant',
+        content: msg.content
+      });
     }
-
-    // Add current user message
-    messages.push({ role: 'user', content: userInput });
-
-    // Call LLM
-    const response = await chat(messages, {
-      model: getDefaultModel(),
-      temperature: 0.7
-    });
-
-    // Build sources and documentMatches from RAG context or memory documents
-    let sources: any[] = [];
-    let documentMatches: any[] = [];
-
-    // Prefer RAG context if available (from OpenSearch search)
-    if (options?.ragContext && options.ragContext.chunks.length > 0) {
-      try {
-        const ragChunks = options.ragContext.chunks;
-        const ragDocs = options.ragContext.documents;
-
-        // Build sources from RAG chunks
-        sources = await Promise.all(ragChunks.map(async (chunk: any) => {
-          const { s3Url, s3Key, originalFileName } = await generateSourceS3Url(
-            chunk.doc_id || '',
-            chunk.s3_key || chunk.doc_id,
-            chunk.original_file_name,
-            chunk.chunk_id,
-            chunk.s3_url // Pass existing s3_url to preserve it
-          );
-
-          const sanitizedText = sanitizeSourceText(chunk.text);
-
-          return {
-            chunk_id: chunk.chunk_id,
-            doc_id: chunk.doc_id,
-            original_file_name: originalFileName,
-            s3_url: s3Url || chunk.s3_url,
-            s3_key: s3Key,
-            text: sanitizedText,
-            score: chunk.score || 1.0,
-            page_number: chunk.page_number,
-            section_title: chunk.section_title,
-            clause_number: chunk.clause_number,
-            source_context: chunk.source_context
-          };
-        }));
-
-        // Build documentMatches from RAG chunks grouped by document
-        const docMap = new Map<string, any[]>();
-        ragChunks.forEach((chunk: any) => {
-          if (!docMap.has(chunk.doc_id)) {
-            docMap.set(chunk.doc_id, []);
-          }
-          docMap.get(chunk.doc_id)!.push(chunk);
-        });
-
-        documentMatches = await Promise.all(Array.from(docMap.entries()).map(async ([docId, docChunks]) => {
-          const memDoc = ragDocs.find(d => d.docId === docId);
-          const bestScore = Math.max(...docChunks.map((c: any) => c.score || 0));
-          const pageNumbers = [...new Set(docChunks.map((c: any) => c.page_number).filter((p: any) => p !== undefined))] as number[];
-          
-          const { s3Url: generatedS3Url, s3Key: finalS3Key } = await generateSourceS3Url(
-            docId,
-            docChunks[0]?.s3_key || docId,
-            memDoc?.docName || docChunks[0]?.original_file_name
-          );
-          const s3Url = generatedS3Url || docChunks[0]?.s3_url;
-          const s3Key = finalS3Key;
-
-          return {
-            doc_id: docId,
-            original_file_name: memDoc?.docName || docChunks[0]?.original_file_name,
-            s3_url: s3Url,
-            s3_key: s3Key,
-            bestScore: bestScore,
-            totalMatches: docChunks.length,
-            pageNumbers: pageNumbers.sort((a, b) => a - b),
-            topSnippets: docChunks.slice(0, 5).map((chunk: any) => ({
-              chunk_id: chunk.chunk_id,
-              text: chunk.text?.substring(0, 300) || '',
-              score: chunk.score,
-              page_number: chunk.page_number,
-              section_title: chunk.section_title,
-              clause_number: chunk.clause_number
-            }))
-          };
-        }));
-
-        logger.info('📚 Built sources from RAG context:', {
-          sourcesCount: sources.length,
-          documentMatchesCount: documentMatches.length
-        });
-      } catch (error) {
-        logger.error('❌ Failed to build sources from RAG context:', error);
-      }
-    } else if (options?.memoryDocuments && options.memoryDocuments.length > 0) {
-      // Fallback: Build from memory documents if no RAG context
-      try {
-
-        // Get chunks for each memory document
-        const allChunks: any[] = [];
-        for (const memDoc of options.memoryDocuments) {
-          try {
-            const chunks = await getDocumentChunks(memDoc.docId, {
-              size: 10, // Get a few representative chunks
-              tenantId: options.tenantId,
-              includeMetadata: true
-            });
-            
-            if (chunks.length > 0) {
-              allChunks.push(...chunks);
-              
-              // Build document match entry
-              const docChunks = chunks;
-              const bestScore = Math.max(...docChunks.map(c => c.score || 0));
-              const pageNumbers = [...new Set(docChunks.map(c => c.page_number).filter(p => p !== undefined))] as number[];
-              
-              // Get S3 URL
-              const { s3Url: generatedS3Url, s3Key: finalS3Key } = await generateSourceS3Url(
-                memDoc.docId,
-                docChunks[0]?.s3_key || memDoc.docId,
-                memDoc.docName
-              );
-              const s3Url = generatedS3Url || docChunks[0]?.s3_url;
-              const s3Key = finalS3Key;
-
-              documentMatches.push({
-                doc_id: memDoc.docId,
-                original_file_name: memDoc.docName,
-                s3_url: s3Url,
-                s3_key: s3Key,
-                bestScore: bestScore,
-                totalMatches: docChunks.length,
-                pageNumbers: pageNumbers.sort((a, b) => a - b),
-                topSnippets: docChunks.slice(0, 3).map(chunk => ({
-                  chunk_id: chunk.chunk_id,
-                  text: chunk.text?.substring(0, 200) || '',
-                  score: chunk.score,
-                  page_number: chunk.page_number,
-                  section_title: chunk.section_title,
-                  clause_number: chunk.clause_number
-                }))
-              });
-            }
-          } catch (error) {
-            logger.warn(`⚠️ Failed to get chunks for memory doc ${memDoc.docId}:`, error);
-          }
-        }
-
-        // Build sources from chunks
-        sources = await Promise.all(allChunks.slice(0, 20).map(async (chunk) => {
-          const { s3Url, s3Key, originalFileName } = await generateSourceS3Url(
-            chunk.doc_id || '',
-            chunk.s3_key || chunk.doc_id,
-            chunk.original_file_name,
-            chunk.chunk_id,
-            chunk.s3_url // Pass existing s3_url to preserve it
-          );
-
-          const sanitizedText = sanitizeSourceText(chunk.text);
-
-          return {
-            chunk_id: chunk.chunk_id,
-            doc_id: chunk.doc_id,
-            original_file_name: originalFileName,
-            s3_url: s3Url || chunk.s3_url,
-            s3_key: s3Key,
-            text: sanitizedText,
-            score: chunk.score || 1.0,
-            page_number: chunk.page_number,
-            section_title: chunk.section_title,
-            clause_number: chunk.clause_number,
-            source_context: chunk.source_context
-          };
-        }));
-
-        logger.info('📚 Built sources from memory documents:', {
-          sourcesCount: sources.length,
-          documentMatchesCount: documentMatches.length
-        });
-      } catch (error) {
-        logger.error('❌ Failed to build sources from memory documents:', error);
-      }
-    }
-
-    return {
-      text: response.text,
-      model: response.model,
-      usage: response.usage,
-      sources: sources,
-      documentMatches: documentMatches,
-      llmContextChunkIds: sources.map(s => s.chunk_id),
-      raw: response.raw
-    };
   }
+
+  // Add current user message
+  messages.push({ role: 'user', content: userInput });
+
+  // Call LLM
+  const response = await chat(messages, {
+    model: getDefaultModel(),
+    temperature: 0.7
+  });
+
+  // Build sources and documentMatches from RAG context or memory documents
+  let sources: any[] = [];
+  let documentMatches: any[] = [];
+
+  // Prefer RAG context if available (from OpenSearch search)
+  if (options?.ragContext && options.ragContext.chunks.length > 0) {
+    try {
+      const ragChunks = options.ragContext.chunks;
+      const ragDocs = options.ragContext.documents;
+
+      // Build sources from RAG chunks
+      sources = await Promise.all(ragChunks.map(async (chunk: any) => {
+        const { s3Url, s3Key, originalFileName } = await generateSourceS3Url(
+          chunk.doc_id || '',
+          chunk.s3_key || chunk.doc_id,
+          chunk.original_file_name,
+          chunk.chunk_id,
+          chunk.s3_url // Pass existing s3_url to preserve it
+        );
+
+        const sanitizedText = sanitizeSourceText(chunk.text);
+
+        return {
+          chunk_id: chunk.chunk_id,
+          doc_id: chunk.doc_id,
+          original_file_name: originalFileName,
+          s3_url: s3Url || chunk.s3_url,
+          s3_key: s3Key,
+          text: sanitizedText,
+          score: chunk.score || 1.0,
+          page_number: chunk.page_number,
+          section_title: chunk.section_title,
+          clause_number: chunk.clause_number,
+          source_context: chunk.source_context
+        };
+      }));
+
+      // Build documentMatches from RAG chunks grouped by document
+      const docMap = new Map<string, any[]>();
+      ragChunks.forEach((chunk: any) => {
+        if (!docMap.has(chunk.doc_id)) {
+          docMap.set(chunk.doc_id, []);
+        }
+        docMap.get(chunk.doc_id)!.push(chunk);
+      });
+
+      documentMatches = await Promise.all(Array.from(docMap.entries()).map(async ([docId, docChunks]) => {
+        const memDoc = ragDocs.find(d => d.docId === docId);
+        const bestScore = Math.max(...docChunks.map((c: any) => c.score || 0));
+        const pageNumbers = [...new Set(docChunks.map((c: any) => c.page_number).filter((p: any) => p !== undefined))] as number[];
+
+        const { s3Url: generatedS3Url, s3Key: finalS3Key } = await generateSourceS3Url(
+          docId,
+          docChunks[0]?.s3_key || docId,
+          memDoc?.docName || docChunks[0]?.original_file_name
+        );
+        const s3Url = generatedS3Url || docChunks[0]?.s3_url;
+        const s3Key = finalS3Key;
+
+        return {
+          doc_id: docId,
+          original_file_name: memDoc?.docName || docChunks[0]?.original_file_name,
+          s3_url: s3Url,
+          s3_key: s3Key,
+          bestScore: bestScore,
+          totalMatches: docChunks.length,
+          pageNumbers: pageNumbers.sort((a, b) => a - b),
+          topSnippets: docChunks.slice(0, 5).map((chunk: any) => ({
+            chunk_id: chunk.chunk_id,
+            text: chunk.text?.substring(0, 300) || '',
+            score: chunk.score,
+            page_number: chunk.page_number,
+            section_title: chunk.section_title,
+            clause_number: chunk.clause_number
+          }))
+        };
+      }));
+
+      logger.info('📚 Built sources from RAG context:', {
+        sourcesCount: sources.length,
+        documentMatchesCount: documentMatches.length
+      });
+    } catch (error) {
+      logger.error('❌ Failed to build sources from RAG context:', error);
+    }
+  } else if (options?.memoryDocuments && options.memoryDocuments.length > 0) {
+    // Fallback: Build from memory documents if no RAG context
+    try {
+
+      // Get chunks for each memory document
+      const allChunks: any[] = [];
+      for (const memDoc of options.memoryDocuments) {
+        try {
+          const chunks = await getDocumentChunks(memDoc.docId, {
+            size: 10, // Get a few representative chunks
+            tenantId: options.tenantId,
+            includeMetadata: true
+          });
+
+          if (chunks.length > 0) {
+            allChunks.push(...chunks);
+
+            // Build document match entry
+            const docChunks = chunks;
+            const bestScore = Math.max(...docChunks.map(c => c.score || 0));
+            const pageNumbers = [...new Set(docChunks.map(c => c.page_number).filter(p => p !== undefined))] as number[];
+
+            // Get S3 URL
+            const { s3Url: generatedS3Url, s3Key: finalS3Key } = await generateSourceS3Url(
+              memDoc.docId,
+              docChunks[0]?.s3_key || memDoc.docId,
+              memDoc.docName
+            );
+            const s3Url = generatedS3Url || docChunks[0]?.s3_url;
+            const s3Key = finalS3Key;
+
+            documentMatches.push({
+              doc_id: memDoc.docId,
+              original_file_name: memDoc.docName,
+              s3_url: s3Url,
+              s3_key: s3Key,
+              bestScore: bestScore,
+              totalMatches: docChunks.length,
+              pageNumbers: pageNumbers.sort((a, b) => a - b),
+              topSnippets: docChunks.slice(0, 3).map(chunk => ({
+                chunk_id: chunk.chunk_id,
+                text: chunk.text?.substring(0, 200) || '',
+                score: chunk.score,
+                page_number: chunk.page_number,
+                section_title: chunk.section_title,
+                clause_number: chunk.clause_number
+              }))
+            });
+          }
+        } catch (error) {
+          logger.warn(`⚠️ Failed to get chunks for memory doc ${memDoc.docId}:`, error);
+        }
+      }
+
+      // Build sources from chunks
+      sources = await Promise.all(allChunks.slice(0, 20).map(async (chunk) => {
+        const { s3Url, s3Key, originalFileName } = await generateSourceS3Url(
+          chunk.doc_id || '',
+          chunk.s3_key || chunk.doc_id,
+          chunk.original_file_name,
+          chunk.chunk_id,
+          chunk.s3_url // Pass existing s3_url to preserve it
+        );
+
+        const sanitizedText = sanitizeSourceText(chunk.text);
+
+        return {
+          chunk_id: chunk.chunk_id,
+          doc_id: chunk.doc_id,
+          original_file_name: originalFileName,
+          s3_url: s3Url || chunk.s3_url,
+          s3_key: s3Key,
+          text: sanitizedText,
+          score: chunk.score || 1.0,
+          page_number: chunk.page_number,
+          section_title: chunk.section_title,
+          clause_number: chunk.clause_number,
+          source_context: chunk.source_context
+        };
+      }));
+
+      logger.info('📚 Built sources from memory documents:', {
+        sourcesCount: sources.length,
+        documentMatchesCount: documentMatches.length
+      });
+    } catch (error) {
+      logger.error('❌ Failed to build sources from memory documents:', error);
+    }
+  }
+
+  return {
+    text: response.text,
+    model: response.model,
+    usage: response.usage,
+    sources: sources,
+    documentMatches: documentMatches,
+    llmContextChunkIds: sources.map(s => s.chunk_id),
+    raw: response.raw
+  };
+}
 
 /**
  * Stream with search
  */
 export async function streamWithSearch(
-    userInput: string, 
-    searchOptions: {
-      tenantId?: string;
-      docId?: string;
-      maxResults?: number;
-      minScore?: number;
-      searchType?: 'vector' | 'text' | 'hybrid';
-    } = {},
-    chatOptions?: ChatRequestOptions
-  ): Promise<Readable> {
-    let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
+  userInput: string,
+  searchOptions: {
+    tenantId?: string;
+    docId?: string;
+    maxResults?: number;
+    minScore?: number;
+    searchType?: 'vector' | 'text' | 'hybrid';
+  } = {},
+  chatOptions?: ChatRequestOptions
+): Promise<Readable> {
+  let retrievedContexts: Array<{ id: string; text: string; score?: number; metadata?: Record<string, any> }> = [];
 
-    try {
-      // Generate embedding for the user input
-      const embedding = await embed(userInput);
-      const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
+  try {
+    // Generate embedding for the user input
+    const embedding = await embed(userInput);
+    const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
 
-      // Search based on type
-      let searchResults;
-      switch (searchOptions.searchType || 'hybrid') {
-        case 'vector':
-          searchResults = await searchChunksByVector(queryVector, {
-            size: searchOptions.maxResults || 5,
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId,
-            minScore: searchOptions.minScore
-          });
-          break;
-        case 'text':
-          searchResults = await searchChunksByText(userInput, {
-            size: searchOptions.maxResults || 5,
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId,
-            minScore: searchOptions.minScore
-          });
-          break;
-        case 'hybrid':
-        default:
-          searchResults = await searchChunksHybrid(queryVector, userInput, {
-            size: searchOptions.maxResults || 5,
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId,
-            minScore: searchOptions.minScore
-          });
-          break;
-      }
-
-      // Transform search results to RAG context format with enhanced source information
-      retrievedContexts = searchResults.map(result => ({
-        id: result.chunk_id,
-        text: result.text,
-        score: result.score,
-        // Enhanced metadata for better context
-        s3_url: result.s3_url,
-        s3_key: result.s3_key,
-        original_file_name: result.original_file_name,
-        page_number: result.page_number,
-        section_title: result.section_title,
-        doc_id: result.doc_id,
-        metadata: {
-          doc_id: result.doc_id,
-          page_start: result.page_start,
-          page_end: result.page_end,
-          page_number: result.page_number,
-          section_title: result.section_title,
-          clause_number: result.clause_number,
-          source_context: result.source_context,
-          start_index: result.start_index,
-          end_index: result.end_index,
-          created_at: result.created_at
-        }
-      }));
-
-    } catch (error) {
-      logger.warn('Search failed, proceeding without context:', error);
+    // Search based on type
+    let searchResults;
+    switch (searchOptions.searchType || 'hybrid') {
+      case 'vector':
+        searchResults = await searchChunksByVector(queryVector, {
+          size: searchOptions.maxResults || 5,
+          tenantId: searchOptions.tenantId,
+          docId: searchOptions.docId,
+          minScore: searchOptions.minScore
+        });
+        break;
+      case 'text':
+        searchResults = await searchChunksByText(userInput, {
+          size: searchOptions.maxResults || 5,
+          tenantId: searchOptions.tenantId,
+          docId: searchOptions.docId,
+          minScore: searchOptions.minScore
+        });
+        break;
+      case 'hybrid':
+      default:
+        searchResults = await searchChunksHybrid(queryVector, userInput, {
+          size: searchOptions.maxResults || 5,
+          tenantId: searchOptions.tenantId,
+          docId: searchOptions.docId,
+          minScore: searchOptions.minScore
+        });
+        break;
     }
 
-    // Build RAG context
-    const ragContext: RagContext = {
-      systemPrompt: `You are a helpful legal assistant and personal document assistant. 
+    // Transform search results to RAG context format with enhanced source information
+    retrievedContexts = searchResults.map(result => ({
+      id: result.chunk_id,
+      text: result.text,
+      score: result.score,
+      // Enhanced metadata for better context
+      s3_url: result.s3_url,
+      s3_key: result.s3_key,
+      original_file_name: result.original_file_name,
+      page_number: result.page_number,
+      section_title: result.section_title,
+      doc_id: result.doc_id,
+      metadata: {
+        doc_id: result.doc_id,
+        page_start: result.page_start,
+        page_end: result.page_end,
+        page_number: result.page_number,
+        section_title: result.section_title,
+        clause_number: result.clause_number,
+        source_context: result.source_context,
+        start_index: result.start_index,
+        end_index: result.end_index,
+        created_at: result.created_at
+      }
+    }));
+
+  } catch (error) {
+    logger.warn('Search failed, proceeding without context:', error);
+  }
+
+  // Build RAG context
+  const ragContext: RagContext = {
+    systemPrompt: `You are a helpful legal assistant and personal document assistant. 
 
 CRITICAL INSTRUCTION: You MUST ALWAYS answer questions based on the provided document context from OpenSearch. Provide detailed, comprehensive answers by thoroughly reading and analyzing the context.
 
@@ -1952,89 +1952,89 @@ When you have document context available:
 - Provide thorough explanations and detailed analysis based on the context
 - Extract and present all relevant information from the context in a comprehensive manner
 - Be helpful and positive in your responses`,
-      retrievedContexts
-    };
+    retrievedContexts
+  };
 
-    // ✅ LAYER 3: Force Gemini for streaming RAG response generation (when hybrid mode enabled)
-    const streamingOptions = { ...chatOptions };
-    if (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE) {
-      streamingOptions.model = process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
-      logger.info('✅ Using Gemini for Layer 3 (streaming RAG response generation):', {
-        model: streamingOptions.model
-      });
-    }
-    
-    // Generate streaming response with RAG
-    return streamWithRag(userInput, ragContext, streamingOptions);
+  // ✅ LAYER 3: Force Gemini for streaming RAG response generation (when hybrid mode enabled)
+  const streamingOptions = { ...chatOptions };
+  if (HYBRID_MODEL_CONFIG.FORCE_GEMINI_FOR_RESPONSE_GENERATION && HYBRID_MODEL_CONFIG.ENABLE_HYBRID_MODE) {
+    streamingOptions.model = process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
+    logger.info('✅ Using Gemini for Layer 3 (streaming RAG response generation):', {
+      model: streamingOptions.model
+    });
   }
+
+  // Generate streaming response with RAG
+  return streamWithRag(userInput, ragContext, streamingOptions);
+}
 
 /**
  * Analyze an image using GPT-4o vision
  */
 export async function analyzeImage(options: ImageAnalysisOptions): Promise<string> {
-    const {
-      image,
-      mimeType,
-      prompt,
-      model = 'gpt-4o',
-      temperature = 0.1,
-      maxTokens = 4000
-    } = options;
+  const {
+    image,
+    mimeType,
+    prompt,
+    model = 'gpt-4o',
+    temperature = 0.1,
+    maxTokens = 4000
+  } = options;
 
-    try {
-      logger.info('🤖 Analyzing image with GPT-4o...');
-      
-      // Use OpenAI API for image analysis
-      const response = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${process.env.OPENAI_API_KEY}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: model,
-          messages: [
-            {
-              role: 'user',
-              content: [
-                {
-                  type: 'text',
-                  text: prompt
-                },
-                {
-                  type: 'image_url',
-                  image_url: {
-                    url: `data:${mimeType};base64,${image}`
-                  }
+  try {
+    logger.info('🤖 Analyzing image with GPT-4o...');
+
+    // Use OpenAI API for image analysis
+    const response = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${process.env.OPENAI_API_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: model,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: prompt
+              },
+              {
+                type: 'image_url',
+                image_url: {
+                  url: `data:${mimeType};base64,${image}`
                 }
-              ]
-            }
-          ],
-          temperature: temperature,
-          max_tokens: maxTokens
-        })
-      });
+              }
+            ]
+          }
+        ],
+        temperature: temperature,
+        max_tokens: maxTokens
+      })
+    });
 
-      if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(`OpenAI API error: ${errorData.error?.message || 'Unknown error'}`);
-      }
-
-      const data = await response.json();
-      const analysis = data.choices[0]?.message?.content;
-
-      if (!analysis) {
-        throw new Error('No analysis returned from GPT-4o');
-      }
-
-      logger.info(`✅ Image analysis completed: ${analysis.length} characters`);
-      return analysis;
-
-    } catch (error: any) {
-      logger.error('❌ Image analysis failed:', error);
-      throw new Error(`Image analysis failed: ${error.message}`);
+    if (!response.ok) {
+      const errorData = await response.json();
+      throw new Error(`OpenAI API error: ${errorData.error?.message || 'Unknown error'}`);
     }
+
+    const data = await response.json();
+    const analysis = data.choices[0]?.message?.content;
+
+    if (!analysis) {
+      throw new Error('No analysis returned from GPT-4o');
+    }
+
+    logger.info(`✅ Image analysis completed: ${analysis.length} characters`);
+    return analysis;
+
+  } catch (error: any) {
+    logger.error('❌ Image analysis failed:', error);
+    throw new Error(`Image analysis failed: ${error.message}`);
   }
+}
 
 /**
  * Enhanced RAG with task planning, contextual retrieval, and context window management
@@ -2046,155 +2046,257 @@ export async function analyzeImage(options: ImageAnalysisOptions): Promise<strin
  * This function will be removed in a future version.
  */
 export async function chatWithEnhancedRAG(
-    userInput: string,
-    searchOptions: {
-      tenantId?: string;
-      docId?: string;
-      maxResults?: number;
-      minScore?: number;
-      searchType?: 'vector' | 'text' | 'hybrid';
-      displayLimit?: number;
-      llmLimit?: number;
-      querySpec?: import('../types/queryTransformation').QuerySpec;
-      conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
-      attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
-      taskPlan?: import('../types/taskPlanning').TaskPlan;
-      // Dynamic filtering options
-      rerankerMinScore?: number;  // Min reranker score threshold (default: 0.7)
-      useDynamicLimit?: boolean;  // Enable dynamic filtering (default: true)
-      maxDynamicLimit?: number;   // Max chunks even if all pass (default: 50)
-    } = {},
-    chatOptions?: ChatRequestOptions
-  ): Promise<any> {
-    // ✅ DEBUG: Log function entry - USE LOGGER TO ENSURE VISIBILITY
-    logger.info('🚀 [chatWithEnhancedRAG] Function called with:', {
-      userInput: userInput.substring(0, 100),
-      hasQuerySpec: !!searchOptions.querySpec,
-      querySpecIntent: searchOptions.querySpec?.intent,
-      querySpecParties: searchOptions.querySpec?.parties,
-      querySpecExactIdentifiers: searchOptions.querySpec?.exactIdentifiers
+  userInput: string,
+  searchOptions: {
+    tenantId?: string;
+    docId?: string;
+    maxResults?: number;
+    minScore?: number;
+    searchType?: 'vector' | 'text' | 'hybrid';
+    displayLimit?: number;
+    llmLimit?: number;
+    querySpec?: import('../types/queryTransformation').QuerySpec;
+    conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
+    attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
+    taskPlan?: import('../types/taskPlanning').TaskPlan;
+    // Dynamic filtering options
+    rerankerMinScore?: number;  // Min reranker score threshold (default: 0.7)
+    useDynamicLimit?: boolean;  // Enable dynamic filtering (default: true)
+    maxDynamicLimit?: number;   // Max chunks even if all pass (default: 50)
+  } = {},
+  chatOptions?: ChatRequestOptions
+): Promise<any> {
+  // ✅ DEBUG: Log function entry - USE LOGGER TO ENSURE VISIBILITY
+  logger.info('🚀 [chatWithEnhancedRAG] Function called with:', {
+    userInput: userInput.substring(0, 100),
+    hasQuerySpec: !!searchOptions.querySpec,
+    querySpecIntent: searchOptions.querySpec?.intent,
+    querySpecParties: searchOptions.querySpec?.parties,
+    querySpecExactIdentifiers: searchOptions.querySpec?.exactIdentifiers
+  });
+  const startTime = Date.now();
+  let retrievalStart = Date.now();
+  let rerankingStart = 0;
+  let generationStart = 0;
+
+  try {
+    // ✅ CRITICAL: Classify query FIRST (before any expensive operations)
+    // This allows us to skip vector search for deterministic queries
+    logger.info('🔍 [chatWithEnhancedRAG] ===== CLASSIFICATION (EARLY) =====');
+    logger.info('🔍 [chatWithEnhancedRAG] Classification entry point - querySpec present:', {
+      querySpecPresent: !!searchOptions.querySpec
     });
-    const startTime = Date.now();
-    let retrievalStart = Date.now();
-    let rerankingStart = 0;
-    let generationStart = 0;
-
-    try {
-      // ✅ CRITICAL: Classify query FIRST (before any expensive operations)
-      // This allows us to skip vector search for deterministic queries
-      logger.info('🔍 [chatWithEnhancedRAG] ===== CLASSIFICATION (EARLY) =====');
-      logger.info('🔍 [chatWithEnhancedRAG] Classification entry point - querySpec present:', {
-        querySpecPresent: !!searchOptions.querySpec
+    if (searchOptions.querySpec) {
+      logger.info('🔍 [chatWithEnhancedRAG] QuerySpec details:', {
+        intent: searchOptions.querySpec.intent,
+        parties: searchOptions.querySpec.parties,
+        exactIdentifiers: searchOptions.querySpec.exactIdentifiers,
+        hasRetrievalCharacteristics: !!searchOptions.querySpec.retrievalCharacteristics,
+        useDeterministicMode: searchOptions.querySpec.retrievalCharacteristics?.useDeterministicMode
       });
-      if (searchOptions.querySpec) {
-        logger.info('🔍 [chatWithEnhancedRAG] QuerySpec details:', {
-          intent: searchOptions.querySpec.intent,
-          parties: searchOptions.querySpec.parties,
-          exactIdentifiers: searchOptions.querySpec.exactIdentifiers,
-          hasRetrievalCharacteristics: !!searchOptions.querySpec.retrievalCharacteristics,
-          useDeterministicMode: searchOptions.querySpec.retrievalCharacteristics?.useDeterministicMode
-        });
-      }
-      
-      const queryClassification = searchOptions.querySpec 
-        ? classifyQuerySearchMode(searchOptions.querySpec)
-        : { mode: 'semantic' as const, reason: 'No QuerySpec provided', confidence: 0.5 };
-      
-      // ✅ DEBUG: Log classification result
-      logger.info('🔍 [chatWithEnhancedRAG] Classification result:', {
-        mode: queryClassification.mode,
-        reason: queryClassification.reason,
-        confidence: queryClassification.confidence
+    }
+
+    const queryClassification = searchOptions.querySpec
+      ? classifyQuerySearchMode(searchOptions.querySpec)
+      : { mode: 'semantic' as const, reason: 'No QuerySpec provided', confidence: 0.5 };
+
+    // ✅ DEBUG: Log classification result
+    logger.info('🔍 [chatWithEnhancedRAG] Classification result:', {
+      mode: queryClassification.mode,
+      reason: queryClassification.reason,
+      confidence: queryClassification.confidence
+    });
+
+    if (searchOptions.querySpec) {
+      logQueryClassification(searchOptions.querySpec, queryClassification);
+    }
+
+    // Legacy support: Check explicit flags and characteristics
+    const characteristics = searchOptions.querySpec?.retrievalCharacteristics;
+    const requiresExhaustive = characteristics?.requiresExhaustiveRetrieval === true;
+    const needsStructured = characteristics?.needsStructuredOutput === true;
+    const hasExactIdsForDeterministic = searchOptions.querySpec?.exactIdentifiers &&
+      searchOptions.querySpec.exactIdentifiers.length > 0;
+
+    // Use deterministic mode if:
+    // 1. Query classification says deterministic, OR
+    // 2. Explicit flag is set, OR
+    // 3. Legacy conditions (for backward compatibility)
+    const useDeterministicMode =
+      queryClassification.mode === 'deterministic' ||
+      characteristics?.useDeterministicMode === true ||
+      (searchOptions.querySpec?.intent === 'LISTING_REPORT' && hasExactIdsForDeterministic) ||
+      (requiresExhaustive && hasExactIdsForDeterministic && needsStructured);
+
+    // ✅ DEBUG: Log deterministic mode decision
+    logger.info('🎯 [chatWithEnhancedRAG] Deterministic mode decision:', {
+      useDeterministicMode,
+      classificationMode: queryClassification.mode,
+      explicitFlag: characteristics?.useDeterministicMode,
+      hasExactIds: hasExactIdsForDeterministic,
+      intent: searchOptions.querySpec?.intent,
+      requiresExhaustive,
+      needsStructured
+    });
+
+    // ✅ EARLY EXIT: If deterministic mode, skip all vector search and go straight to deterministic retrieval
+    if (useDeterministicMode && searchOptions.querySpec) {
+      logger.info('🎯 ===== USING DETERMINISTIC MODE (Filter-based, no vector search) =====');
+      logger.info('🎯 [chatWithEnhancedRAG] Entering deterministic mode EARLY - skipping vector search');
+      logger.info('🎯 Using DETERMINISTIC MODE (early routing):', {
+        intent: searchOptions.querySpec.intent,
+        parties: searchOptions.querySpec.parties,
+        exactIdentifiers: searchOptions.querySpec.exactIdentifiers,
+        reason: 'Classification detected deterministic query - skipping vector search'
       });
-      
-      if (searchOptions.querySpec) {
-        logQueryClassification(searchOptions.querySpec, queryClassification);
-      }
-      
-      // Legacy support: Check explicit flags and characteristics
-      const characteristics = searchOptions.querySpec?.retrievalCharacteristics;
-      const requiresExhaustive = characteristics?.requiresExhaustiveRetrieval === true;
-      const needsStructured = characteristics?.needsStructuredOutput === true;
-      const hasExactIdsForDeterministic = searchOptions.querySpec?.exactIdentifiers && 
-                                          searchOptions.querySpec.exactIdentifiers.length > 0;
-      
-      // Use deterministic mode if:
-      // 1. Query classification says deterministic, OR
-      // 2. Explicit flag is set, OR
-      // 3. Legacy conditions (for backward compatibility)
-      const useDeterministicMode = 
-        queryClassification.mode === 'deterministic' ||
-        characteristics?.useDeterministicMode === true ||
-        (searchOptions.querySpec?.intent === 'LISTING_REPORT' && hasExactIdsForDeterministic) ||
-        (requiresExhaustive && hasExactIdsForDeterministic && needsStructured);
 
-      // ✅ DEBUG: Log deterministic mode decision
-      logger.info('🎯 [chatWithEnhancedRAG] Deterministic mode decision:', {
-        useDeterministicMode,
-        classificationMode: queryClassification.mode,
-        explicitFlag: characteristics?.useDeterministicMode,
-        hasExactIds: hasExactIdsForDeterministic,
-        intent: searchOptions.querySpec?.intent,
-        requiresExhaustive,
-        needsStructured
+      // Step 1: Deterministic retrieval (ALL matching docs via filters)
+      const deterministicStart = Date.now();
+      const deterministicChunks = await searchChunksDeterministic(
+        searchOptions.querySpec,
+        {
+          tenantId: searchOptions.tenantId,
+          docId: searchOptions.docId
+        }
+      );
+      const deterministicRetrievalTime = Date.now() - deterministicStart;
+
+      logger.info('✅ Deterministic retrieval complete:', {
+        totalChunks: deterministicChunks.length,
+        uniqueDocs: new Set(deterministicChunks.map(c => c.doc_id)).size,
+        retrievalTime: deterministicRetrievalTime
       });
 
-      // ✅ EARLY EXIT: If deterministic mode, skip all vector search and go straight to deterministic retrieval
-      if (useDeterministicMode && searchOptions.querySpec) {
-        logger.info('🎯 ===== USING DETERMINISTIC MODE (Filter-based, no vector search) =====');
-        logger.info('🎯 [chatWithEnhancedRAG] Entering deterministic mode EARLY - skipping vector search');
-        logger.info('🎯 Using DETERMINISTIC MODE (early routing):', {
-          intent: searchOptions.querySpec.intent,
-          parties: searchOptions.querySpec.parties,
-          exactIdentifiers: searchOptions.querySpec.exactIdentifiers,
-          reason: 'Classification detected deterministic query - skipping vector search'
+      // Step 1.5: Prepare RAG context to reduce token usage (extract relevant snippets)
+      const preparedContext = await prepareRagContext(
+        deterministicChunks,
+        userInput,
+        searchOptions.querySpec
+      );
+
+      logger.info('✅ RAG context preparation complete:', {
+        originalChunks: deterministicChunks.length,
+        preparedSnippets: preparedContext.textSnippets.length,
+        tokenReduction: preparedContext.reductionStats ? `${preparedContext.reductionStats.reductionPercentage.toFixed(1)}%` : 'N/A',
+        uniqueDocs: preparedContext.uniqueDocumentUrls.size
+      });
+
+      // Step 2: Check if structured extraction is actually needed
+      const needsStructuredExtraction = await isStructuredExtractionNeeded(searchOptions.querySpec);
+
+      logger.info('🔍 Checking if structured extraction is needed:', {
+        needsStructuredOutput: characteristics?.needsStructuredOutput,
+        needsStructuredExtraction,
+        query: userInput.substring(0, 100)
+      });
+
+      let formattedResponse: string;
+      generationStart = Date.now();
+
+      if (needsStructuredExtraction) {
+        // Step 2a: Extract structured data from prepared chunks (reduced token count)
+        const preparedChunksAsSearchResults: import('./searchService').SearchResult[] = preparedContext.textSnippets.map((snippet, index) => {
+          const originalChunk = deterministicChunks[snippet.originalChunkIndex];
+          return {
+            chunk_id: originalChunk?.chunk_id || `chunk-${index}`,
+            doc_id: originalChunk?.doc_id || '',
+            text: snippet.text,
+            original_file_name: originalChunk?.original_file_name,
+            page_number: originalChunk?.page_number,
+            section_title: originalChunk?.section_title,
+            s3_url: snippet.s3Url || originalChunk?.s3_url,
+            score: originalChunk?.score || 0,
+            metadata: originalChunk?.metadata || {}
+          };
         });
 
-        // Step 1: Deterministic retrieval (ALL matching docs via filters)
-        const deterministicStart = Date.now();
-        const deterministicChunks = await searchChunksDeterministic(
-          searchOptions.querySpec,
-          {
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId
-          }
-        );
-        const deterministicRetrievalTime = Date.now() - deterministicStart;
-
-        logger.info('✅ Deterministic retrieval complete:', {
-          totalChunks: deterministicChunks.length,
-          uniqueDocs: new Set(deterministicChunks.map(c => c.doc_id)).size,
-          retrievalTime: deterministicRetrievalTime
-        });
-
-        // Step 1.5: Prepare RAG context to reduce token usage (extract relevant snippets)
-        const preparedContext = await prepareRagContext(
-          deterministicChunks,
-          userInput,
+        const structuredData = await extractStructuredDataFromChunks(
+          preparedChunksAsSearchResults,
           searchOptions.querySpec
         );
 
-        logger.info('✅ RAG context preparation complete:', {
-          originalChunks: deterministicChunks.length,
-          preparedSnippets: preparedContext.textSnippets.length,
-          tokenReduction: preparedContext.reductionStats ? `${preparedContext.reductionStats.reductionPercentage.toFixed(1)}%` : 'N/A',
-          uniqueDocs: preparedContext.uniqueDocumentUrls.size
+        logger.info('✅ Structured extraction complete:', {
+          lineItems: structuredData.length,
+          uniquePOs: new Set(structuredData.map(i => i.poNumber).filter(Boolean)).size,
+          uniqueInvoices: new Set(structuredData.map(i => i.invoiceNumber).filter(Boolean)).size
         });
 
-        // Step 2: Check if structured extraction is actually needed
-        const needsStructuredExtraction = await isStructuredExtractionNeeded(searchOptions.querySpec);
+        // Step 3: Format with LLM (master-slave ONLY if > 50 chunks or > 100 structured items)
+        const MASTER_SLAVE_FORMATTING_THRESHOLD = 100;
+        const MASTER_SLAVE_CHUNK_THRESHOLD = 50;
+        const shouldUseMasterSlaveForFormatting =
+          structuredData.length > MASTER_SLAVE_FORMATTING_THRESHOLD ||
+          preparedContext.textSnippets.length > MASTER_SLAVE_CHUNK_THRESHOLD;
 
-        logger.info('🔍 Checking if structured extraction is needed:', {
-          needsStructuredOutput: characteristics?.needsStructuredOutput,
-          needsStructuredExtraction,
-          query: userInput.substring(0, 100)
-        });
+        if (shouldUseMasterSlaveForFormatting) {
+          logger.info('📊 Using master-slave RAG for large dataset:', {
+            lineItems: structuredData.length,
+            preparedSnippets: preparedContext.textSnippets.length
+          });
 
-        let formattedResponse: string;
-        generationStart = Date.now();
+          const preparedChunksAsSearchResults: import('./searchService').SearchResult[] = preparedContext.textSnippets.map((snippet, index) => {
+            const originalChunk = deterministicChunks[snippet.originalChunkIndex];
+            return {
+              chunk_id: originalChunk?.chunk_id || `chunk-${index}`,
+              doc_id: originalChunk?.doc_id || '',
+              text: snippet.text,
+              original_file_name: originalChunk?.original_file_name,
+              page_number: originalChunk?.page_number,
+              section_title: originalChunk?.section_title,
+              s3_url: snippet.s3Url || originalChunk?.s3_url,
+              s3_key: originalChunk?.metadata?.s3_key,
+              score: originalChunk?.score || 0,
+              metadata: originalChunk?.metadata || {}
+            };
+          });
 
-        if (needsStructuredExtraction) {
-          // Step 2a: Extract structured data from prepared chunks (reduced token count)
+          // ✅ HYBRID APPROACH: Use rate-limit-safe hybrid approach if enabled
+          const useHybrid = process.env.USE_HYBRID_MASTER_SLAVE === 'true';
+
+          const masterSlaveResult = useHybrid
+            ? await processWithHybridMasterSlave(
+              userInput,
+              preparedChunksAsSearchResults,
+              searchOptions.querySpec,
+              {
+                tenantId: searchOptions.tenantId,
+                progressCallback: (chatOptions as any)?.progressCallback
+              }
+            )
+            : await processWithMasterSlave(
+              userInput,
+              preparedChunksAsSearchResults,
+              searchOptions.querySpec,
+              {
+                tenantId: searchOptions.tenantId,
+                maxIterations: 7,
+                chunksPerSlave: 50
+              }
+            );
+
+          formattedResponse = masterSlaveResult.finalResponse;
+        } else {
+          // ✅ OPTIMIZED: Single LLM call for small datasets (faster, good quality)
+          logger.info('📝 Using single LLM call for formatting (optimized for speed):', {
+            lineItems: structuredData.length,
+            preparedSnippets: preparedContext.textSnippets.length
+          });
+          formattedResponse = await formatStructuredData(
+            userInput,
+            structuredData,
+            searchOptions.querySpec
+          );
+        }
+      } else {
+        // Step 2b: Skip structured extraction - format snippets directly
+        const MASTER_SLAVE_CHUNK_THRESHOLD = 50;
+        const shouldUseMasterSlave = preparedContext.textSnippets.length > MASTER_SLAVE_CHUNK_THRESHOLD;
+
+        if (shouldUseMasterSlave) {
+          logger.info('📊 Using master-slave for formatting many chunks:', {
+            preparedSnippets: preparedContext.textSnippets.length
+          });
+
           const preparedChunksAsSearchResults: import('./searchService').SearchResult[] = preparedContext.textSnippets.map((snippet, index) => {
             const originalChunk = deterministicChunks[snippet.originalChunkIndex];
             return {
@@ -2209,97 +2311,21 @@ export async function chatWithEnhancedRAG(
               metadata: originalChunk?.metadata || {}
             };
           });
-          
-          const structuredData = await extractStructuredDataFromChunks(
-            preparedChunksAsSearchResults,
-            searchOptions.querySpec
-          );
 
-          logger.info('✅ Structured extraction complete:', {
-            lineItems: structuredData.length,
-            uniquePOs: new Set(structuredData.map(i => i.poNumber).filter(Boolean)).size,
-            uniqueInvoices: new Set(structuredData.map(i => i.invoiceNumber).filter(Boolean)).size
-          });
+          // ✅ HYBRID APPROACH: Use rate-limit-safe hybrid approach if enabled
+          const useHybrid = process.env.USE_HYBRID_MASTER_SLAVE === 'true';
 
-          // Step 3: Format with LLM (master-slave ONLY if > 50 chunks or > 100 structured items)
-          const MASTER_SLAVE_FORMATTING_THRESHOLD = 100;
-          const MASTER_SLAVE_CHUNK_THRESHOLD = 50;
-          const shouldUseMasterSlaveForFormatting = 
-            structuredData.length > MASTER_SLAVE_FORMATTING_THRESHOLD ||
-            preparedContext.textSnippets.length > MASTER_SLAVE_CHUNK_THRESHOLD;
-
-          if (shouldUseMasterSlaveForFormatting) {
-            logger.info('📊 Using master-slave RAG for large dataset:', {
-              lineItems: structuredData.length,
-              preparedSnippets: preparedContext.textSnippets.length
-            });
-            
-            const preparedChunksAsSearchResults: import('./searchService').SearchResult[] = preparedContext.textSnippets.map((snippet, index) => {
-              const originalChunk = deterministicChunks[snippet.originalChunkIndex];
-              return {
-                chunk_id: originalChunk?.chunk_id || `chunk-${index}`,
-                doc_id: originalChunk?.doc_id || '',
-                text: snippet.text,
-                original_file_name: originalChunk?.original_file_name,
-                page_number: originalChunk?.page_number,
-                section_title: originalChunk?.section_title,
-                s3_url: snippet.s3Url || originalChunk?.s3_url,
-                s3_key: originalChunk?.metadata?.s3_key,
-                score: originalChunk?.score || 0,
-                metadata: originalChunk?.metadata || {}
-              };
-            });
-
-            const masterSlaveResult = await processWithMasterSlave(
+          const masterSlaveResult = useHybrid
+            ? await processWithHybridMasterSlave(
               userInput,
               preparedChunksAsSearchResults,
               searchOptions.querySpec,
               {
                 tenantId: searchOptions.tenantId,
-                maxIterations: 7,
-                chunksPerSlave: 50
+                progressCallback: (chatOptions as any)?.progressCallback
               }
-            );
-
-            formattedResponse = masterSlaveResult.finalResponse;
-          } else {
-            // ✅ OPTIMIZED: Single LLM call for small datasets (faster, good quality)
-            logger.info('📝 Using single LLM call for formatting (optimized for speed):', {
-              lineItems: structuredData.length,
-              preparedSnippets: preparedContext.textSnippets.length
-            });
-            formattedResponse = await formatStructuredData(
-              userInput,
-              structuredData,
-              searchOptions.querySpec
-            );
-          }
-        } else {
-          // Step 2b: Skip structured extraction - format snippets directly
-          const MASTER_SLAVE_CHUNK_THRESHOLD = 50;
-          const shouldUseMasterSlave = preparedContext.textSnippets.length > MASTER_SLAVE_CHUNK_THRESHOLD;
-
-          if (shouldUseMasterSlave) {
-            logger.info('📊 Using master-slave for formatting many chunks:', {
-              preparedSnippets: preparedContext.textSnippets.length
-            });
-            
-            const preparedChunksAsSearchResults: import('./searchService').SearchResult[] = preparedContext.textSnippets.map((snippet, index) => {
-              const originalChunk = deterministicChunks[snippet.originalChunkIndex];
-              return {
-                chunk_id: originalChunk?.chunk_id || `chunk-${index}`,
-                doc_id: originalChunk?.doc_id || '',
-                text: snippet.text,
-                original_file_name: originalChunk?.original_file_name,
-                page_number: originalChunk?.page_number,
-                section_title: originalChunk?.section_title,
-                s3_url: snippet.s3Url || originalChunk?.s3_url,
-                score: originalChunk?.score || 0,
-                metadata: originalChunk?.metadata || {}
-              };
-            });
-
-            const masterSlaveResult = await processWithMasterSlave(
+            )
+            : await processWithMasterSlave(
               userInput,
               preparedChunksAsSearchResults,
               searchOptions.querySpec,
@@ -2310,21 +2336,21 @@ export async function chatWithEnhancedRAG(
               }
             );
 
-            formattedResponse = masterSlaveResult.finalResponse;
-          } else {
-            // ✅ OPTIMIZED: Single LLM call for small datasets
-            logger.info('📝 Using single LLM call (optimized for speed):', {
-              preparedSnippets: preparedContext.textSnippets.length
-            });
-            
-            const snippets = preparedContext.textSnippets.map((snippet, index) => {
-              const originalChunk = deterministicChunks[snippet.originalChunkIndex];
-              const docName = originalChunk?.original_file_name || `Document ${index + 1}`;
-              const pageInfo = originalChunk?.page_number ? ` (Page ${originalChunk.page_number})` : '';
-              return `[${docName}${pageInfo}]\n${snippet.text}`;
-            }).join('\n\n---\n\n');
+          formattedResponse = masterSlaveResult.finalResponse;
+        } else {
+          // ✅ OPTIMIZED: Single LLM call for small datasets
+          logger.info('📝 Using single LLM call (optimized for speed):', {
+            preparedSnippets: preparedContext.textSnippets.length
+          });
 
-            const prompt = `Query: ${userInput}
+          const snippets = preparedContext.textSnippets.map((snippet, index) => {
+            const originalChunk = deterministicChunks[snippet.originalChunkIndex];
+            const docName = originalChunk?.original_file_name || `Document ${index + 1}`;
+            const pageInfo = originalChunk?.page_number ? ` (Page ${originalChunk.page_number})` : '';
+            return `[${docName}${pageInfo}]\n${snippet.text}`;
+          }).join('\n\n---\n\n');
+
+          const prompt = `Query: ${userInput}
 
 Relevant document snippets found:
 ${snippets}
@@ -2338,605 +2364,619 @@ Instructions:
 
 Response:`;
 
-            formattedResponse = (await chat([
-              { 
-                role: 'system', 
-                content: 'You are a document search assistant. Answer queries based on the provided document snippets. List all matching items clearly and comprehensively.' 
-              },
-              { role: 'user', content: prompt }
-            ], {
-              maxTokens: 4000,
-              temperature: 0.1
-            })).text;
-          }
-        }
-
-        const generationTime = Date.now() - generationStart;
-        const totalLatency = Date.now() - startTime;
-
-        // Build sources and document matches
-        let sources: any[] = [];
-        let documentMatches: any[] = [];
-
-        try {
-          const chunksForSources = deterministicChunks.map((chunk, index) => ({
-            chunk_id: chunk.chunk_id || `chunk-${index}`,
-            doc_id: chunk.doc_id || '',
-            original_file_name: chunk.original_file_name,
-            s3_url: chunk.s3_url,
-            s3_key: chunk.s3_key,
-            text: chunk.text || '',
-            score: chunk.score || 0,
-            page_number: chunk.page_number,
-            section_title: chunk.section_title,
-            clause_number: chunk.clause_number,
-            source_context: chunk.source_context
-          }));
-
-          sources = await buildSources(chunksForSources) || [];
-          
-          // Build document matches with enhanced ranking
-          documentMatches = await aggregateDocumentMatches(chunksForSources, {
-            llmContextChunkIds: deterministicChunks.map(c => c.chunk_id).filter(Boolean) as string[],
-            responseText: formattedResponse,
-            useEnhancedRanking: true
-          });
-        } catch (error) {
-          logger.error('❌ Error building sources/document matches in deterministic mode:', error);
-          sources = sources || [];
-          documentMatches = documentMatches || [];
-        }
-
-        const deterministicResponse: ChatResponse = {
-          text: formattedResponse,
-          model: getDefaultModel(),
-          sources: sources,
-          documentMatches,
-          llmContextChunkIds: deterministicChunks.map(c => c.chunk_id).filter(Boolean) as string[],
-          usage: {
-            inputTokens: 0,
-            outputTokens: 0,
-            totalTokens: 0
-          }
-        };
-
-        logger.info('✅ Deterministic mode complete (EARLY EXIT):', {
-          totalLatency,
-          deterministicRetrievalTime,
-          generationTime,
-          usedStructuredExtraction: needsStructuredExtraction,
-          responseLength: formattedResponse.length,
-          sourcesCount: sources.length,
-          documentMatchesCount: documentMatches.length,
-          speedImprovement: 'Skipped vector search - used filter-based retrieval'
-        });
-
-        logger.info('🎯 [chatWithEnhancedRAG] Deterministic mode complete - returning early');
-        return deterministicResponse;
-      }
-
-      // ✅ RAG MODE: Continue with vector search (only if NOT deterministic)
-      logger.info('🔍 [chatWithEnhancedRAG] Using RAG mode (semantic search)');
-      logger.info('🔍 Using RAG mode (semantic search):', {
-        classificationMode: queryClassification.mode,
-        reason: 'Query classified as semantic or deterministic mode not applicable'
-      });
-
-      // Import new services
-
-      // Get or create task plan
-      let taskPlan = searchOptions.taskPlan;
-      if (!taskPlan && searchOptions.querySpec) {
-        taskPlan = await planTask(
-          userInput,
-          searchOptions.querySpec,
-          searchOptions.conversationHistory ? {
-            recentMessages: searchOptions.conversationHistory
-          } : undefined
-        );
-      }
-
-      // Determine retrieval strategy from QuerySpec or task plan
-      const retrievalStrategy = searchOptions.querySpec?.retrievalStrategy || taskPlan?.retrievalStrategy;
-      const strategy = taskPlan?.subTasks?.[0]?.searchStrategy || 'contextual';
-      const effectiveQuery = searchOptions.querySpec?.query_text || userInput;
-      
-      // Log the final query used for OpenSearch
-
-      // Check for exact match patterns - override strategy if detected
-      const isExactMatch = isExactMatchQuery(effectiveQuery, searchOptions.querySpec) || hasExactMatchPattern(effectiveQuery);
-      
-      // Check cache for embedding
-      let queryVector: number[];
-      const cachedEmbedding = await getCachedEmbedding(effectiveQuery);
-      if (cachedEmbedding) {
-        queryVector = cachedEmbedding.vector;
-      } else {
-        // Use retry logic for embedding generation
-        const embeddingRetryMaxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
-        const embeddingRetryInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
-        
-        const embedding = await callWithRetry(
-          () => embed(effectiveQuery),
-          'embedding generation (enhanced RAG)',
-          {
-            maxRetries: embeddingRetryMaxRetries,
-            initialDelay: embeddingRetryInitialDelay,
-            maxDelay: 5000,
-            backoffFactor: 2
-          }
-        );
-        queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
-        await setCachedEmbedding(effectiveQuery, Array.isArray(embedding) ? embedding[0] : embedding);
-      }
-
-      // Perform retrieval based on strategy
-      let retrievalResult: any = null;
-      retrievalStart = Date.now();
-
-      // Route based on retrievalStrategy from QuerySpec
-      
-      // Skip ACE/RAG if we have exactIdentifiers - use deterministic mode instead
-      const hasExactIdsForACE = searchOptions.querySpec?.exactIdentifiers && 
-                                searchOptions.querySpec.exactIdentifiers.length > 0;
-      
-      if (hasExactIdsForACE && searchOptions.querySpec?.intent === 'LISTING_REPORT') {
-        logger.info('⏭️ Skipping ACE/RAG - using deterministic mode with exactIdentifiers:', {
-          exactIdentifiers: searchOptions.querySpec.exactIdentifiers,
-          intent: searchOptions.querySpec.intent
-        });
-        // Set retrievalResult to empty to prevent errors downstream when deterministic mode handles it
-        retrievalResult = { chunks: [], documents: [], totalCount: 0 };
-        // Will be handled by deterministic mode check below
-      } else if (isExactMatch) {
-        // For exact match queries - run ACE in parallel with simple hybrid search (ACE is permanent)
-        logger.info('🎯 Using exact match query with ACE (parallel execution - ACE is permanent)', { 
-          isExactMatch
-        });
-
-        // Execute simple hybrid search and ACE in parallel
-        const [simpleResult, aceParallelResult] = await Promise.allSettled([
-          // Simple hybrid search (primary for exact matches)
-          (async () => {
-            const chunks = await searchChunksHybrid(queryVector, effectiveQuery, {
-              size: Math.max(searchOptions.maxResults || 50, 100),
-              tenantId: searchOptions.tenantId,
-              docId: searchOptions.docId,
-              minScore: searchOptions.minScore || 0.6,
-              querySpec: searchOptions.querySpec
-            });
-            return {
-              chunks,
-              documents: [],
-              totalCount: chunks.length,
-              searchTime: 0,
-              strategy: 'hybrid-exact' as any,
-              metadata: {
-                exactMatchDetected: isExactMatch
-              }
-            };
-          })(),
-          // ACE strategy via parallel retrieval (always enabled)
-          executeParallelRetrieval({
-            query: effectiveQuery,
-            primaryStrategy: 'contextual',
-            querySpec: searchOptions.querySpec,
-            taskPlan: taskPlan,
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId,
-            maxResults: Math.max(searchOptions.maxResults || 50, 50),
-            minScore: searchOptions.minScore,
-            skipACE: false // Always run ACE - it's permanent
-          })
-        ]);
-
-        const primaryChunks = simpleResult.status === 'fulfilled' ? simpleResult.value.chunks : [];
-        const aceResult = aceParallelResult.status === 'fulfilled' ? aceParallelResult.value : null;
-        const aceChunks = aceResult?.aceResult?.chunks || [];
-
-        // Merge results from simple hybrid and ACE
-        const resultsToMerge = [
-          { chunks: primaryChunks, documents: [], totalCount: primaryChunks.length, searchTime: 0, strategy: 'hybrid-exact' as any, metadata: { exactMatchDetected: isExactMatch } },
-          ...(aceChunks.length > 0 ? [{ chunks: aceChunks, documents: [], totalCount: aceChunks.length, searchTime: 0, strategy: 'hybrid' as any, metadata: {} }] : [])
-        ];
-
-        const mergedResult = mergeRetrievalResults(resultsToMerge);
-
-        retrievalResult = {
-          ...mergedResult,
-          chunks: mergedResult.chunks,
-          totalCount: mergedResult.chunks.length
-        };
-      } else if (retrievalStrategy === RetrievalStrategy.SIMPLE_HYBRID) {
-        // SIMPLE_HYBRID - run ACE alongside simple hybrid search
-        logger.info('🎯 Using SIMPLE_HYBRID strategy with ACE (parallel execution)', {});
-
-        // Execute simple hybrid search and ACE in parallel
-        const [simpleResult, aceParallelResult] = await Promise.allSettled([
-          // Simple hybrid search
-          (async () => {
-            const chunks = await searchChunksHybrid(queryVector, effectiveQuery, {
-              size: Math.max(searchOptions.maxResults || 50, 100),
-              tenantId: searchOptions.tenantId,
-              docId: searchOptions.docId,
-              minScore: searchOptions.minScore || 0.6,
-              querySpec: searchOptions.querySpec
-            });
-            return {
-              chunks,
-              documents: [],
-              totalCount: chunks.length,
-              searchTime: 0,
-              strategy: 'hybrid' as any,
-              metadata: {}
-            };
-          })(),
-          // ACE strategy via parallel retrieval
-          executeParallelRetrieval({
-            query: effectiveQuery,
-            primaryStrategy: 'contextual',
-            querySpec: searchOptions.querySpec,
-            taskPlan: taskPlan,
-            tenantId: searchOptions.tenantId,
-            docId: searchOptions.docId,
-            maxResults: Math.max(searchOptions.maxResults || 50, 50),
-            minScore: searchOptions.minScore,
-            skipACE: false // Always run ACE
-          })
-        ]);
-
-        const primaryChunks = simpleResult.status === 'fulfilled' ? simpleResult.value.chunks : [];
-        const aceResult = aceParallelResult.status === 'fulfilled' ? aceParallelResult.value : null;
-        const aceChunks = aceResult?.aceResult?.chunks || [];
-
-        // Merge results from simple hybrid and ACE
-        const resultsToMerge = [
-          { chunks: primaryChunks, documents: [], totalCount: primaryChunks.length, searchTime: 0, strategy: 'hybrid' as any, metadata: {} },
-          ...(aceChunks.length > 0 ? [{ chunks: aceChunks, documents: [], totalCount: aceChunks.length, searchTime: 0, strategy: 'hybrid' as any, metadata: {} }] : [])
-        ];
-
-        const mergedResult = mergeRetrievalResults(resultsToMerge);
-
-        retrievalResult = {
-          ...mergedResult,
-          chunks: mergedResult.chunks,
-          totalCount: mergedResult.chunks.length
-        };
-      } else if (retrievalStrategy === RetrievalStrategy.ACE_COMPLEX) {
-        // Use parallel retrieval: ACE + primary strategy
-
-        // Determine primary strategy
-        const primaryStrategy = (strategy === 'recursive' && taskPlan) 
-          ? 'recursive' 
-          : (strategy === 'multi-query' ? 'multi-query' : 'contextual');
-
-        logger.info('🎯 Using ACE_COMPLEX strategy with parallel retrieval', { primaryStrategy });
-
-        // Execute parallel retrieval (ACE + primary)
-        const parallelResult = await executeParallelRetrieval({
-          query: effectiveQuery,
-          primaryStrategy: primaryStrategy as any,
-          querySpec: searchOptions.querySpec,
-          taskPlan: taskPlan,
-          tenantId: searchOptions.tenantId,
-          docId: searchOptions.docId,
-          maxResults: Math.max(searchOptions.maxResults || 50, 100),
-          minScore: searchOptions.minScore,
-          skipACE: false // Run ACE for ACE_COMPLEX strategy
-        });
-
-        // Merge results from both strategies
-        const resultsToMerge = [
-          parallelResult.primaryResult,
-          ...(parallelResult.aceResult ? [parallelResult.aceResult] : [])
-        ];
-
-        const mergedResult = mergeRetrievalResults(resultsToMerge);
-
-        // Update retrieval result with merged chunks (before reranking)
-        retrievalResult = {
-          ...mergedResult,
-          chunks: mergedResult.chunks,
-          totalCount: mergedResult.chunks.length
-        };
-      } else {
-        // PRIMARY_MULTI_QUERY strategy - always run ACE alongside primary strategy
-
-        // Determine primary strategy
-        const primaryStrategy = (strategy === 'recursive' && taskPlan) 
-          ? 'recursive' 
-          : (strategy === 'multi-query' ? 'multi-query' : 'contextual');
-
-        logger.info('🎯 Using PRIMARY_MULTI_QUERY strategy with ACE (parallel execution)', { primaryStrategy });
-
-        // Execute parallel retrieval with ACE (always enabled)
-        // For exhaustive retrieval, use much higher limits
-        const requiresExhaustive = searchOptions.querySpec?.retrievalCharacteristics?.requiresExhaustiveRetrieval === true;
-        const defaultMaxResults = requiresExhaustive 
-          ? (searchOptions.querySpec?.retrievalCharacteristics?.maxRetrievalSize || 5000)  // High limit for exhaustive
-          : Math.max(searchOptions.maxResults || 100, 100);  // Increased default from 50 to 100
-        
-        const parallelResult = await executeParallelRetrieval({
-          query: effectiveQuery,
-          primaryStrategy: primaryStrategy as any,
-          querySpec: searchOptions.querySpec,
-          taskPlan: taskPlan,
-          tenantId: searchOptions.tenantId,
-          docId: searchOptions.docId,
-          maxResults: defaultMaxResults,
-          minScore: searchOptions.minScore,
-          skipACE: false // Always run ACE alongside primary strategy
-        });
-
-        // Merge results from both primary and ACE strategies
-        const resultsToMerge = [
-          parallelResult.primaryResult,
-          ...(parallelResult.aceResult ? [parallelResult.aceResult] : [])
-        ];
-
-        const mergedResult = mergeRetrievalResults(resultsToMerge);
-
-        // Use merged results (primary + ACE)
-        retrievalResult = {
-          ...mergedResult,
-          chunks: mergedResult.chunks,
-          totalCount: mergedResult.chunks.length
-        };
-      }
-
-      const retrievalLatency = Date.now() - retrievalStart;
-
-      // Ensure retrievalResult is defined
-      if (!retrievalResult) {
-        logger.error('❌ retrievalResult is undefined - this should not happen');
-        retrievalResult = { chunks: [], documents: [], totalCount: 0 };
-      }
-
-      // Rerank results FIRST (before diversity selection) if enabled (skip for exact match queries to preserve exact matches)
-      let rerankedChunks = retrievalResult.chunks;
-      if (retrievalResult.chunks.length > 0 && !isExactMatch) {
-        rerankingStart = Date.now();
-        
-        // Detect relationship/entity queries - use lower threshold
-        const isRelationship = isRelationshipQuery(effectiveQuery, searchOptions.querySpec);
-        
-        // Use adaptive threshold: lower for relationship queries, standard for others
-        // Controller passes 0.6, but we can go even lower for relationship queries
-        const baseRerankerMinScore = searchOptions.rerankerMinScore ?? 0.6;
-        const rerankerMinScore = isRelationship 
-          ? Math.min(baseRerankerMinScore, 0.4)  // Even lower threshold for relationship queries (0.4)
-          : baseRerankerMinScore;
-        
-        const useDynamicLimit = searchOptions.useDynamicLimit !== false; // Default to true
-        // Don't limit here - hybrid approach will handle selection and summarization
-        // Set a high limit to ensure all relevant chunks are considered
-        const maxDynamicLimit = searchOptions.maxDynamicLimit || 200; // Increased from 50 to 200
-        
-        if (useDynamicLimit) {
-          // Rerank all chunks and filter by score threshold, but don't limit count
-          // Hybrid approach will handle the final selection and summarization
-          rerankedChunks = await rerankResults(
-            effectiveQuery,
-            retrievalResult.chunks,
+          formattedResponse = (await chat([
             {
-              returnAll: true,
-              minScore: rerankerMinScore,
-              maxLimit: maxDynamicLimit // High limit - hybrid will decide what to use
-            }
-          );
-          
-          // FALLBACK: If too few chunks passed threshold, include more
-          // For relationship queries, be more lenient
-          const minChunksThreshold = isRelationship ? 10 : 5;
-          if (rerankedChunks.length < minChunksThreshold && retrievalResult.chunks.length > 0) {
-            logger.warn('⚠️ Too few chunks passed reranker threshold, using fallback', {
-              qualifiedChunks: rerankedChunks.length,
-              minRequired: minChunksThreshold,
-              totalRetrieved: retrievalResult.chunks.length,
-              isRelationshipQuery: isRelationship
-            });
-            
-            // Include top chunks even if below threshold, but prioritize those that passed
-            const chunksNotIncluded = retrievalResult.chunks
-              .filter((c: any) => !rerankedChunks.some((fc: any) => fc.chunk_id === c.chunk_id));
-            
-            // Add top chunks that didn't pass threshold
-            const chunksToAdd = chunksNotIncluded.slice(0, Math.max(minChunksThreshold, maxDynamicLimit - rerankedChunks.length));
-            rerankedChunks = [...rerankedChunks, ...chunksToAdd];
-            
-            logger.info('🔄 Fallback applied:', {
-              originalQualified: rerankedChunks.length - chunksToAdd.length,
-              fallbackAdded: chunksToAdd.length,
-              finalCount: rerankedChunks.length,
-              avgScore: rerankedChunks.length > 0 
-                ? rerankedChunks.reduce((sum: number, c: any) => sum + (c.score || 0), 0) / rerankedChunks.length 
-                : 0
-            });
-          }
-          
-          logger.info('🎯 Dynamic filtering enabled:', {
-            isRelationshipQuery: isRelationship,
-            rerankerMinScore,
-            maxDynamicLimit,
-            qualifiedChunks: rerankedChunks.length,
-            totalRetrieved: retrievalResult.chunks.length
-          });
-        } else {
-          // Fallback: rerank but don't limit - let hybrid handle it
-          // Pass a high number to ensure all reranked chunks are considered
-          rerankedChunks = await rerankResults(
-            effectiveQuery,
-            retrievalResult.chunks,
-            Math.max(searchOptions.llmLimit || 20, 200) // At least 200, let hybrid decide
-          );
+              role: 'system',
+              content: 'You are a document search assistant. Answer queries based on the provided document snippets. List all matching items clearly and comprehensively.'
+            },
+            { role: 'user', content: prompt }
+          ], {
+            maxTokens: 4000,
+            temperature: 0.1
+          })).text;
         }
-        
-        const rerankingLatency = Date.now() - rerankingStart;
-        logger.info('✅ Reranking complete:', { 
-          latency: rerankingLatency, 
-          results: rerankedChunks.length,
-          method: useDynamicLimit ? 'dynamic' : 'fixed',
-          isRelationshipQuery: isRelationship
-        });
-      } else if (isExactMatch) {
-        logger.info('⏭️ Skipping reranking for exact match query to preserve exact matches');
-        // Don't limit here - let hybrid approach handle it to ensure all chunks are considered
-        rerankedChunks = retrievalResult.chunks;
       }
 
-      // NOW apply diversity-aware chunk selection using reranked scores
-      let finalChunks = rerankedChunks;
-      if (rerankedChunks.length > 0 && !isExactMatch) {
-        finalChunks = await selectDiverseChunks(
-          rerankedChunks,
+      const generationTime = Date.now() - generationStart;
+      const totalLatency = Date.now() - startTime;
+
+      // Build sources and document matches
+      let sources: any[] = [];
+      let documentMatches: any[] = [];
+
+      try {
+        const chunksForSources = deterministicChunks.map((chunk, index) => ({
+          chunk_id: chunk.chunk_id || `chunk-${index}`,
+          doc_id: chunk.doc_id || '',
+          original_file_name: chunk.original_file_name,
+          s3_url: chunk.s3_url,
+          s3_key: chunk.s3_key,
+          text: chunk.text || '',
+          score: chunk.score || 0,
+          page_number: chunk.page_number,
+          section_title: chunk.section_title,
+          clause_number: chunk.clause_number,
+          source_context: chunk.source_context
+        }));
+
+        sources = await buildSources(chunksForSources) || [];
+
+        // Build document matches with enhanced ranking
+        documentMatches = await aggregateDocumentMatches(chunksForSources, {
+          llmContextChunkIds: deterministicChunks.map(c => c.chunk_id).filter(Boolean) as string[],
+          responseText: formattedResponse,
+          useEnhancedRanking: true
+        });
+      } catch (error) {
+        logger.error('❌ Error building sources/document matches in deterministic mode:', error);
+        sources = sources || [];
+        documentMatches = documentMatches || [];
+      }
+
+      const deterministicResponse: ChatResponse = {
+        text: formattedResponse,
+        model: getDefaultModel(),
+        sources: sources,
+        documentMatches,
+        llmContextChunkIds: deterministicChunks.map(c => c.chunk_id).filter(Boolean) as string[],
+        usage: {
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0
+        }
+      };
+
+      logger.info('✅ Deterministic mode complete (EARLY EXIT):', {
+        totalLatency,
+        deterministicRetrievalTime,
+        generationTime,
+        usedStructuredExtraction: needsStructuredExtraction,
+        responseLength: formattedResponse.length,
+        sourcesCount: sources.length,
+        documentMatchesCount: documentMatches.length,
+        speedImprovement: 'Skipped vector search - used filter-based retrieval'
+      });
+
+      logger.info('🎯 [chatWithEnhancedRAG] Deterministic mode complete - returning early');
+      return deterministicResponse;
+    }
+
+    // ✅ RAG MODE: Continue with vector search (only if NOT deterministic)
+    logger.info('🔍 [chatWithEnhancedRAG] Using RAG mode (semantic search)');
+    logger.info('🔍 Using RAG mode (semantic search):', {
+      classificationMode: queryClassification.mode,
+      reason: 'Query classified as semantic or deterministic mode not applicable'
+    });
+
+    // Import new services
+
+    // Get or create task plan
+    let taskPlan = searchOptions.taskPlan;
+    if (!taskPlan && searchOptions.querySpec) {
+      taskPlan = await planTask(
+        userInput,
+        searchOptions.querySpec,
+        searchOptions.conversationHistory ? {
+          recentMessages: searchOptions.conversationHistory
+        } : undefined
+      );
+    }
+
+    // Determine retrieval strategy from QuerySpec or task plan
+    const retrievalStrategy = searchOptions.querySpec?.retrievalStrategy || taskPlan?.retrievalStrategy;
+    const strategy = taskPlan?.subTasks?.[0]?.searchStrategy || 'contextual';
+    const effectiveQuery = searchOptions.querySpec?.query_text || userInput;
+
+    // Log the final query used for OpenSearch
+
+    // Check for exact match patterns - override strategy if detected
+    const isExactMatch = isExactMatchQuery(effectiveQuery, searchOptions.querySpec) || hasExactMatchPattern(effectiveQuery);
+
+    // Check cache for embedding
+    let queryVector: number[];
+    const cachedEmbedding = await getCachedEmbedding(effectiveQuery);
+    if (cachedEmbedding) {
+      queryVector = cachedEmbedding.vector;
+    } else {
+      // Use retry logic for embedding generation
+      const embeddingRetryMaxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
+      const embeddingRetryInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
+
+      const embedding = await callWithRetry(
+        () => embed(effectiveQuery),
+        'embedding generation (enhanced RAG)',
+        {
+          maxRetries: embeddingRetryMaxRetries,
+          initialDelay: embeddingRetryInitialDelay,
+          maxDelay: 5000,
+          backoffFactor: 2
+        }
+      );
+      queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
+      await setCachedEmbedding(effectiveQuery, Array.isArray(embedding) ? embedding[0] : embedding);
+    }
+
+    // Perform retrieval based on strategy
+    let retrievalResult: any = null;
+    retrievalStart = Date.now();
+
+    // Route based on retrievalStrategy from QuerySpec
+
+    // Skip ACE/RAG if we have exactIdentifiers - use deterministic mode instead
+    const hasExactIdsForACE = searchOptions.querySpec?.exactIdentifiers &&
+      searchOptions.querySpec.exactIdentifiers.length > 0;
+
+    if (hasExactIdsForACE && searchOptions.querySpec?.intent === 'LISTING_REPORT') {
+      logger.info('⏭️ Skipping ACE/RAG - using deterministic mode with exactIdentifiers:', {
+        exactIdentifiers: searchOptions.querySpec.exactIdentifiers,
+        intent: searchOptions.querySpec.intent
+      });
+      // Set retrievalResult to empty to prevent errors downstream when deterministic mode handles it
+      retrievalResult = { chunks: [], documents: [], totalCount: 0 };
+      // Will be handled by deterministic mode check below
+    } else if (isExactMatch) {
+      // For exact match queries - run ACE in parallel with simple hybrid search (ACE is permanent)
+      logger.info('🎯 Using exact match query with ACE (parallel execution - ACE is permanent)', {
+        isExactMatch
+      });
+
+      // Execute simple hybrid search and ACE in parallel
+      const [simpleResult, aceParallelResult] = await Promise.allSettled([
+        // Simple hybrid search (primary for exact matches)
+        (async () => {
+          const chunks = await searchChunksHybrid(queryVector, effectiveQuery, {
+            size: Math.max(searchOptions.maxResults || 50, 100),
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: searchOptions.minScore || 0.6,
+            querySpec: searchOptions.querySpec
+          });
+          return {
+            chunks,
+            documents: [],
+            totalCount: chunks.length,
+            searchTime: 0,
+            strategy: 'hybrid-exact' as any,
+            metadata: {
+              exactMatchDetected: isExactMatch
+            }
+          };
+        })(),
+        // ACE strategy via parallel retrieval (always enabled)
+        executeParallelRetrieval({
+          query: effectiveQuery,
+          primaryStrategy: 'contextual',
+          querySpec: searchOptions.querySpec,
+          taskPlan: taskPlan,
+          tenantId: searchOptions.tenantId,
+          docId: searchOptions.docId,
+          maxResults: Math.max(searchOptions.maxResults || 50, 50),
+          minScore: searchOptions.minScore,
+          skipACE: false // Always run ACE - it's permanent
+        })
+      ]);
+
+      const primaryChunks = simpleResult.status === 'fulfilled' ? simpleResult.value.chunks : [];
+      const aceResult = aceParallelResult.status === 'fulfilled' ? aceParallelResult.value : null;
+      const aceChunks = aceResult?.aceResult?.chunks || [];
+
+      // Merge results from simple hybrid and ACE
+      const resultsToMerge = [
+        { chunks: primaryChunks, documents: [], totalCount: primaryChunks.length, searchTime: 0, strategy: 'hybrid-exact' as any, metadata: { exactMatchDetected: isExactMatch } },
+        ...(aceChunks.length > 0 ? [{ chunks: aceChunks, documents: [], totalCount: aceChunks.length, searchTime: 0, strategy: 'hybrid' as any, metadata: {} }] : [])
+      ];
+
+      const mergedResult = mergeRetrievalResults(resultsToMerge);
+
+      retrievalResult = {
+        ...mergedResult,
+        chunks: mergedResult.chunks,
+        totalCount: mergedResult.chunks.length
+      };
+    } else if (retrievalStrategy === RetrievalStrategy.SIMPLE_HYBRID) {
+      // SIMPLE_HYBRID - run ACE alongside simple hybrid search
+      logger.info('🎯 Using SIMPLE_HYBRID strategy with ACE (parallel execution)', {});
+
+      // Execute simple hybrid search and ACE in parallel
+      const [simpleResult, aceParallelResult] = await Promise.allSettled([
+        // Simple hybrid search
+        (async () => {
+          const chunks = await searchChunksHybrid(queryVector, effectiveQuery, {
+            size: Math.max(searchOptions.maxResults || 50, 100),
+            tenantId: searchOptions.tenantId,
+            docId: searchOptions.docId,
+            minScore: searchOptions.minScore || 0.6,
+            querySpec: searchOptions.querySpec
+          });
+          return {
+            chunks,
+            documents: [],
+            totalCount: chunks.length,
+            searchTime: 0,
+            strategy: 'hybrid' as any,
+            metadata: {}
+          };
+        })(),
+        // ACE strategy via parallel retrieval
+        executeParallelRetrieval({
+          query: effectiveQuery,
+          primaryStrategy: 'contextual',
+          querySpec: searchOptions.querySpec,
+          taskPlan: taskPlan,
+          tenantId: searchOptions.tenantId,
+          docId: searchOptions.docId,
+          maxResults: Math.max(searchOptions.maxResults || 50, 50),
+          minScore: searchOptions.minScore,
+          skipACE: false // Always run ACE
+        })
+      ]);
+
+      const primaryChunks = simpleResult.status === 'fulfilled' ? simpleResult.value.chunks : [];
+      const aceResult = aceParallelResult.status === 'fulfilled' ? aceParallelResult.value : null;
+      const aceChunks = aceResult?.aceResult?.chunks || [];
+
+      // Merge results from simple hybrid and ACE
+      const resultsToMerge = [
+        { chunks: primaryChunks, documents: [], totalCount: primaryChunks.length, searchTime: 0, strategy: 'hybrid' as any, metadata: {} },
+        ...(aceChunks.length > 0 ? [{ chunks: aceChunks, documents: [], totalCount: aceChunks.length, searchTime: 0, strategy: 'hybrid' as any, metadata: {} }] : [])
+      ];
+
+      const mergedResult = mergeRetrievalResults(resultsToMerge);
+
+      retrievalResult = {
+        ...mergedResult,
+        chunks: mergedResult.chunks,
+        totalCount: mergedResult.chunks.length
+      };
+    } else if (retrievalStrategy === RetrievalStrategy.ACE_COMPLEX) {
+      // Use parallel retrieval: ACE + primary strategy
+
+      // Determine primary strategy
+      const primaryStrategy = (strategy === 'recursive' && taskPlan)
+        ? 'recursive'
+        : (strategy === 'multi-query' ? 'multi-query' : 'contextual');
+
+      logger.info('🎯 Using ACE_COMPLEX strategy with parallel retrieval', { primaryStrategy });
+
+      // Execute parallel retrieval (ACE + primary)
+      const parallelResult = await executeParallelRetrieval({
+        query: effectiveQuery,
+        primaryStrategy: primaryStrategy as any,
+        querySpec: searchOptions.querySpec,
+        taskPlan: taskPlan,
+        tenantId: searchOptions.tenantId,
+        docId: searchOptions.docId,
+        maxResults: Math.max(searchOptions.maxResults || 50, 100),
+        minScore: searchOptions.minScore,
+        skipACE: false // Run ACE for ACE_COMPLEX strategy
+      });
+
+      // Merge results from both strategies
+      const resultsToMerge = [
+        parallelResult.primaryResult,
+        ...(parallelResult.aceResult ? [parallelResult.aceResult] : [])
+      ];
+
+      const mergedResult = mergeRetrievalResults(resultsToMerge);
+
+      // Update retrieval result with merged chunks (before reranking)
+      retrievalResult = {
+        ...mergedResult,
+        chunks: mergedResult.chunks,
+        totalCount: mergedResult.chunks.length
+      };
+    } else {
+      // PRIMARY_MULTI_QUERY strategy - always run ACE alongside primary strategy
+
+      // Determine primary strategy
+      const primaryStrategy = (strategy === 'recursive' && taskPlan)
+        ? 'recursive'
+        : (strategy === 'multi-query' ? 'multi-query' : 'contextual');
+
+      logger.info('🎯 Using PRIMARY_MULTI_QUERY strategy with ACE (parallel execution)', { primaryStrategy });
+
+      // Execute parallel retrieval with ACE (always enabled)
+      // For exhaustive retrieval, use much higher limits
+      const requiresExhaustive = searchOptions.querySpec?.retrievalCharacteristics?.requiresExhaustiveRetrieval === true;
+      const defaultMaxResults = requiresExhaustive
+        ? (searchOptions.querySpec?.retrievalCharacteristics?.maxRetrievalSize || 5000)  // High limit for exhaustive
+        : Math.max(searchOptions.maxResults || 100, 100);  // Increased default from 50 to 100
+
+      const parallelResult = await executeParallelRetrieval({
+        query: effectiveQuery,
+        primaryStrategy: primaryStrategy as any,
+        querySpec: searchOptions.querySpec,
+        taskPlan: taskPlan,
+        tenantId: searchOptions.tenantId,
+        docId: searchOptions.docId,
+        maxResults: defaultMaxResults,
+        minScore: searchOptions.minScore,
+        skipACE: false // Always run ACE alongside primary strategy
+      });
+
+      // Merge results from both primary and ACE strategies
+      const resultsToMerge = [
+        parallelResult.primaryResult,
+        ...(parallelResult.aceResult ? [parallelResult.aceResult] : [])
+      ];
+
+      const mergedResult = mergeRetrievalResults(resultsToMerge);
+
+      // Use merged results (primary + ACE)
+      retrievalResult = {
+        ...mergedResult,
+        chunks: mergedResult.chunks,
+        totalCount: mergedResult.chunks.length
+      };
+    }
+
+    const retrievalLatency = Date.now() - retrievalStart;
+
+    // Ensure retrievalResult is defined
+    if (!retrievalResult) {
+      logger.error('❌ retrievalResult is undefined - this should not happen');
+      retrievalResult = { chunks: [], documents: [], totalCount: 0 };
+    }
+
+    // Rerank results FIRST (before diversity selection) if enabled (skip for exact match queries to preserve exact matches)
+    let rerankedChunks = retrievalResult.chunks;
+    if (retrievalResult.chunks.length > 0 && !isExactMatch) {
+      rerankingStart = Date.now();
+
+      // Detect relationship/entity queries - use lower threshold
+      const isRelationship = isRelationshipQuery(effectiveQuery, searchOptions.querySpec);
+
+      // Use adaptive threshold: lower for relationship queries, standard for others
+      // Controller passes 0.6, but we can go even lower for relationship queries
+      const baseRerankerMinScore = searchOptions.rerankerMinScore ?? 0.6;
+      const rerankerMinScore = isRelationship
+        ? Math.min(baseRerankerMinScore, 0.4)  // Even lower threshold for relationship queries (0.4)
+        : baseRerankerMinScore;
+
+      const useDynamicLimit = searchOptions.useDynamicLimit !== false; // Default to true
+      // Don't limit here - hybrid approach will handle selection and summarization
+      // Set a high limit to ensure all relevant chunks are considered
+      const maxDynamicLimit = searchOptions.maxDynamicLimit || 200; // Increased from 50 to 200
+
+      if (useDynamicLimit) {
+        // Rerank all chunks and filter by score threshold, but don't limit count
+        // Hybrid approach will handle the final selection and summarization
+        rerankedChunks = await rerankResults(
+          effectiveQuery,
+          retrievalResult.chunks,
           {
-            query: effectiveQuery,
-            relevanceWeight: 0.7,
-            diversityWeight: 0.3,
-            minDocumentsForDiversity: 3,
-            maxDocumentsToAnalyze: 20
-          },
-          Math.max(searchOptions.maxResults || 50, 100)
-        );
-        
-        logger.info('🎯 Diversity selection complete:', {
-          inputChunks: rerankedChunks.length,
-          outputChunks: finalChunks.length
-        });
-      }
-
-      // Apply context window management with hybrid approach
-      // ALWAYS use hybrid when we have more chunks than can fit in context window
-      const model = chatOptions?.model || getDefaultModel();
-      
-      // Build answer type map from diversity analysis if available
-      let answerTypeMap: Map<string, import('../types/retrievalStrategies').AnswerTypeCategory[]> | undefined;
-      if (finalChunks.length > 0 && !isExactMatch) {
-        try {
-          const diversityAnalyses = await analyzeDocumentDiversity(finalChunks, {
-            query: effectiveQuery,
-            relevanceWeight: 0.7,
-            diversityWeight: 0.3,
-            minDocumentsForDiversity: 2,
-            maxDocumentsToAnalyze: 20
-          });
-          
-          // Build map: doc_id -> answer types
-          answerTypeMap = new Map();
-          for (const analysis of diversityAnalyses) {
-            if (analysis.answerTypes.length > 0) {
-              answerTypeMap.set(analysis.doc_id, analysis.answerTypes);
-            }
+            returnAll: true,
+            minScore: rerankerMinScore,
+            maxLimit: maxDynamicLimit // High limit - hybrid will decide what to use
           }
-          
-          logger.info('📊 Answer type map built:', {
-            documentsWithTypes: answerTypeMap.size,
-            uniqueAnswerTypes: new Set(Array.from(answerTypeMap.values()).flat()).size
+        );
+
+        // FALLBACK: If too few chunks passed threshold, include more
+        // For relationship queries, be more lenient
+        const minChunksThreshold = isRelationship ? 10 : 5;
+        if (rerankedChunks.length < minChunksThreshold && retrievalResult.chunks.length > 0) {
+          logger.warn('⚠️ Too few chunks passed reranker threshold, using fallback', {
+            qualifiedChunks: rerankedChunks.length,
+            minRequired: minChunksThreshold,
+            totalRetrieved: retrievalResult.chunks.length,
+            isRelationshipQuery: isRelationship
           });
-        } catch (error) {
-          logger.warn('Failed to build answer type map, continuing without it:', error);
+
+          // Include top chunks even if below threshold, but prioritize those that passed
+          const chunksNotIncluded = retrievalResult.chunks
+            .filter((c: any) => !rerankedChunks.some((fc: any) => fc.chunk_id === c.chunk_id));
+
+          // Add top chunks that didn't pass threshold
+          const chunksToAdd = chunksNotIncluded.slice(0, Math.max(minChunksThreshold, maxDynamicLimit - rerankedChunks.length));
+          rerankedChunks = [...rerankedChunks, ...chunksToAdd];
+
+          logger.info('🔄 Fallback applied:', {
+            originalQualified: rerankedChunks.length - chunksToAdd.length,
+            fallbackAdded: chunksToAdd.length,
+            finalCount: rerankedChunks.length,
+            avgScore: rerankedChunks.length > 0
+              ? rerankedChunks.reduce((sum: number, c: any) => sum + (c.score || 0), 0) / rerankedChunks.length
+              : 0
+          });
         }
-      }
 
-      // DIAGNOSTIC: Log chunk count and characteristics BEFORE master-slave decision
-      logger.info('🔍 Master-Slave Decision Check:', {
-        finalChunksCount: finalChunks.length,
-        hasQuerySpec: !!searchOptions.querySpec,
-        hasCharacteristics: !!searchOptions.querySpec?.retrievalCharacteristics,
-        characteristics: searchOptions.querySpec?.retrievalCharacteristics ? {
-          requiresExhaustiveRetrieval: searchOptions.querySpec.retrievalCharacteristics.requiresExhaustiveRetrieval,
-          needsStructuredOutput: searchOptions.querySpec.retrievalCharacteristics.needsStructuredOutput,
-          maxRetrievalSize: searchOptions.querySpec.retrievalCharacteristics.maxRetrievalSize
-        } : null,
-        // ✅ OPTIMIZED: Master-slave thresholds are now dynamic (200+ chunks, or 50+ exhaustive, or 100+ structured)
-        FORCE_MASTER_SLAVE: process.env.FORCE_MASTER_SLAVE === 'true'
-      });
-
-      // Note: Classification already done at the start - useDeterministicMode already determined
-      // This section only executes if we're in RAG mode (not deterministic)
-      // Deterministic mode would have already returned above
-
-      // RAG MODE: Continue with existing RAG + master-slave flow
-      // NOTE: This code should NOT execute if deterministic mode already ran and returned
-      // If we reach here, it means deterministic mode didn't match or didn't return properly
-      
-      // ✅ OPTIMIZATION: Smart routing - only use master-slave for truly complex queries
-      // This reduces unnecessary master-slave usage by 60-70% for simple queries
-      const FORCE_MASTER_SLAVE = process.env.FORCE_MASTER_SLAVE === 'true' || false; // Force for testing
-      
-      // Safety check: Don't use master-slave if we have no chunks
-      // Even if FORCE_MASTER_SLAVE is true, we can't process with 0 chunks
-      if (finalChunks.length === 0) {
-        logger.warn('⚠️ Skipping master-slave in RAG mode: no chunks available', {
-          FORCE_MASTER_SLAVE,
-          reason: 'Cannot process with 0 chunks even if forced'
+        logger.info('🎯 Dynamic filtering enabled:', {
+          isRelationshipQuery: isRelationship,
+          rerankerMinScore,
+          maxDynamicLimit,
+          qualifiedChunks: rerankedChunks.length,
+          totalRetrieved: retrievalResult.chunks.length
         });
-        // Return early with empty response
-        return {
-          text: "No relevant documents found for your query.",
-          model: getDefaultModel(),
-          sources: [],
-          documentMatches: [],
-          llmContextChunkIds: []
-        };
+      } else {
+        // Fallback: rerank but don't limit - let hybrid handle it
+        // Pass a high number to ensure all reranked chunks are considered
+        rerankedChunks = await rerankResults(
+          effectiveQuery,
+          retrievalResult.chunks,
+          Math.max(searchOptions.llmLimit || 20, 200) // At least 200, let hybrid decide
+        );
       }
-      
-      // ✅ OPTIMIZED: Stricter criteria for master-slave usage
-      // Only use for truly complex queries that need iterative refinement
-      // Simple queries (<50 chunks) can use direct response generation
-      const shouldUseMasterSlave = FORCE_MASTER_SLAVE || 
-                                   // Very large document sets (200+ chunks) always need master-slave
-                                   (finalChunks.length >= 200) ||
-                                   // Exhaustive queries with 50+ chunks need comprehensive processing
-                                   (requiresExhaustive && finalChunks.length >= 50) ||
-                                   // Structured extraction with 100+ chunks needs careful aggregation
-                                   (needsStructured && finalChunks.length >= 100);
 
-      // DIAGNOSTIC: Log the decision
-      const decisionReason = shouldUseMasterSlave ? (
-        FORCE_MASTER_SLAVE ? 'FORCED (testing)' :
+      const rerankingLatency = Date.now() - rerankingStart;
+      logger.info('✅ Reranking complete:', {
+        latency: rerankingLatency,
+        results: rerankedChunks.length,
+        method: useDynamicLimit ? 'dynamic' : 'fixed',
+        isRelationshipQuery: isRelationship
+      });
+    } else if (isExactMatch) {
+      logger.info('⏭️ Skipping reranking for exact match query to preserve exact matches');
+      // Don't limit here - let hybrid approach handle it to ensure all chunks are considered
+      rerankedChunks = retrievalResult.chunks;
+    }
+
+    // NOW apply diversity-aware chunk selection using reranked scores
+    let finalChunks = rerankedChunks;
+    if (rerankedChunks.length > 0 && !isExactMatch) {
+      finalChunks = await selectDiverseChunks(
+        rerankedChunks,
+        {
+          query: effectiveQuery,
+          relevanceWeight: 0.7,
+          diversityWeight: 0.3,
+          minDocumentsForDiversity: 3,
+          maxDocumentsToAnalyze: 20
+        },
+        Math.max(searchOptions.maxResults || 50, 100)
+      );
+
+      logger.info('🎯 Diversity selection complete:', {
+        inputChunks: rerankedChunks.length,
+        outputChunks: finalChunks.length
+      });
+    }
+
+    // Apply context window management with hybrid approach
+    // ALWAYS use hybrid when we have more chunks than can fit in context window
+    const model = chatOptions?.model || getDefaultModel();
+
+    // Build answer type map from diversity analysis if available
+    let answerTypeMap: Map<string, import('../types/retrievalStrategies').AnswerTypeCategory[]> | undefined;
+    if (finalChunks.length > 0 && !isExactMatch) {
+      try {
+        const diversityAnalyses = await analyzeDocumentDiversity(finalChunks, {
+          query: effectiveQuery,
+          relevanceWeight: 0.7,
+          diversityWeight: 0.3,
+          minDocumentsForDiversity: 2,
+          maxDocumentsToAnalyze: 20
+        });
+
+        // Build map: doc_id -> answer types
+        answerTypeMap = new Map();
+        for (const analysis of diversityAnalyses) {
+          if (analysis.answerTypes.length > 0) {
+            answerTypeMap.set(analysis.doc_id, analysis.answerTypes);
+          }
+        }
+
+        logger.info('📊 Answer type map built:', {
+          documentsWithTypes: answerTypeMap.size,
+          uniqueAnswerTypes: new Set(Array.from(answerTypeMap.values()).flat()).size
+        });
+      } catch (error) {
+        logger.warn('Failed to build answer type map, continuing without it:', error);
+      }
+    }
+
+    // DIAGNOSTIC: Log chunk count and characteristics BEFORE master-slave decision
+    logger.info('🔍 Master-Slave Decision Check:', {
+      finalChunksCount: finalChunks.length,
+      hasQuerySpec: !!searchOptions.querySpec,
+      hasCharacteristics: !!searchOptions.querySpec?.retrievalCharacteristics,
+      characteristics: searchOptions.querySpec?.retrievalCharacteristics ? {
+        requiresExhaustiveRetrieval: searchOptions.querySpec.retrievalCharacteristics.requiresExhaustiveRetrieval,
+        needsStructuredOutput: searchOptions.querySpec.retrievalCharacteristics.needsStructuredOutput,
+        maxRetrievalSize: searchOptions.querySpec.retrievalCharacteristics.maxRetrievalSize
+      } : null,
+      // ✅ OPTIMIZED: Master-slave thresholds are now dynamic (200+ chunks, or 50+ exhaustive, or 100+ structured)
+      FORCE_MASTER_SLAVE: process.env.FORCE_MASTER_SLAVE === 'true'
+    });
+
+    // Note: Classification already done at the start - useDeterministicMode already determined
+    // This section only executes if we're in RAG mode (not deterministic)
+    // Deterministic mode would have already returned above
+
+    // RAG MODE: Continue with existing RAG + master-slave flow
+    // NOTE: This code should NOT execute if deterministic mode already ran and returned
+    // If we reach here, it means deterministic mode didn't match or didn't return properly
+
+    // ✅ OPTIMIZATION: Smart routing - only use master-slave for truly complex queries
+    // This reduces unnecessary master-slave usage by 60-70% for simple queries
+    const FORCE_MASTER_SLAVE = process.env.FORCE_MASTER_SLAVE === 'true' || false; // Force for testing
+
+    // Safety check: Don't use master-slave if we have no chunks
+    // Even if FORCE_MASTER_SLAVE is true, we can't process with 0 chunks
+    if (finalChunks.length === 0) {
+      logger.warn('⚠️ Skipping master-slave in RAG mode: no chunks available', {
+        FORCE_MASTER_SLAVE,
+        reason: 'Cannot process with 0 chunks even if forced'
+      });
+      // Return early with empty response
+      return {
+        text: "No relevant documents found for your query.",
+        model: getDefaultModel(),
+        sources: [],
+        documentMatches: [],
+        llmContextChunkIds: []
+      };
+    }
+
+    // ✅ OPTIMIZED: Stricter criteria for master-slave usage
+    // Only use for truly complex queries that need iterative refinement
+    // Simple queries (<50 chunks) can use direct response generation
+    const shouldUseMasterSlave = FORCE_MASTER_SLAVE ||
+      // Very large document sets (200+ chunks) always need master-slave
+      (finalChunks.length >= 200) ||
+      // Exhaustive queries with 50+ chunks need comprehensive processing
+      (requiresExhaustive && finalChunks.length >= 50) ||
+      // Structured extraction with 100+ chunks needs careful aggregation
+      (needsStructured && finalChunks.length >= 100);
+
+    // DIAGNOSTIC: Log the decision
+    const decisionReason = shouldUseMasterSlave ? (
+      FORCE_MASTER_SLAVE ? 'FORCED (testing)' :
         finalChunks.length >= 200 ? 'chunks >= 200' :
-        (requiresExhaustive && finalChunks.length >= 50) ? 'exhaustive + chunks >= 50' :
-        (needsStructured && finalChunks.length >= 100) ? 'structured + chunks >= 100' :
-        'unknown'
-      ) : 'conditions not met';
-      
-      logger.info('🎯 Master-Slave Decision:', {
-        shouldUseMasterSlave,
-        reason: decisionReason,
-        conditions: {
-          FORCE_MASTER_SLAVE,
-          chunksOver200: finalChunks.length >= 200,
-          exhaustiveCondition: requiresExhaustive && finalChunks.length >= 50,
-          structuredCondition: needsStructured && finalChunks.length >= 100,
-          requiresExhaustive,
-          needsStructured,
-          finalChunksLength: finalChunks.length
-        }
+          (requiresExhaustive && finalChunks.length >= 50) ? 'exhaustive + chunks >= 50' :
+            (needsStructured && finalChunks.length >= 100) ? 'structured + chunks >= 100' :
+              'unknown'
+    ) : 'conditions not met';
+
+    logger.info('🎯 Master-Slave Decision:', {
+      shouldUseMasterSlave,
+      reason: decisionReason,
+      conditions: {
+        FORCE_MASTER_SLAVE,
+        chunksOver200: finalChunks.length >= 200,
+        exhaustiveCondition: requiresExhaustive && finalChunks.length >= 50,
+        structuredCondition: needsStructured && finalChunks.length >= 100,
+        requiresExhaustive,
+        needsStructured,
+        finalChunksLength: finalChunks.length
+      }
+    });
+
+    let selectedChunks: SearchResult[] = [];
+    let ragContext: RagContext;
+    let response: ChatResponse;
+
+    // Set generation start time before processing
+    generationStart = Date.now();
+
+    if (shouldUseMasterSlave) {
+      // Use Master-Slave architecture for large chunk sets
+      logger.info('🎯 ===== USING MASTER-SLAVE ARCHITECTURE =====');
+      logger.info('🎯 Using Master-Slave architecture:', {
+        totalChunks: finalChunks.length,
+        requiresExhaustive,
+        needsStructured
+      });
+      logger.info('🎯 Using Master-Slave architecture:', {
+        totalChunks: finalChunks.length,
+        requiresExhaustive,
+        needsStructured
       });
 
-      let selectedChunks: SearchResult[] = [];
-      let ragContext: RagContext;
-      let response: ChatResponse;
+      // ✅ HYBRID APPROACH: Use rate-limit-safe hybrid approach if enabled
+      // Set USE_HYBRID_MASTER_SLAVE=true to enable (default: false for backward compatibility)
+      const useHybrid = process.env.USE_HYBRID_MASTER_SLAVE === 'true';
 
-      // Set generation start time before processing
-      generationStart = Date.now();
-
-      if (shouldUseMasterSlave) {
-        // Use Master-Slave architecture for large chunk sets
-        logger.info('🎯 ===== USING MASTER-SLAVE ARCHITECTURE =====');
-        logger.info('🎯 Using Master-Slave architecture:', {
-          totalChunks: finalChunks.length,
-          requiresExhaustive,
-          needsStructured
-        });
-        logger.info('🎯 Using Master-Slave architecture:', {
-          totalChunks: finalChunks.length,
-          requiresExhaustive,
-          needsStructured
-        });
-
-        const masterSlaveResult = await processWithMasterSlave(
+      const masterSlaveResult = useHybrid
+        ? await processWithHybridMasterSlave(
+          userInput,
+          finalChunks,
+          searchOptions.querySpec,
+          {
+            tenantId: searchOptions.tenantId,
+            progressCallback: (chatOptions as any)?.progressCallback
+          }
+        )
+        : await processWithMasterSlave(
           userInput,
           finalChunks,
           searchOptions.querySpec,
@@ -2948,373 +2988,373 @@ Response:`;
           }
         );
 
-        // Use master-slave final response
-        const masterSlaveResponse = masterSlaveResult.finalResponse;
+      // Use master-slave final response
+      const masterSlaveResponse = masterSlaveResult.finalResponse;
 
-        // Build retrieved contexts from all slave contexts for source tracking
-        const allSlaveChunks: SearchResult[] = [];
-        masterSlaveResult.slaveContexts.forEach(slave => {
-          allSlaveChunks.push(...slave.originalChunks);
-        });
-
-        // Deduplicate chunks
-        const uniqueChunks = new Map<string, SearchResult>();
-        allSlaveChunks.forEach(chunk => {
-          if (chunk.chunk_id && !uniqueChunks.has(chunk.chunk_id)) {
-            uniqueChunks.set(chunk.chunk_id, chunk);
-          }
-        });
-        selectedChunks = Array.from(uniqueChunks.values());
-
-        // Build RAG context
-        // Prepare RAG context: extract relevant snippets from large chunks
-        const preparedContext = await prepareRagContext(
-          selectedChunks,
-          userInput,
-          searchOptions.querySpec
-        );
-
-        const retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
-          const originalChunk = selectedChunks[snippet.originalChunkIndex];
-          return {
-            id: originalChunk?.chunk_id || `chunk-${index}`,
-            text: snippet.text || '',
-            score: originalChunk?.score || 0,
-            metadata: {
-              doc_id: originalChunk?.doc_id,
-              original_file_name: originalChunk?.original_file_name,
-              page_number: originalChunk?.page_number,
-              section_title: originalChunk?.section_title,
-              s3_url: snippet.s3Url || originalChunk?.s3_url,
-              ...originalChunk?.metadata
-            }
-          };
-        });
-
-        ragContext = {
-          systemPrompt: RAG_SYSTEM_PROMPT,
-          retrievedContexts,
-          fullContext: masterSlaveResponse
-        };
-
-        // Set temperature from retrieval characteristics
-        const temperature = characteristics?.temperature !== undefined 
-          ? characteristics.temperature 
-          : (requiresExhaustive || needsStructured ? 0 : chatOptions?.temperature);
-        
-        const finalChatOptions = { ...chatOptions, temperature };
-        
-        // Use master-slave response directly (it's already aggregated)
-        response = {
-          text: masterSlaveResponse,
-          model: model,
-          usage: {
-            inputTokens: 0, // Will be calculated if needed
-            outputTokens: 0,
-            totalTokens: 0
-          }
-        };
-
-        logger.info('✅ Master-Slave RAG complete:', {
-          iterations: masterSlaveResult.iterations,
-          totalSlaves: masterSlaveResult.slaveContexts.length,
-          totalChunksProcessed: masterSlaveResult.totalChunksProcessed,
-          isComplete: masterSlaveResult.masterAnalysis.completeness.isComplete
-        });
-      } else {
-        // Use hybrid approach for smaller chunk sets
-        logger.info('📊 Using Hybrid approach (NOT Master-Slave):', {
-          finalChunksCount: finalChunks.length,
-          reason: 'Below optimized master-slave thresholds'
-        });
-        logger.info('📊 Using Hybrid approach (not Master-Slave):', {
-          finalChunksCount: finalChunks.length,
-          reason: 'Below optimized master-slave thresholds',
-          requiresExhaustive,
-          needsStructured,
-          decisionDetails: {
-            chunksOver200: finalChunks.length >= 200,
-            exhaustiveCondition: requiresExhaustive && finalChunks.length >= 50,
-            structuredCondition: needsStructured && finalChunks.length >= 100
-          }
-        });
-        
-        const hybridResult = await selectChunksWithHybridApproach(
-          finalChunks,
-          model,
-          userInput,
-          answerTypeMap,
-          searchOptions.conversationHistory,
-          20 // Threshold: use hybrid when chunks > 20
-        );
-
-        // Use selected chunks from hybrid result
-        selectedChunks = hybridResult.selectedChunks;
-        
-        // If we have summarized chunks, add them as a special chunk for sources tracking
-        if (hybridResult.summarizedChunks.length > 0) {
-          // Extract summary text from context (everything after the first "##" section)
-          const summaryParts = hybridResult.context.split('\n\n## ');
-          const summaryText = summaryParts.length > 1 
-            ? summaryParts.slice(1).join('\n\n## ') 
-            : hybridResult.context;
-          
-          selectedChunks.push({
-            chunk_id: 'summarized',
-            doc_id: 'multiple',
-            text: summaryText,
-            score: 0.7,
-            original_file_name: `Summary of ${hybridResult.summarizedChunks.length} additional documents`
-          } as any);
-        }
-
-        // Log retrieval stats: OpenSearch results vs LLM input
-        if (retrievalResult) {
-          logger.info(`📊 RAG Stats: OpenSearch=${retrievalResult.chunks.length} chunks → LLM=${selectedChunks.length} chunks (${hybridResult.method})`);
-        }
-
-        logger.info('✅ Context window management complete:', {
-          method: hybridResult.method,
-          selectedChunks: hybridResult.selectedChunks.length,
-          summarizedChunks: hybridResult.summarizedChunks.length,
-          answerTypeCoverage: Array.from(hybridResult.answerTypeCoverage.entries()).map(([type, covered]) => ({
-            type,
-            covered
-          }))
-        });
-
-        // Prepare RAG context: extract relevant snippets from large chunks
-        const preparedContext = await prepareRagContext(
-          selectedChunks,
-          userInput,
-          searchOptions.querySpec
-        );
-
-        // Build RAG context - merge prepared text snippets with original chunk metadata
-        const retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
-          const originalChunk = selectedChunks[snippet.originalChunkIndex];
-          return {
-            id: originalChunk?.chunk_id || `chunk-${index}`,
-            text: snippet.text || '',
-            score: originalChunk?.score || 0,
-            metadata: {
-              doc_id: originalChunk?.doc_id,
-              original_file_name: originalChunk?.original_file_name,
-              page_number: originalChunk?.page_number,
-              section_title: originalChunk?.section_title,
-              s3_url: snippet.s3Url || originalChunk?.s3_url,
-              ...originalChunk?.metadata
-            }
-          };
-        });
-
-        // Build RAG context - use full context from hybrid result if available
-        ragContext = {
-          systemPrompt: RAG_SYSTEM_PROMPT,
-          retrievedContexts,
-          // Include full context from hybrid approach for LLM
-          fullContext: hybridResult.method === 'hybrid' ? hybridResult.context : undefined
-        };
-
-        // Generate response (generationStart already set above)
-        // Set temperature from retrieval characteristics if available
-        const temperature = characteristics?.temperature !== undefined 
-          ? characteristics.temperature 
-          : (requiresExhaustive || needsStructured ? 0 : chatOptions?.temperature);
-        
-        const finalChatOptions = { ...chatOptions, temperature };
-        
-        response = await chatWithRag(
-          userInput,
-          ragContext,
-          finalChatOptions,
-          searchOptions.conversationHistory,
-          searchOptions.querySpec
-        );
-      }
-      const generationLatency = Date.now() - generationStart;
-      const totalLatency = Date.now() - startTime;
-
-      // Calculate metrics
-      const tokensUsed = response.usage?.totalTokens || 0;
-      const costEstimate = calculateCostEstimate(tokensUsed, model);
-      const retrievalQuality = finalChunks.length > 0
-        ? finalChunks.reduce((sum: number, c: any) => sum + (c.score || 0), 0) / finalChunks.length
-        : 0;
-
-      // Track metrics
-      await trackRAGMetrics({
-        queryLatency: totalLatency,
-        retrievalLatency,
-        rerankingLatency: rerankingStart > 0 ? Date.now() - rerankingStart : undefined,
-        generationLatency,
-        totalLatency,
-        tokensUsed,
-        costEstimate,
-        retrievalQuality,
-        strategy,
-        taskType: taskPlan?.taskType,
-        complexity: taskPlan?.estimatedComplexity
+      // Build retrieved contexts from all slave contexts for source tracking
+      const allSlaveChunks: SearchResult[] = [];
+      masterSlaveResult.slaveContexts.forEach(slave => {
+        allSlaveChunks.push(...slave.originalChunks);
       });
 
-      // Build document matches ONLY from chunks actually sent to LLM (selectedChunks)
-      // Filter by relevance score to ensure only relevant documents are shown
-      // Only show documents with score >= 0.5 (configurable threshold)
-      const MIN_RELEVANCE_SCORE = 0.5;
-      
-      const relevantChunksForDocMatches = selectedChunks
-        .filter(chunk => {
-          if (chunk.chunk_id === 'summarized') return false; // Exclude summarized placeholder
-          return (chunk.score || 0) >= MIN_RELEVANCE_SCORE;
-        });
-      
-      const docMap = new Map<string, {
-        doc_id: string;
-        original_file_name: string;
-        s3_url?: string;
-        s3_key?: string;
-        bestScore: number;
-        totalMatches: number;
-        pageNumbers: Set<number>;
-        topSnippets: Array<{ chunk_id: string; text: string; score: number; page_number?: number }>;
-      }>();
-      
-      for (const chunk of relevantChunksForDocMatches) {
-        const docId = chunk.doc_id || 'unknown';
-        const docName = chunk.original_file_name || docId;
-        const score = chunk.score || 0;
-        
-        if (!docMap.has(docId)) {
-          docMap.set(docId, {
-            doc_id: docId,
-            original_file_name: docName,
-            s3_url: chunk.s3_url,
-            s3_key: chunk.s3_key,
-            bestScore: score,
-            totalMatches: 0,
-            pageNumbers: new Set<number>(),
-            topSnippets: []
-          });
+      // Deduplicate chunks
+      const uniqueChunks = new Map<string, SearchResult>();
+      allSlaveChunks.forEach(chunk => {
+        if (chunk.chunk_id && !uniqueChunks.has(chunk.chunk_id)) {
+          uniqueChunks.set(chunk.chunk_id, chunk);
         }
-        
-        const docEntry = docMap.get(docId)!;
-        docEntry.totalMatches += 1;
-        docEntry.bestScore = Math.max(docEntry.bestScore, score);
-        
-        // Always preserve s3_url and s3_key from chunks that have them
-        if (chunk.s3_url) {
-          docEntry.s3_url = chunk.s3_url;
-        }
-        
-        if (chunk.s3_key) {
-          docEntry.s3_key = chunk.s3_key;
-        }
-        
-        if (chunk.page_number !== undefined && chunk.page_number !== null) {
-          docEntry.pageNumbers.add(chunk.page_number);
-        }
-        
-        // Keep top 3 snippets per document
-        if (docEntry.topSnippets.length < 3 && chunk.text) {
-          docEntry.topSnippets.push({
-            chunk_id: chunk.chunk_id || '',
-            text: chunk.text.substring(0, 300),
-            score: score,
-            page_number: chunk.page_number
-          });
-        }
-      }
-      
-      // Use enhanced document matching with intelligent ranking
-      const documentMatches = aggregateDocumentMatches(
-        relevantChunksForDocMatches.map(chunk => ({
-          chunk_id: chunk.chunk_id || '',
-          doc_id: chunk.doc_id || '',
-          original_file_name: chunk.original_file_name,
-          s3_url: chunk.s3_url,
-          s3_key: chunk.s3_key,
-          text: chunk.text || '',
-          score: chunk.score || 0,
-          page_number: chunk.page_number,
-          section_title: chunk.section_title,
-          clause_number: chunk.clause_number
-        })),
-        {
-          llmContextChunkIds: selectedChunks.map(c => c.chunk_id || ''),
-          responseText: response.text,
-          useEnhancedRanking: true
-        }
+      });
+      selectedChunks = Array.from(uniqueChunks.values());
+
+      // Build RAG context
+      // Prepare RAG context: extract relevant snippets from large chunks
+      const preparedContext = await prepareRagContext(
+        selectedChunks,
+        userInput,
+        searchOptions.querySpec
       );
-      
-      logger.info('📚 Document matches (enhanced ranking):', {
-        totalRelevantChunks: relevantChunksForDocMatches.length,
-        uniqueDocuments: documentMatches.length,
-        enhancedRanking: true,
-        topDocument: documentMatches[0] ? {
-          doc_id: documentMatches[0].doc_id,
-          relevanceTier: (documentMatches[0] as any).relevanceTier || 'N/A',
-          compositeScore: (documentMatches[0] as any).compositeScore?.toFixed(3) || 'N/A',
-          verified: (documentMatches[0] as any).verified || false
-        } : null
+
+      const retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
+        const originalChunk = selectedChunks[snippet.originalChunkIndex];
+        return {
+          id: originalChunk?.chunk_id || `chunk-${index}`,
+          text: snippet.text || '',
+          score: originalChunk?.score || 0,
+          metadata: {
+            doc_id: originalChunk?.doc_id,
+            original_file_name: originalChunk?.original_file_name,
+            page_number: originalChunk?.page_number,
+            section_title: originalChunk?.section_title,
+            s3_url: snippet.s3Url || originalChunk?.s3_url,
+            ...originalChunk?.metadata
+          }
+        };
       });
 
-      // Build sources ONLY from chunks actually sent to LLM (selectedChunks)
-      // Filter out low-relevance chunks and the "summarized" placeholder chunk
-      // Use same MIN_RELEVANCE_SCORE as document matches
-      
-      const relevantChunksForSources = selectedChunks
-        .filter(chunk => {
-          // Exclude the "summarized" placeholder chunk
-          if (chunk.chunk_id === 'summarized') return false;
-          // Only include chunks with sufficient relevance score
-          const score = chunk.score || 0;
-          return score >= MIN_RELEVANCE_SCORE;
-        })
-        .sort((a, b) => (b.score || 0) - (a.score || 0)); // Sort by score descending
-      
-      logger.info('📋 Filtering sources for frontend:', {
-        totalSelectedChunks: selectedChunks.length,
-        relevantChunks: relevantChunksForSources.length,
-        minScore: MIN_RELEVANCE_SCORE,
-        excludedChunks: selectedChunks.length - relevantChunksForSources.length,
-        topScores: relevantChunksForSources.slice(0, 5).map(c => ({
-          chunk_id: c.chunk_id,
-          score: c.score,
-          doc_name: c.original_file_name
-        }))
-      });
-      
-      const sources = await buildSources(
-        relevantChunksForSources.map(chunk => ({
-          chunk_id: chunk.chunk_id || '',
-          doc_id: chunk.doc_id || '',
-          original_file_name: chunk.original_file_name,
-          s3_url: chunk.s3_url,
-          s3_key: chunk.s3_key,
-          text: chunk.text || '',
-          score: chunk.score || 0,
-          page_number: chunk.page_number,
-          section_title: chunk.section_title,
-          clause_number: chunk.clause_number
-        }))
-      );
-      
-      const finalSources = sources || [];
-      
-      logger.info('📊 Sources built for frontend:', {
-        totalSources: finalSources.length,
-        uniqueDocuments: documentMatches.length,
-        selectedForLLM: selectedChunks.length,
-        relevantSources: relevantChunksForSources.length,
-        note: 'Only relevant chunks (score >= 0.5) included in sources'
-      });
-
-      return {
-        ...response,
-        sources: finalSources,
-        documentMatches,
-        llmContextChunkIds: selectedChunks.map(c => c.chunk_id || '')
+      ragContext = {
+        systemPrompt: RAG_SYSTEM_PROMPT,
+        retrievedContexts,
+        fullContext: masterSlaveResponse
       };
+
+      // Set temperature from retrieval characteristics
+      const temperature = characteristics?.temperature !== undefined
+        ? characteristics.temperature
+        : (requiresExhaustive || needsStructured ? 0 : chatOptions?.temperature);
+
+      const finalChatOptions = { ...chatOptions, temperature };
+
+      // Use master-slave response directly (it's already aggregated)
+      response = {
+        text: masterSlaveResponse,
+        model: model,
+        usage: {
+          inputTokens: 0, // Will be calculated if needed
+          outputTokens: 0,
+          totalTokens: 0
+        }
+      };
+
+      logger.info('✅ Master-Slave RAG complete:', {
+        iterations: masterSlaveResult.iterations,
+        totalSlaves: masterSlaveResult.slaveContexts.length,
+        totalChunksProcessed: masterSlaveResult.totalChunksProcessed,
+        isComplete: masterSlaveResult.masterAnalysis.completeness.isComplete
+      });
+    } else {
+      // Use hybrid approach for smaller chunk sets
+      logger.info('📊 Using Hybrid approach (NOT Master-Slave):', {
+        finalChunksCount: finalChunks.length,
+        reason: 'Below optimized master-slave thresholds'
+      });
+      logger.info('📊 Using Hybrid approach (not Master-Slave):', {
+        finalChunksCount: finalChunks.length,
+        reason: 'Below optimized master-slave thresholds',
+        requiresExhaustive,
+        needsStructured,
+        decisionDetails: {
+          chunksOver200: finalChunks.length >= 200,
+          exhaustiveCondition: requiresExhaustive && finalChunks.length >= 50,
+          structuredCondition: needsStructured && finalChunks.length >= 100
+        }
+      });
+
+      const hybridResult = await selectChunksWithHybridApproach(
+        finalChunks,
+        model,
+        userInput,
+        answerTypeMap,
+        searchOptions.conversationHistory,
+        20 // Threshold: use hybrid when chunks > 20
+      );
+
+      // Use selected chunks from hybrid result
+      selectedChunks = hybridResult.selectedChunks;
+
+      // If we have summarized chunks, add them as a special chunk for sources tracking
+      if (hybridResult.summarizedChunks.length > 0) {
+        // Extract summary text from context (everything after the first "##" section)
+        const summaryParts = hybridResult.context.split('\n\n## ');
+        const summaryText = summaryParts.length > 1
+          ? summaryParts.slice(1).join('\n\n## ')
+          : hybridResult.context;
+
+        selectedChunks.push({
+          chunk_id: 'summarized',
+          doc_id: 'multiple',
+          text: summaryText,
+          score: 0.7,
+          original_file_name: `Summary of ${hybridResult.summarizedChunks.length} additional documents`
+        } as any);
+      }
+
+      // Log retrieval stats: OpenSearch results vs LLM input
+      if (retrievalResult) {
+        logger.info(`📊 RAG Stats: OpenSearch=${retrievalResult.chunks.length} chunks → LLM=${selectedChunks.length} chunks (${hybridResult.method})`);
+      }
+
+      logger.info('✅ Context window management complete:', {
+        method: hybridResult.method,
+        selectedChunks: hybridResult.selectedChunks.length,
+        summarizedChunks: hybridResult.summarizedChunks.length,
+        answerTypeCoverage: Array.from(hybridResult.answerTypeCoverage.entries()).map(([type, covered]) => ({
+          type,
+          covered
+        }))
+      });
+
+      // Prepare RAG context: extract relevant snippets from large chunks
+      const preparedContext = await prepareRagContext(
+        selectedChunks,
+        userInput,
+        searchOptions.querySpec
+      );
+
+      // Build RAG context - merge prepared text snippets with original chunk metadata
+      const retrievedContexts = preparedContext.textSnippets.map((snippet, index) => {
+        const originalChunk = selectedChunks[snippet.originalChunkIndex];
+        return {
+          id: originalChunk?.chunk_id || `chunk-${index}`,
+          text: snippet.text || '',
+          score: originalChunk?.score || 0,
+          metadata: {
+            doc_id: originalChunk?.doc_id,
+            original_file_name: originalChunk?.original_file_name,
+            page_number: originalChunk?.page_number,
+            section_title: originalChunk?.section_title,
+            s3_url: snippet.s3Url || originalChunk?.s3_url,
+            ...originalChunk?.metadata
+          }
+        };
+      });
+
+      // Build RAG context - use full context from hybrid result if available
+      ragContext = {
+        systemPrompt: RAG_SYSTEM_PROMPT,
+        retrievedContexts,
+        // Include full context from hybrid approach for LLM
+        fullContext: hybridResult.method === 'hybrid' ? hybridResult.context : undefined
+      };
+
+      // Generate response (generationStart already set above)
+      // Set temperature from retrieval characteristics if available
+      const temperature = characteristics?.temperature !== undefined
+        ? characteristics.temperature
+        : (requiresExhaustive || needsStructured ? 0 : chatOptions?.temperature);
+
+      const finalChatOptions = { ...chatOptions, temperature };
+
+      response = await chatWithRag(
+        userInput,
+        ragContext,
+        finalChatOptions,
+        searchOptions.conversationHistory,
+        searchOptions.querySpec
+      );
+    }
+    const generationLatency = Date.now() - generationStart;
+    const totalLatency = Date.now() - startTime;
+
+    // Calculate metrics
+    const tokensUsed = response.usage?.totalTokens || 0;
+    const costEstimate = calculateCostEstimate(tokensUsed, model);
+    const retrievalQuality = finalChunks.length > 0
+      ? finalChunks.reduce((sum: number, c: any) => sum + (c.score || 0), 0) / finalChunks.length
+      : 0;
+
+    // Track metrics
+    await trackRAGMetrics({
+      queryLatency: totalLatency,
+      retrievalLatency,
+      rerankingLatency: rerankingStart > 0 ? Date.now() - rerankingStart : undefined,
+      generationLatency,
+      totalLatency,
+      tokensUsed,
+      costEstimate,
+      retrievalQuality,
+      strategy,
+      taskType: taskPlan?.taskType,
+      complexity: taskPlan?.estimatedComplexity
+    });
+
+    // Build document matches ONLY from chunks actually sent to LLM (selectedChunks)
+    // Filter by relevance score to ensure only relevant documents are shown
+    // Only show documents with score >= 0.5 (configurable threshold)
+    const MIN_RELEVANCE_SCORE = 0.5;
+
+    const relevantChunksForDocMatches = selectedChunks
+      .filter(chunk => {
+        if (chunk.chunk_id === 'summarized') return false; // Exclude summarized placeholder
+        return (chunk.score || 0) >= MIN_RELEVANCE_SCORE;
+      });
+
+    const docMap = new Map<string, {
+      doc_id: string;
+      original_file_name: string;
+      s3_url?: string;
+      s3_key?: string;
+      bestScore: number;
+      totalMatches: number;
+      pageNumbers: Set<number>;
+      topSnippets: Array<{ chunk_id: string; text: string; score: number; page_number?: number }>;
+    }>();
+
+    for (const chunk of relevantChunksForDocMatches) {
+      const docId = chunk.doc_id || 'unknown';
+      const docName = chunk.original_file_name || docId;
+      const score = chunk.score || 0;
+
+      if (!docMap.has(docId)) {
+        docMap.set(docId, {
+          doc_id: docId,
+          original_file_name: docName,
+          s3_url: chunk.s3_url,
+          s3_key: chunk.s3_key,
+          bestScore: score,
+          totalMatches: 0,
+          pageNumbers: new Set<number>(),
+          topSnippets: []
+        });
+      }
+
+      const docEntry = docMap.get(docId)!;
+      docEntry.totalMatches += 1;
+      docEntry.bestScore = Math.max(docEntry.bestScore, score);
+
+      // Always preserve s3_url and s3_key from chunks that have them
+      if (chunk.s3_url) {
+        docEntry.s3_url = chunk.s3_url;
+      }
+
+      if (chunk.s3_key) {
+        docEntry.s3_key = chunk.s3_key;
+      }
+
+      if (chunk.page_number !== undefined && chunk.page_number !== null) {
+        docEntry.pageNumbers.add(chunk.page_number);
+      }
+
+      // Keep top 3 snippets per document
+      if (docEntry.topSnippets.length < 3 && chunk.text) {
+        docEntry.topSnippets.push({
+          chunk_id: chunk.chunk_id || '',
+          text: chunk.text.substring(0, 300),
+          score: score,
+          page_number: chunk.page_number
+        });
+      }
+    }
+
+    // Use enhanced document matching with intelligent ranking
+    const documentMatches = aggregateDocumentMatches(
+      relevantChunksForDocMatches.map(chunk => ({
+        chunk_id: chunk.chunk_id || '',
+        doc_id: chunk.doc_id || '',
+        original_file_name: chunk.original_file_name,
+        s3_url: chunk.s3_url,
+        s3_key: chunk.s3_key,
+        text: chunk.text || '',
+        score: chunk.score || 0,
+        page_number: chunk.page_number,
+        section_title: chunk.section_title,
+        clause_number: chunk.clause_number
+      })),
+      {
+        llmContextChunkIds: selectedChunks.map(c => c.chunk_id || ''),
+        responseText: response.text,
+        useEnhancedRanking: true
+      }
+    );
+
+    logger.info('📚 Document matches (enhanced ranking):', {
+      totalRelevantChunks: relevantChunksForDocMatches.length,
+      uniqueDocuments: documentMatches.length,
+      enhancedRanking: true,
+      topDocument: documentMatches[0] ? {
+        doc_id: documentMatches[0].doc_id,
+        relevanceTier: (documentMatches[0] as any).relevanceTier || 'N/A',
+        compositeScore: (documentMatches[0] as any).compositeScore?.toFixed(3) || 'N/A',
+        verified: (documentMatches[0] as any).verified || false
+      } : null
+    });
+
+    // Build sources ONLY from chunks actually sent to LLM (selectedChunks)
+    // Filter out low-relevance chunks and the "summarized" placeholder chunk
+    // Use same MIN_RELEVANCE_SCORE as document matches
+
+    const relevantChunksForSources = selectedChunks
+      .filter(chunk => {
+        // Exclude the "summarized" placeholder chunk
+        if (chunk.chunk_id === 'summarized') return false;
+        // Only include chunks with sufficient relevance score
+        const score = chunk.score || 0;
+        return score >= MIN_RELEVANCE_SCORE;
+      })
+      .sort((a, b) => (b.score || 0) - (a.score || 0)); // Sort by score descending
+
+    logger.info('📋 Filtering sources for frontend:', {
+      totalSelectedChunks: selectedChunks.length,
+      relevantChunks: relevantChunksForSources.length,
+      minScore: MIN_RELEVANCE_SCORE,
+      excludedChunks: selectedChunks.length - relevantChunksForSources.length,
+      topScores: relevantChunksForSources.slice(0, 5).map(c => ({
+        chunk_id: c.chunk_id,
+        score: c.score,
+        doc_name: c.original_file_name
+      }))
+    });
+
+    const sources = await buildSources(
+      relevantChunksForSources.map(chunk => ({
+        chunk_id: chunk.chunk_id || '',
+        doc_id: chunk.doc_id || '',
+        original_file_name: chunk.original_file_name,
+        s3_url: chunk.s3_url,
+        s3_key: chunk.s3_key,
+        text: chunk.text || '',
+        score: chunk.score || 0,
+        page_number: chunk.page_number,
+        section_title: chunk.section_title,
+        clause_number: chunk.clause_number
+      }))
+    );
+
+    const finalSources = sources || [];
+
+    logger.info('📊 Sources built for frontend:', {
+      totalSources: finalSources.length,
+      uniqueDocuments: documentMatches.length,
+      selectedForLLM: selectedChunks.length,
+      relevantSources: relevantChunksForSources.length,
+      note: 'Only relevant chunks (score >= 0.5) included in sources'
+    });
+
+    return {
+      ...response,
+      sources: finalSources,
+      documentMatches,
+      llmContextChunkIds: selectedChunks.map(c => c.chunk_id || '')
+    };
   } catch (error: unknown) {
     logger.error('❌ Enhanced RAG failed:', error);
     // Fallback to standard RAG
@@ -3332,7 +3372,7 @@ async function formatStructuredData(
   querySpec: import('../types/queryTransformation').QuerySpec
 ): Promise<string> {
   const needsStructured = querySpec.retrievalCharacteristics?.needsStructuredOutput;
-  
+
   // Build data summary with source document information
   const dataSummary = structuredData.map((item, index) => {
     const parts: string[] = [];
@@ -3370,9 +3410,9 @@ CRITICAL: Return formatted TEXT only, NOT JSON. Use markdown tables or lists for
 Response (formatted text only, NOT JSON):`;
 
   const response = await chat([
-    { 
-      role: 'system', 
-      content: 'You are a data formatting assistant. Format structured data into clear, human-readable TEXT responses (NOT JSON). Use markdown tables, lists, or structured text format. Always return formatted text, never JSON or code blocks.' 
+    {
+      role: 'system',
+      content: 'You are a data formatting assistant. Format structured data into clear, human-readable TEXT responses (NOT JSON). Use markdown tables, lists, or structured text format. Always return formatted text, never JSON or code blocks.'
     },
     { role: 'user', content: prompt }
   ], {
@@ -3435,9 +3475,9 @@ Instructions:
 Formatted batch (text only, NOT JSON):`;
 
     const response = await chat([
-      { 
-        role: 'system', 
-        content: 'You are a data formatting assistant. Format structured data into clear, human-readable TEXT (markdown tables or lists). Always return formatted text, never JSON.' 
+      {
+        role: 'system',
+        content: 'You are a data formatting assistant. Format structured data into clear, human-readable TEXT (markdown tables or lists). Always return formatted text, never JSON.'
       },
       { role: 'user', content: prompt }
     ], {
@@ -3469,9 +3509,9 @@ CRITICAL: Return formatted TEXT (markdown tables/lists), NOT JSON or code blocks
 Final aggregated response (text only, NOT JSON):`;
 
   const masterResponse = await chat([
-    { 
-      role: 'system', 
-      content: 'You are a master coordinator. Aggregate formatted data from multiple batches into a single comprehensive TEXT response (markdown tables or lists). Always return formatted text, never JSON.' 
+    {
+      role: 'system',
+      content: 'You are a master coordinator. Aggregate formatted data from multiple batches into a single comprehensive TEXT response (markdown tables or lists). Always return formatted text, never JSON.'
     },
     { role: 'user', content: aggregationPrompt }
   ], {

@@ -10,6 +10,7 @@ import { isExhaustiveQuery } from '../utils/querySpecUtils';
 import { STRUCTURED_EXTRACTION_LIMITS } from '../config/retrievalConfig';
 import logger from '../utils/logger';
 import { countTokens } from '../utils/contextWindowManager';
+import { ExtractionSchema } from '../types/extractionSchema';
 
 // Lazy import to avoid circular dependencies
 let aiService: any = null;
@@ -62,7 +63,7 @@ export async function extractStructuredEntities(
   // CRITICAL: Token budget management for large chunk sets
   // Claude models have 200K token limit, reserve 30K for prompt/response/safety (more conservative)
   const MAX_TOKENS_PER_REQUEST = 170000; // More conservative limit
-  
+
   // Calculate actual token count (more accurate than char estimation)
   const basePrompt = buildExtractionPrompt(entityType, extractionFields, buildExtractionSchema(entityType, extractionFields), '', query);
   const basePromptTokens = countTokens(basePrompt);
@@ -71,7 +72,7 @@ export async function extractStructuredEntities(
   const RESPONSE_RESERVE = 5000; // Reserve for response
   const SAFETY_MARGIN = 10000; // Extra safety margin
   const availableTokensForChunks = MAX_TOKENS_PER_REQUEST - basePromptTokens - RESPONSE_RESERVE - SAFETY_MARGIN;
-  
+
   // Estimate tokens for chunks (use actual token counting if available)
   let totalChunkTokens = 0;
   for (const chunk of chunks) {
@@ -80,7 +81,7 @@ export async function extractStructuredEntities(
     const chunkText = `[Chunk - Document: ${chunk.original_file_name || chunk.doc_id}]\n${textToUse}`;
     totalChunkTokens += countTokens(chunkText);
   }
-  
+
   const needsBatching = totalChunkTokens > availableTokensForChunks;
 
   if (needsBatching) {
@@ -102,10 +103,10 @@ export async function extractStructuredEntities(
   // Single batch processing (original logic for smaller sets)
   try {
     const service = await getAIService();
-    
+
     // Build extraction schema based on entity type and fields
     const schema = buildExtractionSchema(entityType, extractionFields);
-    
+
     // Combine chunk texts
     // ✅ CRITICAL: Use original text from metadata if available (from compression)
     // This ensures structured extraction uses full text, not snippets
@@ -119,7 +120,7 @@ export async function extractStructuredEntities(
     // Retry logic with exponential backoff for transient errors
     const MAX_RETRIES = 3;
     let lastError: any = null;
-    
+
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
       try {
         const response = await service.chat([
@@ -128,7 +129,7 @@ export async function extractStructuredEntities(
           maxTokens: 4000,
           temperature: 0.1 // Low temperature for deterministic extraction
         });
-        
+
         // Success - process response
         const jsonMatch = response.text.match(/\[[\s\S]*\]/);
         if (jsonMatch) {
@@ -164,20 +165,20 @@ export async function extractStructuredEntities(
         // Fallback: regex-based extraction if parsing failed
         logger.warn('⚠️ LLM extraction parsing failed, falling back to regex');
         return extractWithRegex(chunks, entityType, extractionFields);
-        
+
       } catch (error: any) {
         lastError = error;
-        
+
         // Check if it's a retryable error (500, 429, network errors)
-        const isRetryable = 
-          error?.status === 500 || 
+        const isRetryable =
+          error?.status === 500 ||
           error?.status === 429 ||
           error?.error?.type === 'server_error' ||
           error?.message?.includes('timeout') ||
           error?.message?.includes('network') ||
           error?.code === 'ECONNRESET' ||
           error?.code === 'ETIMEDOUT';
-        
+
         if (!isRetryable || attempt === MAX_RETRIES - 1) {
           // Not retryable or last attempt - check for token limit
           if (error?.message?.includes('too long') || error?.message?.includes('token') || error?.error?.message?.includes('too long')) {
@@ -198,7 +199,7 @@ export async function extractStructuredEntities(
           // Not retryable - break and fall through to regex fallback
           break;
         }
-        
+
         // Calculate exponential backoff delay: 1s, 2s, 4s
         const delayMs = Math.pow(2, attempt) * 1000;
         logger.warn(`⚠️ Retryable error on attempt ${attempt + 1}/${MAX_RETRIES}, retrying in ${delayMs}ms:`, {
@@ -239,7 +240,7 @@ async function extractStructuredEntitiesBatched(
   const schema = buildExtractionSchema(entityType, extractionFields);
   const basePrompt = buildExtractionPrompt(entityType, extractionFields, schema, '', query);
   const basePromptTokens = countTokens(basePrompt);
-  
+
   // CRITICAL: Much more conservative token calculation
   // We need to account for: base prompt + chunks + separators + response + safety
   const SEPARATOR_OVERHEAD = 20; // Tokens per chunk separator (\n\n---\n\n)
@@ -252,17 +253,17 @@ async function extractStructuredEntitiesBatched(
     maxTokensPerBatch - basePromptTokens - RESPONSE_RESERVE - SAFETY_MARGIN,
     MAX_CHUNK_TOKENS_PER_BATCH
   );
-  
+
   logger.info('🔢 Token budget calculation:', {
     maxTokensPerBatch,
     basePromptTokens,
     availableTokensForChunks,
     maxChunkTokensPerBatch: MAX_CHUNK_TOKENS_PER_BATCH
   });
-  
+
   // Sort chunks by relevance (if they have scores, prioritize higher scores)
   const sortedChunks = [...chunks].sort((a, b) => (b.score || 0) - (a.score || 0));
-  
+
   // Create batches that fit within token budget (with proper accounting)
   const batches: SearchResult[][] = [];
   let currentBatch: SearchResult[] = [];
@@ -277,7 +278,7 @@ async function extractStructuredEntitiesBatched(
     const chunkTokens = countTokens(chunkText);
     const separatorTokens = currentBatch.length > 0 ? SEPARATOR_OVERHEAD : 0; // Add separator if not first chunk
     const totalChunkTokens = chunkTokens + separatorTokens;
-    
+
     // Check if adding this chunk would exceed limit
     if (currentBatchTokens + totalChunkTokens > availableTokensForChunks && currentBatch.length > 0) {
       // Start new batch
@@ -289,7 +290,7 @@ async function extractStructuredEntitiesBatched(
       currentBatchTokens += totalChunkTokens;
     }
   }
-  
+
   // Add last batch
   if (currentBatch.length > 0) {
     batches.push(currentBatch);
@@ -323,15 +324,15 @@ async function extractStructuredEntitiesBatched(
   // Process batches with controlled concurrency
   const processBatch = async (batch: SearchResult[], batchIndex: number): Promise<StructuredEntity[]> => {
     let retries = 3;
-    
+
     while (retries > 0) {
       try {
-        const chunksText = batch.map((c, idx) => 
+        const chunksText = batch.map((c, idx) =>
           `[Chunk ${idx + 1} - Document: ${c.original_file_name || c.doc_id}]\n${c.text || ''}`
         ).join('\n\n---\n\n');
 
         const prompt = buildExtractionPrompt(entityType, extractionFields, schema, chunksText, query);
-        
+
         // CRITICAL: Verify prompt size before sending
         const promptTokens = countTokens(prompt);
         const MAX_TOKENS = 170000; // Same limit as main function
@@ -376,7 +377,7 @@ async function extractStructuredEntitiesBatched(
           retries--;
           continue;
         }
-        
+
         // Handle token limit errors - fall back to regex
         if (error?.error?.message?.includes('too long') || error?.message?.includes('too long')) {
           logger.error(`❌ Batch ${batchIndex + 1} still too large after batching. Using regex fallback.`, {
@@ -385,7 +386,7 @@ async function extractStructuredEntitiesBatched(
           });
           return extractWithRegex(batch, entityType, extractionFields).entities;
         }
-        
+
         // For other errors, retry with backoff
         if (retries > 0) {
           const backoffMs = Math.pow(2, 3 - retries) * 1000;
@@ -394,13 +395,13 @@ async function extractStructuredEntitiesBatched(
           retries--;
           continue;
         }
-        
+
         // All retries exhausted, fall back to regex
         logger.warn(`⚠️ Batch ${batchIndex + 1} extraction failed after all retries, using regex fallback:`, error?.message || error);
         return extractWithRegex(batch, entityType, extractionFields).entities;
       }
     }
-    
+
     // Fallback to regex if all retries exhausted
     return extractWithRegex(batch, entityType, extractionFields).entities;
   };
@@ -409,17 +410,17 @@ async function extractStructuredEntitiesBatched(
   const processBatchesWithConcurrency = async () => {
     for (let i = 0; i < batches.length; i += CONCURRENCY_LIMIT) {
       const batchGroup = batches.slice(i, i + CONCURRENCY_LIMIT);
-      const batchPromises = batchGroup.map((batch, groupIndex) => 
+      const batchPromises = batchGroup.map((batch, groupIndex) =>
         processBatch(batch, i + groupIndex)
       );
-      
+
       const results = await Promise.allSettled(batchPromises);
-      
+
       // Merge results from this group
       for (let j = 0; j < results.length; j++) {
         const result = results[j];
         const batchIndex = i + j;
-        
+
         if (result.status === 'fulfilled') {
           const entities = result.value;
           for (const entity of entities) {
@@ -444,7 +445,7 @@ async function extractStructuredEntitiesBatched(
           }
         }
       }
-      
+
       // Small delay between batch groups to respect rate limits
       if (i + CONCURRENCY_LIMIT < batches.length) {
         await new Promise(resolve => setTimeout(resolve, 1000)); // 1 second delay between groups
@@ -512,8 +513,8 @@ function buildExtractionPrompt(
   query?: string
 ): string {
   const entityName = entityType === 'purchase_order' ? 'Purchase Order' :
-                     entityType === 'invoice' ? 'Invoice' :
-                     entityType === 'contract' ? 'Contract' : 'Document';
+    entityType === 'invoice' ? 'Invoice' :
+      entityType === 'contract' ? 'Contract' : 'Document';
 
   const fieldsList = fields.length > 0 && !fields.includes('all_fields')
     ? fields.join(', ')
@@ -522,9 +523,9 @@ function buildExtractionPrompt(
   return `Extract all ${entityName} entities from the following document chunks. ${query ? `Focus on entities relevant to: "${query}"` : ''}
 
 For each ${entityName}, extract:
-${Object.entries(schema).map(([field, desc]: [string, any]) => 
-  `- ${field}: ${desc.description || field}`
-).join('\n')}
+${Object.entries(schema).map(([field, desc]: [string, any]) =>
+    `- ${field}: ${desc.description || field}`
+  ).join('\n')}
 
 Document chunks:
 ${chunksText}
@@ -635,7 +636,7 @@ function filterChunksByQueryRelevance(
   const identifiers = querySpec.exactIdentifiers || [];
   const parties = querySpec.parties || [];
   const queryText = (querySpec.query_text || '').toLowerCase();
-  
+
   // Extract important keywords from query (exclude common words)
   const commonWords = new Set(['the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'from', 'all', 'each', 'every', 'show', 'find', 'locate', 'provide', 'list', 'get']);
   const queryWords = queryText
@@ -810,11 +811,11 @@ export async function extractStructuredDataFromChunks(
 
   // Determine entity type from query
   const docTypes = querySpec.filters?.doc_types || [];
-  const entityType = docTypes.includes('invoice') 
-    ? 'invoice' 
+  const entityType = docTypes.includes('invoice')
+    ? 'invoice'
     : docTypes.includes('purchase_order')
-    ? 'purchase_order'
-    : 'document';
+      ? 'purchase_order'
+      : 'document';
 
   // Determine extraction fields based on query requirements
   const extractionFields = determineExtractionFields(querySpec);
@@ -834,7 +835,7 @@ export async function extractStructuredDataFromChunks(
     entityType,
     extractionFields
   );
-  
+
   logger.info('📊 Chunks after filtering:', {
     originalCount: chunks.length,
     filteredCount: chunksToProcess.length,
@@ -844,16 +845,16 @@ export async function extractStructuredDataFromChunks(
   // SAFEGUARD: Limit chunks to prevent token limit issues
   // For exhaustive queries, use higher limit (2000 vs 500)
   const requiresExhaustive = isExhaustiveQuery(querySpec);
-  const MAX_CHUNKS = requiresExhaustive 
-    ? STRUCTURED_EXTRACTION_LIMITS.EXHAUSTIVE 
+  const MAX_CHUNKS = requiresExhaustive
+    ? STRUCTURED_EXTRACTION_LIMITS.EXHAUSTIVE
     : STRUCTURED_EXTRACTION_LIMITS.NORMAL;
-  
+
   logger.info('📊 Structured extraction limit configuration:', {
     requiresExhaustive,
     maxChunks: MAX_CHUNKS,
     chunksToProcess: chunksToProcess.length
   });
-  
+
   if (chunksToProcess.length > MAX_CHUNKS) {
     if (requiresExhaustive) {
       logger.info(`📊 Exhaustive query with ${chunksToProcess.length} chunks (exceeds normal limit of ${STRUCTURED_EXTRACTION_LIMITS.NORMAL}), processing up to ${MAX_CHUNKS} chunks`);
@@ -876,7 +877,7 @@ export async function extractStructuredDataFromChunks(
     entityType,
     extractionFields: extractionFields.length
   });
-  
+
   const extractionResult = await extractStructuredEntities(
     chunksToProcess,
     entityType,
@@ -928,8 +929,8 @@ export async function extractStructuredDataFromChunks(
       lineItem.partNumber = entity.fields.partNumber || entity.fields.part_number;
     }
     if (entity.fields.quantity !== undefined) {
-      lineItem.quantity = typeof entity.fields.quantity === 'number' 
-        ? entity.fields.quantity 
+      lineItem.quantity = typeof entity.fields.quantity === 'number'
+        ? entity.fields.quantity
         : parseInt(entity.fields.quantity);
     }
     if (entity.fields.manufacturer) {
@@ -942,8 +943,8 @@ export async function extractStructuredDataFromChunks(
       lineItem.amount = typeof entity.fields.total === 'number'
         ? entity.fields.total
         : typeof entity.fields.amount === 'number'
-        ? entity.fields.amount
-        : parseFloat(entity.fields.total || entity.fields.amount || '0');
+          ? entity.fields.amount
+          : parseFloat(entity.fields.total || entity.fields.amount || '0');
     }
 
     allLineItems.push(lineItem);
@@ -994,7 +995,7 @@ export async function isStructuredExtractionNeeded(querySpec: import('../types/q
     });
 
     const result = parseStructuredExtractionDetection(response.text);
-    
+
     logger.info('🧠 LLM structured extraction detection:', {
       needed: result.needed,
       confidence: result.confidence,
@@ -1165,7 +1166,7 @@ function extractWithRegex(
   for (const chunk of chunks) {
     // Use original text from metadata if available (from compression)
     const text = chunk.metadata?.originalText || chunk.text || '';
-    
+
     // Extract identifiers based on entity type
     let identifierPattern = poPattern;
     if (entityType === 'invoice') {
@@ -1182,21 +1183,21 @@ function extractWithRegex(
 
       // Extract fields from surrounding text
       const entityFields: Record<string, any> = {};
-      
+
       if (fields.includes('deliveryDate') || fields.includes('all_fields')) {
         const dates = text.match(datePattern);
         if (dates && dates.length > 0) {
           entityFields.deliveryDate = dates[0];
         }
       }
-      
+
       if (fields.includes('quantity') || fields.includes('all_fields')) {
         const qtyMatch = text.match(quantityPattern);
         if (qtyMatch) {
           entityFields.quantity = parseInt(qtyMatch[1]);
         }
       }
-      
+
       if (fields.includes('specification') || fields.includes('all_fields')) {
         const specs = text.match(specPattern);
         if (specs && specs.length > 0) {
