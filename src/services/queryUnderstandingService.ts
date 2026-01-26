@@ -191,7 +191,7 @@ function classifyQueryType(query: string, querySpec: QuerySpec): QueryType {
     }
 
     // Temporal patterns
-    if (/\b(after|before|during|timeline|when did|what happened)\b/i.test(query)) {
+    if (/\b(after|before|during|timeline|when did|what happen|what hapen|event sequence)\b/i.test(query)) {
         return 'temporal';
     }
 
