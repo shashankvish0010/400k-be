@@ -73,8 +73,8 @@ export function createGeminiAdapter(): AIProviderAdapter {
   const defaultModel = process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
 
   // Configurable timeout - long enough for complex RAG, but catches network issues
-  // Default: 150 seconds (2.5 min) - well under typical network/proxy timeouts
-  const requestTimeout = parseInt(process.env.GEMINI_REQUEST_TIMEOUT || '150000');
+  // Default: 90 seconds (1.5 min) - optimized for fast failover to backup models
+  const requestTimeout = parseInt(process.env.GEMINI_REQUEST_TIMEOUT || '90000');
 
   // Retry configuration for transient errors (503, 429, 5xx)
   // Best practice: 5 retries with exponential backoff starting at 500ms
@@ -160,12 +160,26 @@ export function createGeminiAdapter(): AIProviderAdapter {
 
             // Build generation config
             const generationConfig: any = {};
+
+            // ✅ Gemini 3 Recommendation: Default temperature to 1.0 for optimal reasoning
+            const isGemini3 = model.includes('gemini-3');
             if (options?.temperature !== undefined) {
               generationConfig.temperature = options.temperature;
+            } else if (isGemini3) {
+              generationConfig.temperature = 1.0;
             }
+
             if (options?.maxTokens !== undefined) {
               generationConfig.maxOutputTokens = options.maxTokens;
             }
+
+            // ✅ Gemini 3 Feature: Thinking Level
+            if (isGemini3) {
+              generationConfig.thinkingConfig = {
+                thinkingLevel: 'low'
+              };
+            }
+
             // ✅ Force JSON output if requested (Gemini-specific)
             if (options?.response_mime_type) {
               generationConfig.responseMimeType = options.response_mime_type;
@@ -430,12 +444,26 @@ export function createGeminiAdapter(): AIProviderAdapter {
 
             // Build generation config
             const generationConfig: any = {};
+
+            // ✅ Gemini 3 Recommendation: Default temperature to 1.0 for optimal reasoning
+            const isGemini3 = model.includes('gemini-3');
             if (options?.temperature !== undefined) {
               generationConfig.temperature = options.temperature;
+            } else if (isGemini3) {
+              generationConfig.temperature = 1.0;
             }
+
             if (options?.maxTokens !== undefined) {
               generationConfig.maxOutputTokens = options.maxTokens;
             }
+
+            // ✅ Gemini 3 Feature: Thinking Level
+            if (isGemini3) {
+              generationConfig.thinkingConfig = {
+                thinkingLevel: 'low'
+              };
+            }
+
             // ✅ Force JSON output if requested (Gemini-specific)
             if (options?.response_mime_type) {
               generationConfig.responseMimeType = options.response_mime_type;
