@@ -47,7 +47,7 @@ export function createFallbackState(originalModel?: string): FallbackState {
   const modelIndex = originalModel && GEMINI_MODEL_CHAIN.includes(originalModel as GeminiModel)
     ? GEMINI_MODEL_CHAIN.indexOf(originalModel as GeminiModel)
     : 0;
-  
+
   return {
     currentModelIndex: modelIndex,
     triedPrimaryKeys: false,
@@ -61,7 +61,7 @@ export function createFallbackState(originalModel?: string): FallbackState {
  */
 export function isFallbackableError(error: any): boolean {
   const errorMessage = error?.message || String(error) || '';
-  
+
   return (
     errorMessage.includes('429') ||
     errorMessage.includes('503') ||
@@ -81,26 +81,29 @@ export function isFallbackableError(error: any): boolean {
 /**
  * Get the next fallback strategy (model + key cluster combination)
  * Returns null if all strategies have been exhausted
+ * 
+ * NEW STRATEGY (Model-First):
+ * 1. Try next model in chain with current key cluster
+ * 2. If all models tried with current cluster, switch cluster and restart chain
  */
 export function getNextFallbackStrategy(state: FallbackState): { model: GeminiModel; useBackupKeys: boolean } | null {
-  const currentModel = GEMINI_MODEL_CHAIN[state.currentModelIndex];
-  
-  // Strategy 1: Try backup keys with current model (if not tried yet)
-  if (!state.triedBackupKeys && hasBackupCluster()) {
-    return {
-      model: currentModel,
-      useBackupKeys: true
-    };
-  }
-  
-  // Strategy 2: Move to next model in chain (if available)
+  // Try to find if there's a next model in the chain
   if (state.currentModelIndex < GEMINI_MODEL_CHAIN.length - 1) {
     return {
       model: GEMINI_MODEL_CHAIN[state.currentModelIndex + 1],
-      useBackupKeys: true // Always use backup keys for fallback models
+      useBackupKeys: state.triedBackupKeys // Stay on current key cluster
     };
   }
-  
+
+  // If we've reached the end of the model chain for primary keys, 
+  // and we haven't tried backup keys yet, switch to backup keys and restart model chain
+  if (!state.triedBackupKeys && hasBackupCluster()) {
+    return {
+      model: GEMINI_MODEL_CHAIN[0], // Start over with first model
+      useBackupKeys: true
+    };
+  }
+
   // All strategies exhausted
   return null;
 }
@@ -110,24 +113,23 @@ export function getNextFallbackStrategy(state: FallbackState): { model: GeminiMo
  */
 export function updateFallbackState(
   state: FallbackState,
-  usedBackupKeys: boolean,
-  modelSwitched: boolean
+  targetModel: GeminiModel,
+  useBackupKeys: boolean
 ): FallbackState {
   const newState = { ...state };
-  
-  if (usedBackupKeys) {
+
+  if (useBackupKeys) {
     newState.triedBackupKeys = true;
   } else {
     newState.triedPrimaryKeys = true;
   }
-  
-  if (modelSwitched) {
-    newState.currentModelIndex += 1;
-    // Reset key flags when switching models (fresh attempt)
-    newState.triedPrimaryKeys = false;
-    newState.triedBackupKeys = false;
+
+  // Set the index of the model we are switching to
+  const newIndex = GEMINI_MODEL_CHAIN.indexOf(targetModel);
+  if (newIndex !== -1) {
+    newState.currentModelIndex = newIndex;
   }
-  
+
   return newState;
 }
 
@@ -168,7 +170,7 @@ export function logFallbackAttempt(
 ): void {
   const isModelSwitch = strategy.model !== getCurrentModel(state);
   const isKeySwitch = strategy.useBackupKeys !== (getCurrentCluster() === 'backup');
-  
+
   if (isModelSwitch) {
     logger.warn(`🔄 Model fallback: Switching from ${getCurrentModel(state)} to ${strategy.model} due to: ${errorMessage.substring(0, 100)}`);
   } else if (isKeySwitch) {

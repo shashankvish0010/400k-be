@@ -24,8 +24,8 @@ import {
   updateFallbackState,
   prepareKeyPoolForStrategy,
   getCurrentModel,
-  logFallbackAttempt,
-  GEMINI_MODEL_CHAIN
+  GEMINI_MODEL_CHAIN,
+  getNextFallbackStrategy
 } from '../../utils/geminiModelFallback';
 
 /**
@@ -99,19 +99,11 @@ export function createGeminiAdapter(): AIProviderAdapter {
       let lastError: any;
       let previousWasBackup = false;
 
+      let useBackupKeys = false; // Initialize to primary cluster cluster
+
       // Outer loop: Model fallback (try different models)
       while (true) {
-        // Check if we need to move to next model (both key types tried for current model)
-        if (fallbackState.triedPrimaryKeys && fallbackState.triedBackupKeys &&
-          fallbackState.currentModelIndex < GEMINI_MODEL_CHAIN.length - 1) {
-          // Move to next model
-          fallbackState = updateFallbackState(fallbackState, false, true);
-          logger.info(`🔄 Moving to next model: ${getCurrentModel(fallbackState)}`);
-        }
-
         const currentModel = getCurrentModel(fallbackState);
-        // Try primary keys first, then backup keys, then next model
-        const useBackupKeys = fallbackState.triedPrimaryKeys && !fallbackState.triedBackupKeys && hasBackupCluster();
 
         // Check if all strategies exhausted
         if (fallbackState.triedPrimaryKeys && fallbackState.triedBackupKeys &&
@@ -285,47 +277,47 @@ export function createGeminiAdapter(): AIProviderAdapter {
               errorMessage.includes('The model is overloaded') ||
               errorMessage.includes('Service Unavailable');
 
-            // If 429/503/Timeout, immediately switch to next model/key - don't waste time retrying
-            if (is429Error || is503Error || isTimeout) {
-              const errorType = is429Error ? '429 Rate Limit' : (is503Error ? '503 Overloaded' : 'Timeout');
-              logger.warn(`🚨 Fail-fast: ${errorType} detected for ${model} with ${useBackupKeys ? 'backup' : 'primary'} keys. Switching immediately...`);
+            // ✅ FAIL-FAST: Check for failures that require switching model/key
+            // 429/503/Timeout: Switch immediately
+            // Other 5xx after retries: Switch then
+            const isOther5xx = errorMessage.includes('500') || errorMessage.includes('502') || errorMessage.includes('504');
+            const MAX_TRANSIENT_RETRIES = 2;
 
-              // Update fallback state
-              fallbackState = updateFallbackState(fallbackState, useBackupKeys, false);
+            if (is429Error || is503Error || isTimeout || (isOther5xx && attempt >= MAX_TRANSIENT_RETRIES)) {
+              const errorType = is429Error ? '429 Rate Limit' : (is503Error ? '503 Overloaded' : (isTimeout ? 'Timeout' : 'Max 5xx Retries'));
 
-              // Strategy 1: Try backup keys with same model if primary keys were used
-              if (!useBackupKeys && !fallbackState.triedBackupKeys && hasBackupCluster()) {
-                logger.info(`🔄 Switching to backup API keys with ${model}`);
-                break; // Exit inner loop, continue outer loop with backup keys
+              if (isOther5xx && attempt >= MAX_TRANSIENT_RETRIES) {
+                logger.warn(`⚠️ Exhausted transient retries for ${model}, attempting fallback...`);
               }
-              // Strategy 2: Move to next model if all key types tried for current model
-              // OR if there is no backup cluster available (switch model immediately after primary fails)
-              else if (fallbackState.triedPrimaryKeys && (fallbackState.triedBackupKeys || !hasBackupCluster())) {
-                if (fallbackState.currentModelIndex < GEMINI_MODEL_CHAIN.length - 1) {
-                  // Switch to next model
-                  fallbackState = updateFallbackState(fallbackState, false, true);
-                  const nextModel = getCurrentModel(fallbackState);
-                  logger.info(`🔄 Switching to next model: ${nextModel}`);
-                  break; // Exit inner loop, continue outer loop with next model
-                } else {
-                  // All fallback strategies exhausted
-                  logger.error('❌ All model fallback strategies exhausted');
-                  throw new Error(`Gemini chat failed: ${errorType}. Tried all models (${GEMINI_MODEL_CHAIN.join(', ')}) and key clusters. Please try again later.`);
+
+              // Get next strategy from helper
+              const nextStrategy = getNextFallbackStrategy(fallbackState);
+
+              if (nextStrategy) {
+                const isModelSwitch = nextStrategy.model !== model;
+                const isKeySwitch = nextStrategy.useBackupKeys !== useBackupKeys;
+
+                logger.warn(`🚨 Fail-fast: ${errorType} detected for ${model} with ${useBackupKeys ? 'backup' : 'primary'} keys.`);
+
+                // Update state for next attempt
+                fallbackState = updateFallbackState(fallbackState, nextStrategy.model, nextStrategy.useBackupKeys);
+                useBackupKeys = nextStrategy.useBackupKeys;
+
+                if (isModelSwitch) {
+                  logger.info(`🔄 Switching to next model: ${nextStrategy.model}`);
+                } else if (isKeySwitch) {
+                  logger.info(`🔄 Switching to backup API key cluster for ${model}`);
                 }
+
+                break; // Exit inner loop, continue outer loop with new strategy
               } else {
-                // No more strategies available
-                logger.error('❌ No more fallback strategies available');
-                throw new Error(`Gemini chat failed: ${errorType}. Please try again later.`);
+                // All fallback strategies exhausted
+                logger.error(`❌ All Gemini fallback strategies exhausted for ${errorType}`);
+                throw new Error(`Gemini chat failed: ${errorType}. Tried all models (${GEMINI_MODEL_CHAIN.join(', ')}) and key clusters. Please try again later.`);
               }
             }
 
             // For other transient server errors (500, 502, 504), allow limited retries (max 2 attempts)
-            const isOther5xx = errorMessage.includes('500') ||
-              errorMessage.includes('502') ||
-              errorMessage.includes('504');
-
-            // Only retry transient network errors (5xx) - max 2 attempts
-            const MAX_TRANSIENT_RETRIES = 2;
             if (isOther5xx && attempt < MAX_TRANSIENT_RETRIES) {
               // Short backoff for other 5xx errors
               const backoffMs = INITIAL_BACKOFF_MS * (attempt + 1);
@@ -341,33 +333,7 @@ export function createGeminiAdapter(): AIProviderAdapter {
               continue; // Retry the request
             }
 
-            // If we exhausted transient retries, also switch to next strategy
-            if (isOther5xx && attempt >= MAX_TRANSIENT_RETRIES) {
-              logger.warn(`⚠️ Exhausted transient retries for ${model} with ${useBackupKeys ? 'backup' : 'primary'} keys, attempting fallback...`);
 
-              fallbackState = updateFallbackState(fallbackState, useBackupKeys, false);
-
-              // Strategy 1: Try backup keys with same model
-              if (!useBackupKeys && !fallbackState.triedBackupKeys && hasBackupCluster()) {
-                logger.info(`🔄 Will try backup API keys with ${model} on next attempt`);
-                break;
-              }
-              // Strategy 2: Move to next model
-              else if (fallbackState.triedPrimaryKeys && (fallbackState.triedBackupKeys || !hasBackupCluster())) {
-                if (fallbackState.currentModelIndex < GEMINI_MODEL_CHAIN.length - 1) {
-                  fallbackState = updateFallbackState(fallbackState, false, true);
-                  const nextModel = getCurrentModel(fallbackState);
-                  logger.info(`🔄 Will try next model ${nextModel} with backup keys on next attempt`);
-                  break;
-                } else {
-                  logger.error('❌ All model fallback strategies exhausted');
-                  throw new Error(`Gemini chat failed: ${errorMessage}. Tried all models (${GEMINI_MODEL_CHAIN.join(', ')}) and key clusters. Please try again later.`);
-                }
-              } else {
-                logger.error('❌ No more fallback strategies available');
-                throw new Error(`Gemini chat failed: ${errorMessage}. Please try again later.`);
-              }
-            }
 
             // Non-retryable error - throw immediately
             logger.error('❌ Gemini chat failed (non-retryable):', {
@@ -406,19 +372,11 @@ export function createGeminiAdapter(): AIProviderAdapter {
       let lastError: any;
       let previousWasBackup = false;
 
+      let useBackupKeys = false; // Initialize to primary cluster
+
       // Outer loop: Model fallback (try different models)
       while (true) {
-        // Check if we need to move to next model (both key types tried for current model)
-        if (fallbackState.triedPrimaryKeys && fallbackState.triedBackupKeys &&
-          fallbackState.currentModelIndex < GEMINI_MODEL_CHAIN.length - 1) {
-          // Move to next model
-          fallbackState = updateFallbackState(fallbackState, false, true);
-          logger.info(`🔄 Moving to next model: ${getCurrentModel(fallbackState)}`);
-        }
-
         const currentModel = getCurrentModel(fallbackState);
-        // Try primary keys first, then backup keys, then next model
-        const useBackupKeys = fallbackState.triedPrimaryKeys && !fallbackState.triedBackupKeys && hasBackupCluster();
 
         // Check if all strategies exhausted
         if (fallbackState.triedPrimaryKeys && fallbackState.triedBackupKeys &&
@@ -565,47 +523,45 @@ export function createGeminiAdapter(): AIProviderAdapter {
               errorMessage.includes('The model is overloaded') ||
               errorMessage.includes('Service Unavailable');
 
-            // If 429/503/Timeout, immediately switch to next model/key - don't waste time retrying
-            if (is429Error || is503Error || isTimeout) {
-              const errorType = is429Error ? '429 Rate Limit' : (is503Error ? '503 Overloaded' : 'Timeout');
-              logger.warn(`🚨 Fail-fast: ${errorType} detected for ${model} stream with ${useBackupKeys ? 'backup' : 'primary'} keys. Switching immediately...`);
+            // ✅ FAIL-FAST: Check for failures that require switching model/key
+            const isOther5xx = errorMessage.includes('500') || errorMessage.includes('502') || errorMessage.includes('504');
+            const MAX_TRANSIENT_RETRIES = 2;
 
-              // Update fallback state
-              fallbackState = updateFallbackState(fallbackState, useBackupKeys, false);
+            if (is429Error || is503Error || isTimeout || (isOther5xx && attempt >= MAX_TRANSIENT_RETRIES)) {
+              const errorType = is429Error ? '429 Rate Limit' : (is503Error ? '503 Overloaded' : (isTimeout ? 'Timeout' : 'Max 5xx Retries'));
 
-              // Strategy 1: Try backup keys with same model if primary keys were used
-              if (!useBackupKeys && !fallbackState.triedBackupKeys && hasBackupCluster()) {
-                logger.info(`🔄 Switching to backup API keys with ${model}`);
-                break; // Exit inner loop, continue outer loop with backup keys
+              if (isOther5xx && attempt >= MAX_TRANSIENT_RETRIES) {
+                logger.warn(`⚠️ Exhausted transient retries for ${model} stream, attempting fallback...`);
               }
-              // Strategy 2: Move to next model if all key types tried for current model
-              // OR if there is no backup cluster available
-              else if (fallbackState.triedPrimaryKeys && (fallbackState.triedBackupKeys || !hasBackupCluster())) {
-                if (fallbackState.currentModelIndex < GEMINI_MODEL_CHAIN.length - 1) {
-                  // Switch to next model
-                  fallbackState = updateFallbackState(fallbackState, false, true);
-                  const nextModel = getCurrentModel(fallbackState);
-                  logger.info(`🔄 Switching to next model: ${nextModel}`);
-                  break; // Exit inner loop, continue outer loop with next model
-                } else {
-                  // All fallback strategies exhausted
-                  logger.error('❌ All model fallback strategies exhausted for stream');
-                  throw new Error(`Gemini stream failed: ${errorType}. Tried all models (${GEMINI_MODEL_CHAIN.join(', ')}) and key clusters. Please try again later.`);
+
+              // Get next strategy from helper
+              const nextStrategy = getNextFallbackStrategy(fallbackState);
+
+              if (nextStrategy) {
+                const isModelSwitch = nextStrategy.model !== model;
+                const isKeySwitch = nextStrategy.useBackupKeys !== useBackupKeys;
+
+                logger.warn(`🚨 Fail-fast: ${errorType} detected for ${model} stream with ${useBackupKeys ? 'backup' : 'primary'} keys.`);
+
+                // Update state for next attempt
+                fallbackState = updateFallbackState(fallbackState, nextStrategy.model, nextStrategy.useBackupKeys);
+                useBackupKeys = nextStrategy.useBackupKeys;
+
+                if (isModelSwitch) {
+                  logger.info(`🔄 Switching to next model: ${nextStrategy.model} for stream`);
+                } else if (isKeySwitch) {
+                  logger.info(`🔄 Switching to backup API key cluster for ${model} stream`);
                 }
+
+                break; // Exit inner loop, continue outer loop with new strategy
               } else {
-                // No more strategies available
-                logger.error('❌ No more fallback strategies available for stream');
-                throw new Error(`Gemini stream failed: ${errorType}. Please try again later.`);
+                // All fallback strategies exhausted
+                logger.error(`❌ All Gemini fallback strategies exhausted for ${errorType} stream`);
+                throw new Error(`Gemini stream failed: ${errorType}. Tried all models (${GEMINI_MODEL_CHAIN.join(', ')}) and key clusters. Please try again later.`);
               }
             }
 
             // For other transient server errors (500, 502, 504), allow limited retries (max 2 attempts)
-            const isOther5xx = errorMessage.includes('500') ||
-              errorMessage.includes('502') ||
-              errorMessage.includes('504');
-
-            // Only retry transient network errors (5xx) - max 2 attempts
-            const MAX_TRANSIENT_RETRIES = 2;
             if (isOther5xx && attempt < MAX_TRANSIENT_RETRIES) {
               // Short backoff for other 5xx errors
               const backoffMs = INITIAL_BACKOFF_MS * (attempt + 1);
@@ -621,33 +577,7 @@ export function createGeminiAdapter(): AIProviderAdapter {
               continue; // Retry the request
             }
 
-            // If we exhausted transient retries, also switch to next strategy
-            if (isOther5xx && attempt >= MAX_TRANSIENT_RETRIES) {
-              logger.warn(`⚠️ Exhausted transient retries for ${model} stream with ${useBackupKeys ? 'backup' : 'primary'} keys, attempting fallback...`);
 
-              fallbackState = updateFallbackState(fallbackState, useBackupKeys, false);
-
-              // Strategy 1: Try backup keys with same model
-              if (!useBackupKeys && !fallbackState.triedBackupKeys && hasBackupCluster()) {
-                logger.info(`🔄 Will try backup API keys with ${model} on next attempt`);
-                break;
-              }
-              // Strategy 2: Move to next model
-              else if (fallbackState.triedPrimaryKeys && (fallbackState.triedBackupKeys || !hasBackupCluster())) {
-                if (fallbackState.currentModelIndex < GEMINI_MODEL_CHAIN.length - 1) {
-                  fallbackState = updateFallbackState(fallbackState, false, true);
-                  const nextModel = getCurrentModel(fallbackState);
-                  logger.info(`🔄 Will try next model ${nextModel} with backup keys on next attempt`);
-                  break;
-                } else {
-                  logger.error('❌ All model fallback strategies exhausted for stream');
-                  throw new Error(`Gemini stream failed: ${errorMessage}. Tried all models (${GEMINI_MODEL_CHAIN.join(', ')}) and key clusters. Please try again later.`);
-                }
-              } else {
-                logger.error('❌ No more fallback strategies available for stream');
-                throw new Error(`Gemini stream failed: ${errorMessage}. Please try again later.`);
-              }
-            }
 
             // Non-retryable error - throw immediately
             logger.error('❌ Gemini stream failed (non-retryable):', {
