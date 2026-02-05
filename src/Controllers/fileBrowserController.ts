@@ -16,12 +16,14 @@ import { getS3DownloadUrl } from '../services/s3Service';
 import { AppDataSource } from '../Database/config/database';
 import { UploadItem } from '../Database/models/UploadItem';
 import { updateDocumentS3KeyReferences } from '../services/searchService';
+import { getS3BucketForRole } from '../utils/roleBasedConfig';
 import logger from '../utils/logger';
 
 interface AuthenticatedRequest extends Request {
   user?: {
     tenantId?: string;
     userId?: string;
+    role?: string;
   };
 }
 
@@ -32,20 +34,22 @@ interface AuthenticatedRequest extends Request {
 export const browseFiles = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { prefix = '', cursor, limit = 50 } = req.query;
-    
+    const bucket = getS3BucketForRole(req.user?.role);
+
     const result = await listFiles(
       prefix as string,
       cursor as string,
       parseInt(limit as string),
-      req.user?.tenantId
+      req.user?.tenantId,
+      bucket
     );
-    
+
     // Generate download URLs for files
     const itemsWithUrls = await Promise.all(
       result.items.map(async (item) => {
         if (!item.isFolder) {
           try {
-            const downloadUrl = await getS3DownloadUrl(item.objectKey, 3600); // 1 hour expiry
+            const downloadUrl = await getS3DownloadUrl(item.objectKey, 3600, undefined, bucket); // 1 hour expiry
             return { ...item, downloadUrl };
           } catch (error) {
             logger.warn(`Failed to generate download URL for ${item.objectKey}:`, error);
@@ -55,7 +59,7 @@ export const browseFiles = async (req: AuthenticatedRequest, res: Response): Pro
         return item;
       })
     );
-    
+
     return res.json({
       success: true,
       data: {
@@ -63,7 +67,7 @@ export const browseFiles = async (req: AuthenticatedRequest, res: Response): Pro
         items: itemsWithUrls
       }
     });
-    
+
   } catch (error: any) {
     logger.error('Browse files error:', error);
     return res.status(500).json({
@@ -81,18 +85,20 @@ export const browseFiles = async (req: AuthenticatedRequest, res: Response): Pro
 export const getFolderTree = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { prefix = '', maxDepth = 3 } = req.query;
-    
+    const bucket = getS3BucketForRole(req.user?.role);
+
     const tree = await getFolderStructure(
       prefix as string,
       parseInt(maxDepth as string),
-      req.user?.tenantId
+      req.user?.tenantId,
+      bucket
     );
-    
+
     return res.json({
       success: true,
       data: tree
     });
-    
+
   } catch (error: any) {
     logger.error('Get folder tree error:', error);
     return res.status(500).json({
@@ -119,36 +125,38 @@ export const searchFilesEndpoint = async (req: AuthenticatedRequest, res: Respon
       sizeMax,
       limit = 50
     } = req.query;
-    
+
     if (!q || q.toString().trim().length === 0) {
       return res.status(400).json({
         success: false,
         message: 'Search query is required'
       });
     }
-    
+
     const filters: SearchFilters = {};
-    
+
     if (folder) filters.folderPath = folder as string;
     if (contentType) filters.contentType = contentType as string;
     if (dateFrom) filters.dateFrom = new Date(dateFrom as string);
     if (dateTo) filters.dateTo = new Date(dateTo as string);
     if (sizeMin) filters.sizeMin = parseInt(sizeMin as string);
     if (sizeMax) filters.sizeMax = parseInt(sizeMax as string);
-    
+
+    const bucket = getS3BucketForRole(req.user?.role);
     const searchResult = await searchFiles(
       q as string,
       filters,
       parseInt(limit as string),
-      req.user?.tenantId
+      req.user?.tenantId,
+      bucket
     );
-    
+
     // Generate download URLs for files
     const resultsWithUrls = await Promise.all(
       searchResult.results.map(async (item) => {
         if (!item.isFolder) {
           try {
-            const downloadUrl = await getS3DownloadUrl(item.objectKey, 3600);
+            const downloadUrl = await getS3DownloadUrl(item.objectKey, 3600, undefined, bucket);
             return { ...item, downloadUrl };
           } catch (error) {
             logger.warn(`Failed to generate download URL for ${item.objectKey}:`, error);
@@ -158,7 +166,7 @@ export const searchFilesEndpoint = async (req: AuthenticatedRequest, res: Respon
         return item;
       })
     );
-    
+
     return res.json({
       success: true,
       data: {
@@ -168,7 +176,7 @@ export const searchFilesEndpoint = async (req: AuthenticatedRequest, res: Respon
         filters: searchResult.filters
       }
     });
-    
+
   } catch (error: any) {
     logger.error('Search files error:', error);
     return res.status(500).json({
@@ -186,36 +194,37 @@ export const searchFilesEndpoint = async (req: AuthenticatedRequest, res: Respon
 export const getFileMetadataEndpoint = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { objectKey } = req.params;
-    
+
     if (!objectKey) {
       return res.status(400).json({
         success: false,
         message: 'Object key is required'
       });
     }
-    
-    const metadata = await getFileMetadata(objectKey, req.user?.tenantId);
-    
+
+    const bucket = getS3BucketForRole(req.user?.role);
+    const metadata = await getFileMetadata(objectKey, req.user?.tenantId, bucket);
+
     if (!metadata) {
       return res.status(404).json({
         success: false,
         message: 'File not found'
       });
     }
-    
+
     // Generate download URL
     try {
-      const downloadUrl = await getS3DownloadUrl(objectKey, 3600);
+      const downloadUrl = await getS3DownloadUrl(objectKey, 3600, undefined, bucket);
       metadata.downloadUrl = downloadUrl;
     } catch (error) {
       logger.warn(`Failed to generate download URL for ${objectKey}:`, error);
     }
-    
+
     return res.json({
       success: true,
       data: metadata
     });
-    
+
   } catch (error: any) {
     logger.error('Get file metadata error:', error);
     return res.status(500).json({
@@ -233,16 +242,17 @@ export const getFileMetadataEndpoint = async (req: AuthenticatedRequest, res: Re
 export const moveFileEndpoint = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { oldKey, newKey } = req.body;
-    
+
     if (!oldKey || !newKey) {
       return res.status(400).json({
         success: false,
         message: 'Both oldKey and newKey are required'
       });
     }
-    
-    const success = await moveFile(oldKey, newKey, req.user?.tenantId);
-    
+
+    const bucket = getS3BucketForRole(req.user?.role);
+    const success = await moveFile(oldKey, newKey, req.user?.tenantId, bucket);
+
     if (!success) {
       return res.status(500).json({
         success: false,
@@ -255,11 +265,11 @@ export const moveFileEndpoint = async (req: AuthenticatedRequest, res: Response)
     const newFolderPath = pathParts.length > 1 ? `${pathParts.slice(0, -1).join('/')}/` : null;
     const parentPath = newFolderPath
       ? (() => {
-          const trimmed = newFolderPath.endsWith('/') ? newFolderPath.slice(0, -1) : newFolderPath;
-          const segments = trimmed.split('/').filter(Boolean);
-          if (segments.length <= 1) return null;
-          return `${segments.slice(0, -1).join('/')}/`;
-        })()
+        const trimmed = newFolderPath.endsWith('/') ? newFolderPath.slice(0, -1) : newFolderPath;
+        const segments = trimmed.split('/').filter(Boolean);
+        if (segments.length <= 1) return null;
+        return `${segments.slice(0, -1).join('/')}/`;
+      })()
       : null;
 
     try {
@@ -289,13 +299,13 @@ export const moveFileEndpoint = async (req: AuthenticatedRequest, res: Response)
     } catch (metaError) {
       logger.error('Failed to update metadata after move:', metaError);
     }
-    
+
     return res.json({
       success: true,
       message: 'File moved successfully',
       data: { oldKey, newKey }
     });
-    
+
   } catch (error: any) {
     logger.error('Move file error:', error);
     return res.status(500).json({
@@ -313,28 +323,29 @@ export const moveFileEndpoint = async (req: AuthenticatedRequest, res: Response)
 export const deleteFileEndpoint = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { objectKey } = req.params;
-    
+
     if (!objectKey) {
       return res.status(400).json({
         success: false,
         message: 'Object key is required'
       });
     }
-    
-    const success = await deleteFile(objectKey, req.user?.tenantId);
-    
+
+    const bucket = getS3BucketForRole(req.user?.role);
+    const success = await deleteFile(objectKey, req.user?.tenantId, bucket);
+
     if (!success) {
       return res.status(500).json({
         success: false,
         message: 'Failed to delete file'
       });
     }
-    
+
     return res.json({
       success: true,
       message: 'File deleted successfully'
     });
-    
+
   } catch (error: any) {
     logger.error('Delete file error:', error);
     return res.status(500).json({
@@ -351,13 +362,14 @@ export const deleteFileEndpoint = async (req: AuthenticatedRequest, res: Respons
  */
 export const getStorageStatsEndpoint = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    const stats = await getStorageStats(req.user?.tenantId);
-    
+    const bucket = getS3BucketForRole(req.user?.role);
+    const stats = await getStorageStats(req.user?.tenantId, bucket);
+
     return res.json({
       success: true,
       data: stats
     });
-    
+
   } catch (error: any) {
     logger.error('Get storage stats error:', error);
     return res.status(500).json({
@@ -375,16 +387,17 @@ export const getStorageStatsEndpoint = async (req: AuthenticatedRequest, res: Re
 export const generateDownloadUrl = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { objectKey, expiresIn = 3600, fileName } = req.body;
-    
+
     if (!objectKey) {
       return res.status(400).json({
         success: false,
         message: 'Object key is required'
       });
     }
-    
-    const downloadUrl = await getS3DownloadUrl(objectKey, parseInt(expiresIn), fileName);
-    
+
+    const bucket = getS3BucketForRole(req.user?.role);
+    const downloadUrl = await getS3DownloadUrl(objectKey, parseInt(expiresIn), fileName, bucket);
+
     return res.json({
       success: true,
       data: {
@@ -393,7 +406,7 @@ export const generateDownloadUrl = async (req: AuthenticatedRequest, res: Respon
         expiresIn: parseInt(expiresIn)
       }
     });
-    
+
   } catch (error: any) {
     logger.error('Generate download URL error:', error);
     return res.status(500).json({
@@ -411,12 +424,12 @@ export const generateDownloadUrl = async (req: AuthenticatedRequest, res: Respon
 export const getCacheStatsEndpoint = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const stats = getCacheStats();
-    
+
     return res.json({
       success: true,
       data: stats
     });
-    
+
   } catch (error: any) {
     logger.error('Get cache stats error:', error);
     return res.status(500).json({
@@ -434,12 +447,12 @@ export const getCacheStatsEndpoint = async (req: AuthenticatedRequest, res: Resp
 export const clearCacheEndpoint = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     clearCache();
-    
+
     return res.json({
       success: true,
       message: 'All caches cleared successfully'
     });
-    
+
   } catch (error: any) {
     logger.error('Clear cache error:', error);
     return res.status(500).json({
@@ -457,21 +470,21 @@ export const clearCacheEndpoint = async (req: AuthenticatedRequest, res: Respons
 export const clearCachePrefix = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { prefix } = req.body;
-    
+
     if (!prefix) {
       return res.status(400).json({
         success: false,
         message: 'Prefix is required'
       });
     }
-    
+
     clearCacheForPrefix(prefix);
-    
+
     return res.json({
       success: true,
       message: `Cache cleared for prefix: ${prefix}`
     });
-    
+
   } catch (error: any) {
     logger.error('Clear cache prefix error:', error);
     return res.status(500).json({

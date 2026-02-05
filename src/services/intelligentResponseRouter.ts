@@ -13,7 +13,7 @@ import aiService from './aiService';
 import { getDefaultModel } from '../utils/modelUtils';
 
 export interface RoutingDecision {
-  workflow: 'TEMPORAL' | 'STRUCTURED_EXTRACTION' | 'MASTER_SLAVE' | 'DIRECT';
+  workflow: 'TEMPORAL' | 'STRUCTURED_EXTRACTION' | 'MASTER_SLAVE' | 'RECURSIVE_LLM' | 'REPL_RLM' | 'DIRECT';
   confidence: number;
   reasoning: string;
   metadata?: {
@@ -21,6 +21,7 @@ export interface RoutingDecision {
     needsStructuredFields?: string[];
     complexityScore?: number;
     forcedBySize?: boolean;
+    queryType?: string;
   };
 }
 
@@ -51,7 +52,17 @@ export async function routeToResponseWorkflow(
     };
   }
 
-  logger.info('🧠 Intelligent routing: Analyzing query semantics for workflow selection', {
+  // ✅ DISABLE MASTER_SLAVE if environment variable is set (for RLM testing)
+  const DISABLE_MASTER_SLAVE = process.env.DISABLE_MASTER_SLAVE === 'true';
+  if (DISABLE_MASTER_SLAVE) {
+    logger.info('🔄 DISABLE_MASTER_SLAVE=true: Master-Slave disabled, routing to RLM', {
+      query: userQuery.substring(0, 100),
+      chunkCount: ragContext.chunks.length,
+      documentCount: ragContext.documents.length
+    });
+  }
+
+  logger.info('🧠 Routing to tool-calling RLM workflow', {
     query: userQuery.substring(0, 100),
     chunkCount: ragContext.chunks.length,
     documentCount: ragContext.documents.length,
@@ -70,39 +81,44 @@ export async function routeToResponseWorkflow(
     };
   }
 
-  // ✅ HARD OVERRIDE: Force MASTER_SLAVE for large contexts that exceed DIRECT workflow limits
-  // DIRECT workflow cannot handle contexts >500 chunks or >500k tokens due to Gemini token limits
-  // Reduced from 800/700k to 500/500k for safety: token estimation can be 98% inaccurate (actual = 1.98x estimated)
-  // This prevents "token count exceeds maximum" errors by routing to MASTER_SLAVE which distributes chunks
+  // ✅ HARD OVERRIDE: Force distributed processing for large contexts that exceed DIRECT workflow limits
+  // DIRECT workflow cannot handle contexts >500 chunks or >500k tokens due to token limits
+  // Route to RLM (if enabled) or MASTER_SLAVE (if RLM disabled)
   const chunkCount = ragContext.chunks.length;
   const estimatedTokens = ragContext.metadata?.estimatedTokens || 0;
   const MAX_CHUNKS_FOR_DIRECT = 500;  // Safer limit: 500 chunks ≈ 360k tokens estimated, ~710k actual (safe for 1M limit)
   const MAX_TOKENS_FOR_DIRECT = 500000; // Safer limit: 500k tokens estimated, ~990k actual (leaves ~50k buffer for overhead)
-  
+
   const exceedsChunkLimit = chunkCount > MAX_CHUNKS_FOR_DIRECT;
   const exceedsTokenLimit = estimatedTokens > MAX_TOKENS_FOR_DIRECT;
-  
+
   if (exceedsChunkLimit || exceedsTokenLimit) {
     const reason = exceedsChunkLimit && exceedsTokenLimit
       ? `Context too large for DIRECT workflow: ${chunkCount} chunks (limit: ${MAX_CHUNKS_FOR_DIRECT}) and ${estimatedTokens} tokens (limit: ${MAX_TOKENS_FOR_DIRECT})`
       : exceedsChunkLimit
-      ? `Context too large for DIRECT workflow: ${chunkCount} chunks exceeds limit of ${MAX_CHUNKS_FOR_DIRECT}`
-      : `Context too large for DIRECT workflow: ${estimatedTokens} tokens exceeds limit of ${MAX_TOKENS_FOR_DIRECT}`;
-    
-    logger.info('🎯 HARD OVERRIDE: Large context detected - forcing MASTER_SLAVE to prevent token limit errors', {
+        ? `Context too large for DIRECT workflow: ${chunkCount} chunks exceeds limit of ${MAX_CHUNKS_FOR_DIRECT}`
+        : `Context too large for DIRECT workflow: ${estimatedTokens} tokens exceeds limit of ${MAX_TOKENS_FOR_DIRECT}`;
+
+    // Route to RLM if Master-Slave is disabled, otherwise use Master-Slave
+    const targetWorkflow = DISABLE_MASTER_SLAVE ? 'RECURSIVE_LLM' : 'MASTER_SLAVE';
+
+    logger.info(`🎯 HARD OVERRIDE: Large context detected - forcing ${targetWorkflow} to prevent token limit errors`, {
       chunkCount,
       estimatedTokens,
       maxChunksForDirect: MAX_CHUNKS_FOR_DIRECT,
       maxTokensForDirect: MAX_TOKENS_FOR_DIRECT,
       exceedsChunkLimit,
       exceedsTokenLimit,
+      masterSlaveDisabled: DISABLE_MASTER_SLAVE,
       reason
     });
-    
+
     return {
-      workflow: 'MASTER_SLAVE',
+      workflow: targetWorkflow,
       confidence: 0.95,
-      reasoning: `${reason}. MASTER_SLAVE workflow distributes chunks across multiple slave agents to stay within token limits.`,
+      reasoning: DISABLE_MASTER_SLAVE
+        ? `${reason}. RECURSIVE_LLM workflow uses recursive decomposition to handle unlimited context size (Master-Slave disabled).`
+        : `${reason}. MASTER_SLAVE workflow distributes chunks across multiple slave agents to stay within token limits.`,
       metadata: {
         complexityScore: 0.85,
         forcedBySize: true
@@ -116,8 +132,9 @@ export async function routeToResponseWorkflow(
     // Still use LLM to decide, but inform it of the large context
   }
 
-  // HARD OVERRIDE: Force MASTER_SLAVE for complex structured queries (even on medium contexts)
+  // HARD OVERRIDE: Force distributed processing for complex structured queries (even on medium contexts)
   // This ensures comprehensive aggregation for queries asking for "all/every" with multiple fields
+  // Route to RLM (if enabled) or MASTER_SLAVE (if RLM disabled)
   const queryLower = userQuery.toLowerCase();
   // chunkCount already defined above in large context check
   const hasAllEvery = /\b(all|every|each)\b/.test(queryLower);
@@ -128,14 +145,15 @@ export async function routeToResponseWorkflow(
   const requiresCrossReference = /\b(invoice|purchase order|packing list|shipping)\b/i.test(userQuery) &&
     /\b(associated|related|reference|linked)\b/i.test(userQuery);
   const isExhaustive = (querySpec as any).requiresExhaustive === true || (querySpec as any).requiresExhaustiveRetrieval === true;
-  
+
   const isComplexStructuredQuery = (
-    hasAllEvery && 
+    hasAllEvery &&
     (hasMultipleFields || requiresCrossReference) &&
     (chunkCount >= 10 || isExhaustive)
   );
 
-  if (isComplexStructuredQuery) {
+  if (isComplexStructuredQuery && !DISABLE_MASTER_SLAVE) {
+    // Only route to Master-Slave if not disabled
     logger.info('🎯 HARD OVERRIDE: Complex structured query with large context detected - forcing MASTER_SLAVE', {
       hasAllEvery,
       hasMultipleFields,
@@ -152,8 +170,47 @@ export async function routeToResponseWorkflow(
         needsStructuredFields: ['part_number', 'quantity', 'manufacturer', 'amount']
       }
     };
+  } else if (isComplexStructuredQuery && DISABLE_MASTER_SLAVE) {
+    // Route to RLM if Master-Slave is disabled
+    logger.info('🔄 HARD OVERRIDE: Complex structured query detected - routing to RLM (Master-Slave disabled)', {
+      hasAllEvery,
+      hasMultipleFields,
+      requiresCrossReference,
+      chunkCount,
+      isExhaustive
+    });
+    return {
+      workflow: 'RECURSIVE_LLM',
+      confidence: 0.95,
+      reasoning: `Query asks for comprehensive extraction ("all/every") with multiple fields (${hasMultipleFields ? 'multiple fields detected' : ''}${requiresCrossReference ? ', cross-referencing required' : ''}) and context size ${chunkCount} (exhaustive=${isExhaustive}). RECURSIVE_LLM will handle this with recursive decomposition (Master-Slave disabled).`,
+      metadata: {
+        complexityScore: 0.9,
+        needsStructuredFields: ['part_number', 'quantity', 'manufacturer', 'amount']
+      }
+    };
   }
 
+  // Default to RECURSIVE_LLM (tool-calling) for all other queries
+  // This workflow uses LLM function calling with structured tools for precise extraction
+  logger.info('🔧 Defaulting to RECURSIVE_LLM (tool-calling) workflow', {
+    chunkCount: ragContext.chunks.length,
+    documentCount: ragContext.documents.length,
+    taskType: querySpec.taskType
+  });
+
+  return {
+    workflow: 'RECURSIVE_LLM',
+    confidence: 0.9,
+    reasoning: 'Using tool-calling RLM workflow for reliable structured extraction with precise prompts',
+    metadata: {
+      complexityScore: 0.7,
+      queryType: querySpec.taskType || 'extraction'
+    }
+  };
+}
+
+
+/* Keeping LLM-based routing logic below for reference, but not using it by default
   try {
     // Build routing prompt with comprehensive context
     const prompt = buildRoutingPrompt(userQuery, ragContext, querySpec);
@@ -162,7 +219,7 @@ export async function routeToResponseWorkflow(
     let response;
     let lastError: Error | null = null;
     const maxRetries = 3;
-    
+
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       try {
         response = await aiService.chat([
@@ -229,7 +286,7 @@ export async function routeToResponseWorkflow(
     return routingDecision;
   } catch (error) {
     logger.error('❌ Intelligent routing failed, using conservative fallback:', error);
-    
+
     // Graceful fallback: Use DIRECT workflow with low confidence
     // This handles: LLM failures, network issues, parsing errors, etc.
     return {
@@ -300,7 +357,16 @@ Use when the query requires:
 - Works across languages - detect intent semantically, not by keywords
 - **For complex structured queries (large context, "all/every", multiple fields, cross-referencing) → Use MASTER_SLAVE instead**
 
-### 3. MASTER_SLAVE
+### 3. RECURSIVE_LLM
+Use when:
+- Context is VERY large (${chunkCount >= 200 ? 'YES - ' + chunkCount + ' chunks' : 'NO - ' + chunkCount + ' chunks'}) - scales to 10M+ tokens
+- Query requires comprehensive analysis across massive document sets
+- Traditional MASTER_SLAVE times out or hits API limits
+- Need cost-effective processing of large contexts (50% cheaper than MASTER_SLAVE)
+- Query benefits from recursive task decomposition
+- **CRITICAL**: For contexts >200 chunks OR when MASTER_SLAVE previously failed → Use RECURSIVE_LLM
+
+### 4. MASTER_SLAVE
 Use when:
 - Context is large (${chunkCount >= 50 ? 'YES - ' + chunkCount + ' chunks' : 'NO - ' + chunkCount + ' chunks'}) AND query requires comprehensive extraction
 - Query asks for "all" or "every" with multiple fields (part numbers, quantities, manufacturers, amounts)
@@ -310,11 +376,11 @@ Use when:
 - Query requires exhaustive exploration and comprehensive aggregation
 - **CRITICAL**: For structured queries with large context that need comprehensive extraction → Use MASTER_SLAVE (better aggregation than STRUCTURED_EXTRACTION)
 
-### 4. DIRECT
+### 5. DIRECT
 Use when:
 - Query is straightforward and can be answered directly from context
 - Context is manageable (${chunkCount < 50 ? 'YES' : 'NO'})
-- No special processing needed (not temporal, not structured extraction, not complex enough for master-slave)
+- No special processing needed (not temporal, not structured extraction, not complex enough for master-slave or RLM)
 
 ## Decision Criteria (FOLLOW IN ORDER):
 
@@ -323,7 +389,12 @@ Use when:
    - NO → Continue
    - **IMPORTANT**: "Purchase order" is NOT temporal - it's a document type
 
-2. **Complexity & Context Size** (CHECK THIS BEFORE STRUCTURED_EXTRACTION):
+2. **Very Large Context Check** (CHECK THIS FIRST):
+   - Is context VERY large (${chunkCount >= 200 ? 'YES - ' + chunkCount + ' chunks' : 'NO - ' + chunkCount + ' chunks'})?
+   - **IF context >= 200 chunks → RECURSIVE_LLM** (better scalability, cost, and no timeouts)
+   - NO → Continue to step 3
+
+3. **Complexity & Context Size**:
    - Does the query ask for "all", "every", or "each"?
    - AND does it require multiple fields (part numbers, quantities, manufacturers, amounts, prices)?
    - AND does it require cross-referencing (invoices + packing lists, documents + related records)?
@@ -331,9 +402,9 @@ Use when:
    - **IF ALL ABOVE ARE TRUE → MASTER_SLAVE** (DO NOT use STRUCTURED_EXTRACTION - MASTER_SLAVE is better for comprehensive aggregation)
    - **IF context >= 50 chunks AND query asks for comprehensive extraction → MASTER_SLAVE**
    - **IF query requires cross-referencing across documents → MASTER_SLAVE**
-   - NO → Continue to step 3
+   - NO → Continue to step 4
 
-3. **Structured Data Extraction** (ONLY if step 2 did NOT trigger MASTER_SLAVE):
+4. **Structured Data Extraction** (ONLY if step 3 did NOT trigger MASTER_SLAVE):
    - Does the query ask for specific fields (numbers, dates, amounts) to be extracted and listed?
    - **ONLY use STRUCTURED_EXTRACTION if:**
      * Context is small (< 50 chunks)
@@ -343,7 +414,7 @@ Use when:
    - YES (and simple) → STRUCTURED_EXTRACTION
    - NO → Continue
 
-4. **Default**: Use DIRECT for straightforward queries
+5. **Default**: Use DIRECT for straightforward queries
 
 ## EXAMPLES:
 
@@ -373,7 +444,7 @@ Use when:
 Analyze the query semantically (not by keywords) and return a JSON response:
 
 {
-  "workflow": "TEMPORAL" | "STRUCTURED_EXTRACTION" | "MASTER_SLAVE" | "DIRECT",
+  "workflow": "TEMPORAL" | "STRUCTURED_EXTRACTION" | "MASTER_SLAVE" | "RECURSIVE_LLM" | "DIRECT",
   "confidence": 0.0-1.0,
   "reasoning": "Clear explanation of why this workflow was chosen",
   "metadata": {
@@ -412,17 +483,24 @@ function parseRoutingResponse(
     const parsed = JSON.parse(jsonMatch[0]);
 
     // Validate workflow
-    const validWorkflows = ['TEMPORAL', 'STRUCTURED_EXTRACTION', 'MASTER_SLAVE', 'DIRECT'];
-    const workflow = validWorkflows.includes(parsed.workflow) 
-      ? parsed.workflow 
+    const validWorkflows = ['TEMPORAL', 'STRUCTURED_EXTRACTION', 'MASTER_SLAVE', 'RECURSIVE_LLM', 'DIRECT'];
+    let workflow = validWorkflows.includes(parsed.workflow)
+      ? parsed.workflow
       : 'DIRECT'; // Fallback to DIRECT if invalid
+
+    // ✅ Override MASTER_SLAVE to RECURSIVE_LLM if Master-Slave is disabled
+    const DISABLE_MASTER_SLAVE = process.env.DISABLE_MASTER_SLAVE === 'true';
+    if (workflow === 'MASTER_SLAVE' && DISABLE_MASTER_SLAVE) {
+      logger.info('🔄 Overriding LLM routing decision: MASTER_SLAVE → RECURSIVE_LLM (Master-Slave disabled)');
+      workflow = 'RECURSIVE_LLM';
+    }
 
     // Validate confidence
     const confidence = Math.max(0, Math.min(1, parsed.confidence ?? 0.5));
 
     // Build metadata
     const metadata: RoutingDecision['metadata'] = {};
-    
+
     if (parsed.metadata?.temporalQuery) {
       metadata.temporalQuery = {
         type: parsed.metadata.temporalQuery.type || 'unknown',
@@ -450,7 +528,7 @@ function parseRoutingResponse(
   } catch (error) {
     logger.error('Failed to parse routing response:', error);
     logger.error('Response text:', responseText);
-    
+
     // Fallback decision
     return {
       workflow: 'DIRECT',
@@ -472,7 +550,7 @@ function validateRoutingDecision(
   const issues: string[] = [];
 
   // Validate workflow type
-  const validWorkflows = ['TEMPORAL', 'STRUCTURED_EXTRACTION', 'MASTER_SLAVE', 'DIRECT'];
+  const validWorkflows = ['TEMPORAL', 'STRUCTURED_EXTRACTION', 'MASTER_SLAVE', 'RECURSIVE_LLM', 'REPL_RLM', 'DIRECT'];
   if (!validWorkflows.includes(decision.workflow)) {
     issues.push(`Invalid workflow: ${decision.workflow}`);
   }
@@ -519,7 +597,7 @@ export async function routeToResponseWorkflowCached(
 ): Promise<RoutingDecision> {
   // Create cache key based on query and context characteristics
   const cacheKey = `${userQuery.trim().toLowerCase()}_${querySpec.intent}_${querySpec.taskType}_${ragContext.chunks.length}`;
-  
+
   const cached = routingCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
     logger.info('✅ Using cached routing decision');
@@ -528,7 +606,7 @@ export async function routeToResponseWorkflowCached(
 
   // Get fresh routing decision
   const decision = await routeToResponseWorkflow(userQuery, ragContext, querySpec);
-  
+
   // Cache it
   routingCache.set(cacheKey, {
     decision,
@@ -547,3 +625,102 @@ export async function routeToResponseWorkflowCached(
   return decision;
 }
 
+/**
+ * Detect if a query would benefit from REPL-based RLM execution
+ * REPL is better for: calculations, filtering with conditions, pattern matching, cross-referencing
+ */
+function detectReplNeed(
+  userQuery: string,
+  ragContext: CleanRAGContext,
+  querySpec: QuerySpec
+): {
+  shouldUseRepl: boolean;
+  reason: string;
+  confidence: number;
+  queryType?: string;
+} {
+  const queryLower = userQuery.toLowerCase();
+
+  // 1. Calculation queries (REPL is much better for math)
+  const hasCalculation = /\b(calculate|total|sum|average|mean|count|add up|multiply|divide)\b/.test(queryLower);
+  const hasMathOperators = /[+\-*/]|greater than|less than|more than|>=|<=|>|</.test(userQuery);
+
+  if (hasCalculation || hasMathOperators) {
+    return {
+      shouldUseRepl: true,
+      reason: 'Query requires calculations or mathematical operations. REPL can use Python for accurate math instead of relying on LLM arithmetic.',
+      confidence: 0.9,
+      queryType: 'calculation'
+    };
+  }
+
+  // 2. Conditional filtering (where X > Y, if X then Y)
+  const hasConditionalFilter = /\b(where|if|when)\b.*\b(greater|less|more|fewer|above|below|exceeds|than)\b/.test(queryLower);
+  const hasComparisonOperator = />=|<=|>|<|!=|==/.test(userQuery);
+
+  if (hasConditionalFilter || hasComparisonOperator) {
+    return {
+      shouldUseRepl: true,
+      reason: 'Query requires conditional filtering (e.g., "where amount > 1000"). REPL can filter programmatically before calling sub-LLMs, saving tokens and improving accuracy.',
+      confidence: 0.85,
+      queryType: 'conditional_filter'
+    };
+  }
+
+  // 3. Pattern matching / Regex queries
+  const hasPatternMatching = /\b(pattern|format|regex|match|starts with|ends with|contains)\b/.test(queryLower);
+  const hasFormatSpecification = /\b(INV-\d+|PO-\d+|\d{4}-\d{2}-\d{2})\b/.test(userQuery);
+
+  if (hasPatternMatching || hasFormatSpecification) {
+    return {
+      shouldUseRepl: true,
+      reason: 'Query involves pattern matching or format validation. REPL can use regex for precise matching instead of relying on LLM pattern recognition.',
+      confidence: 0.8,
+      queryType: 'pattern_matching'
+    };
+  }
+
+  // 4. Cross-referencing with complex logic
+  const hasCrossReference = /\b(match|compare|cross-reference|link|associate|correlate)\b/.test(queryLower);
+  const hasMultipleDocTypes = (queryLower.match(/\b(invoice|purchase order|packing list|shipping|receipt)\b/g) || []).length >= 2;
+
+  if (hasCrossReference && hasMultipleDocTypes) {
+    return {
+      shouldUseRepl: true,
+      reason: 'Query requires cross-referencing between multiple document types. REPL can build data structures (dicts, sets) for efficient matching.',
+      confidence: 0.85,
+      queryType: 'cross_reference'
+    };
+  }
+
+  // 5. Deduplication / Uniqueness
+  const needsDeduplication = /\b(unique|distinct|deduplicate|no duplicates|without duplicates)\b/.test(queryLower);
+
+  if (needsDeduplication) {
+    return {
+      shouldUseRepl: true,
+      reason: 'Query requires deduplication. REPL can use Python sets for accurate deduplication instead of relying on LLM.',
+      confidence: 0.9,
+      queryType: 'deduplication'
+    };
+  }
+
+  // 6. Aggregation by category/group
+  const hasAggregation = /\b(group by|by manufacturer|by category|by type|per document|for each)\b/.test(queryLower);
+
+  if (hasAggregation && ragContext.chunks.length > 50) {
+    return {
+      shouldUseRepl: true,
+      reason: 'Query requires grouping/aggregation across large context. REPL can use Python data structures for efficient grouping.',
+      confidence: 0.8,
+      queryType: 'aggregation'
+    };
+  }
+
+  // Default: Use Tool-Use RLM for simple queries
+  return {
+    shouldUseRepl: false,
+    reason: 'Query is suitable for Tool-Use RLM',
+    confidence: 0.7
+  };
+}

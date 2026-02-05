@@ -25,6 +25,7 @@ export interface IngestMessageBody {
   contentType?: string;
   tenantId?: string;
   createdByUserId?: string | null;
+  userRole?: string; // User role for bucket/index selection (admin, client, lawyer)
   // For large file processing
   requiresOCR?: boolean;
   pagesPerChunk?: number;
@@ -50,7 +51,7 @@ export const enqueueIngest = async (msg: IngestMessageBody): Promise<void> => {
     logger.warn('⚠️ SQS queue URL not configured. Set SQS_QUEUE_URL to enable ingestion worker.');
     return;
   }
-  
+
   logger.info('📤 Enqueuing SQS message:', {
     type: msg.type,
     bucket: msg.bucket,
@@ -60,13 +61,13 @@ export const enqueueIngest = async (msg: IngestMessageBody): Promise<void> => {
     tenantId: msg.tenantId,
     createdByUserId: msg.createdByUserId
   });
-  
+
   const command = new SendMessageCommand({
     QueueUrl: SQS_QUEUE_URL,
     MessageBody: JSON.stringify(msg),
     // Standard queue - no FIFO parameters needed
   });
-  
+
   try {
     const result = await sqsClient.send(command);
     logger.info('✅ SQS message enqueued successfully:', {
@@ -84,20 +85,20 @@ export const receiveIngest = async (max = 5, waitSeconds = 10) => {
     logger.warn('⚠️ SQS queue URL not configured. Cannot receive messages.');
     return [];
   }
-  
+
   logger.info(`🔍 Polling SQS queue (max: ${max}, wait: ${waitSeconds}s)...`);
-  
+
   const command = new ReceiveMessageCommand({
     QueueUrl: SQS_QUEUE_URL,
     MaxNumberOfMessages: max,
     WaitTimeSeconds: waitSeconds,
     VisibilityTimeout: 60,
   });
-  
+
   try {
     const res = await sqsClient.send(command);
     const messageCount = res.Messages?.length || 0;
-    
+
     if (messageCount > 0) {
       logger.info(`📨 Received ${messageCount} message(s) from SQS queue`);
       res.Messages?.forEach((msg, index) => {
@@ -110,7 +111,7 @@ export const receiveIngest = async (max = 5, waitSeconds = 10) => {
     } else {
       logger.info('📭 No messages received from SQS queue');
     }
-    
+
     return res.Messages || [];
   } catch (error) {
     logger.error('❌ Failed to receive messages from SQS:', error);
@@ -123,15 +124,15 @@ export const deleteMessage = async (receiptHandle: string) => {
     logger.warn('⚠️ SQS queue URL not configured. Cannot delete message.');
     return;
   }
-  
+
   logger.info('🗑️ Deleting SQS message:', {
     receiptHandle: receiptHandle.substring(0, 20) + '...'
   });
-  
+
   try {
-    const command = new DeleteMessageCommand({ 
-      QueueUrl: SQS_QUEUE_URL, 
-      ReceiptHandle: receiptHandle 
+    const command = new DeleteMessageCommand({
+      QueueUrl: SQS_QUEUE_URL,
+      ReceiptHandle: receiptHandle
     });
     await sqsClient.send(command);
     logger.info('✅ SQS message deleted successfully');
@@ -149,22 +150,22 @@ export const getQueueMessageCount = async (): Promise<number> => {
     logger.warn('⚠️ SQS queue URL not configured. Cannot get queue attributes.');
     return 0;
   }
-  
+
   try {
     const command = new GetQueueAttributesCommand({
       QueueUrl: SQS_QUEUE_URL,
       AttributeNames: ['ApproximateNumberOfMessages', 'ApproximateNumberOfMessagesNotVisible']
     });
-    
+
     const response = await sqsClient.send(command);
     const visible = parseInt(response.Attributes?.ApproximateNumberOfMessages || '0', 10);
     const inFlight = parseInt(response.Attributes?.ApproximateNumberOfMessagesNotVisible || '0', 10);
-    
+
     // Total pending = visible messages + messages being processed
     const totalPending = visible + inFlight;
-    
+
     logger.info(`📊 SQS Queue Status: ${visible} visible, ${inFlight} in-flight, ${totalPending} total pending`);
-    
+
     return totalPending;
   } catch (error) {
     logger.error('❌ Failed to get queue message count:', error);

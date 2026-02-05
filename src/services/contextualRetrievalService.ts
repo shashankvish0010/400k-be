@@ -33,16 +33,16 @@ export async function contextualRetrieve(
   options: ContextualRetrievalOptions
 ): Promise<RetrievalResult> {
   const startTime = Date.now();
-  
+
   // ✅ CRITICAL: Prioritize query_text from querySpec (original English query) over options.query (may be translated)
   // This ensures we always use the original user query for search, not translated versions
   const effectiveQuery = options.querySpec?.query_text || options.query;
-  
+
   // ✅ Safety check: Warn if using translated query instead of original
   if (!options.querySpec?.query_text && options.query) {
     logger.warn('⚠️ querySpec.query_text is missing, using options.query (may be translated)');
   }
-  
+
   logger.info('🔄 Starting contextual retrieval:', {
     providedQuery: options.query.substring(0, 100) + (options.query.length > 100 ? '...' : ''),
     querySpecQueryText: options.querySpec?.query_text?.substring(0, 100) || 'MISSING',
@@ -67,30 +67,30 @@ export async function contextualRetrieve(
       : (characteristics?.maxRetrievalSize || options.maxResults || 100);  // Default 100 for normal queries
     const deterministicSort = characteristics?.deterministicSort === true;
     const disableExpansion = characteristics?.disableQueryExpansion === true;
-    
+
     // Check if this is an exact match query - if so, use simple hybrid search instead
     // ✅ Use effectiveQuery (prioritizes original query_text) for exact match detection
     const isExactMatch = isExactMatchQuery(effectiveQuery, options.querySpec) || hasExactMatchPattern(effectiveQuery) || disableExpansion;
-    
+
     if (isExactMatch) {
       logger.info('🎯 Detected exact match query or expansion disabled, using simple hybrid/exhaustive search instead of contextual retrieval');
-      
+
       // ✅ Use effectiveQuery (prioritizes original query_text) for search
       const searchQuery = effectiveQuery;
-      
+
       logger.info('🔍 Using query for exact match search:', {
         providedQuery: options.query.substring(0, 100),
         querySpecQueryText: options.querySpec?.query_text?.substring(0, 100) || 'MISSING',
         finalSearchQuery: searchQuery.substring(0, 100),
         usingOriginal: searchQuery === options.querySpec?.query_text
       });
-      
+
       const service = await getAIService();
       const embeddingMaxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
       const embeddingInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
       const searchMaxRetries = parseInt(process.env.OPENSEARCH_MAX_RETRIES || '2', 10);
       const searchInitialDelay = parseInt(process.env.OPENSEARCH_RETRY_INITIAL_DELAY || '2000', 10);
-      
+
       const embedding = await callWithRetry<EmbeddingResult | EmbeddingResult[]>(
         () => service.embed(searchQuery),
         'embedding generation (exact match)',
@@ -102,17 +102,18 @@ export async function contextualRetrieve(
         }
       );
       const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
-      
+
       // Use exhaustive search if required, otherwise hybrid
       const searchFunction = requiresExhaustive ? searchChunksExhaustive : searchChunksHybrid;
-      
+
       let results = await callWithRetry(
         () => searchFunction(queryVector, searchQuery, {
           size: maxRetrievalSize,
           tenantId: options.tenantId,
           docId: options.docId,
           minScore: options.minScore || 0.6,
-          querySpec: options.querySpec
+          querySpec: options.querySpec,
+          chunksIndex: options.chunksIndex
         }),
         requiresExhaustive ? 'exhaustive search (exact match)' : 'hybrid search (exact match)',
         {
@@ -122,14 +123,14 @@ export async function contextualRetrieve(
           backoffFactor: 2
         }
       );
-      
+
       logger.info('📊 Exact match search results:', {
         resultsCount: results.length,
         searchQuery: searchQuery.substring(0, 100),
         sampleChunkIds: results.slice(0, 3).map(r => r.chunk_id).filter(Boolean),
         hasResults: results.length > 0
       });
-      
+
       // ✅ CRITICAL: Log warning if no results found
       if (results.length === 0) {
         logger.warn('⚠️ Exact match search returned 0 chunks!', {
@@ -150,7 +151,7 @@ export async function contextualRetrieve(
           }
         });
       }
-      
+
       // Apply deterministic sorting if needed
       if (deterministicSort) {
         results = results.sort((a, b) => {
@@ -164,16 +165,16 @@ export async function contextualRetrieve(
           return aId.localeCompare(bId);
         });
       }
-      
+
       const documents = buildDocumentSummary(results);
       const searchTime = Date.now() - startTime;
-      
+
       logger.info('✅ Simple search complete (exact match):', {
         results: results.length,
         exhaustive: requiresExhaustive,
         searchTime
       });
-      
+
       return {
         chunks: results,
         documents,
@@ -188,7 +189,7 @@ export async function contextualRetrieve(
         }
       };
     }
-    
+
     // ✅ Generate contextual embedding and BM25 query using effectiveQuery (original English query)
     const [contextualEmbedding, contextualBM25Query] = await Promise.all([
       generateContextualEmbedding(effectiveQuery, options.querySpec, options.taskPlan),
@@ -198,27 +199,29 @@ export async function contextualRetrieve(
     // Perform both searches in parallel (with retry logic)
     const searchMaxRetries = parseInt(process.env.OPENSEARCH_MAX_RETRIES || '2', 10);
     const searchInitialDelay = parseInt(process.env.OPENSEARCH_RETRY_INITIAL_DELAY || '2000', 10);
-    
+
     // Use exhaustive search if required
     const useExhaustive = requiresExhaustive;
-    
+
     const [vectorResults, bm25Results] = await Promise.all([
       callWithRetry(
-        () =>         useExhaustive
+        () => useExhaustive
           ? searchChunksExhaustive(contextualEmbedding, effectiveQuery, {
-              size: maxRetrievalSize,
-              tenantId: options.tenantId,
-              docId: options.docId,
-              minScore: options.minScore,
-              querySpec: options.querySpec
-            })
+            size: maxRetrievalSize,
+            tenantId: options.tenantId,
+            docId: options.docId,
+            minScore: options.minScore,
+            querySpec: options.querySpec,
+            chunksIndex: options.chunksIndex
+          })
           : searchChunksByVector(contextualEmbedding, {
-              size: maxRetrievalSize,
-              tenantId: options.tenantId,
-              docId: options.docId,
-              minScore: options.minScore,
-              querySpec: options.querySpec
-            }),
+            size: maxRetrievalSize,
+            tenantId: options.tenantId,
+            docId: options.docId,
+            minScore: options.minScore,
+            querySpec: options.querySpec,
+            chunksIndex: options.chunksIndex
+          }),
         useExhaustive ? 'exhaustive search (contextual)' : 'vector search (contextual)',
         {
           maxRetries: searchMaxRetries,
@@ -233,7 +236,8 @@ export async function contextualRetrieve(
           tenantId: options.tenantId,
           docId: options.docId,
           minScore: options.minScore,
-          querySpec: options.querySpec
+          querySpec: options.querySpec,
+          chunksIndex: options.chunksIndex
         }),
         'BM25 search (contextual)',
         {
@@ -267,14 +271,14 @@ export async function contextualRetrieve(
 
     // Limit results (only if not exhaustive)
     // For exhaustive retrieval, use maxRetrievalSize from characteristics if available
-    const effectiveMaxSize = requiresExhaustive 
+    const effectiveMaxSize = requiresExhaustive
       ? (options.querySpec?.retrievalCharacteristics?.maxRetrievalSize || 5000)  // High limit for exhaustive
       : maxRetrievalSize;
-    
+
     const limitedResults = requiresExhaustive
       ? filteredResults.slice(0, effectiveMaxSize) // Still respect maxRetrievalSize but use higher limit
       : filteredResults.slice(0, maxRetrievalSize);
-    
+
     if (requiresExhaustive) {
       logger.info('✅ Exhaustive retrieval enabled for contextual - using high limit:', {
         totalChunks: limitedResults.length,
@@ -324,10 +328,10 @@ async function generateContextualEmbedding(
   // Declare retry config variables outside try-catch so they're accessible in both
   const embeddingMaxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
   const embeddingInitialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '500', 10);
-  
+
   try {
     const service = await getAIService();
-    
+
     // For exact match queries, use original query without expansion
     if (hasExactMatchPattern(query)) {
       logger.debug('Using original query for embedding (exact match detected)');
@@ -343,10 +347,10 @@ async function generateContextualEmbedding(
       );
       return Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
     }
-    
+
     // For relationship queries (multiple parties), use minimal expansion
     const isRelationship = isRelationshipQuery(query, querySpec);
-    
+
     if (isRelationship) {
       logger.debug('Using minimal expansion for relationship query');
       // Just add entity names, no task plan context that might dilute
@@ -364,10 +368,10 @@ async function generateContextualEmbedding(
       );
       return Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
     }
-    
+
     // Build context string for other queries
     const contextParts: string[] = [];
-    
+
     if (querySpec) {
       if (querySpec.parties && querySpec.parties.length > 0) {
         contextParts.push(`Parties: ${querySpec.parties.join(', ')}`);
@@ -379,17 +383,17 @@ async function generateContextualEmbedding(
         contextParts.push(`Jurisdictions: ${querySpec.jurisdictions.join(', ')}`);
       }
     }
-    
+
     if (taskPlan) {
       contextParts.push(`Task: ${taskPlan.taskType}`);
       if (taskPlan.subTasks && taskPlan.subTasks.length > 0) {
         contextParts.push(`Steps: ${taskPlan.subTasks.map((st: any) => st.description).join('; ')}`);
       }
     }
-    
+
     const context = contextParts.length > 0 ? contextParts.join('. ') : '';
     const contextualQuery = context ? `${query} [Context: ${context}]` : query;
-    
+
     // Generate embedding (reuse variables declared at top of function)
     const embedding = await callWithRetry<EmbeddingResult | EmbeddingResult[]>(
       () => service.embed(contextualQuery),
@@ -406,7 +410,7 @@ async function generateContextualEmbedding(
     logger.error('Error generating contextual embedding:', error);
     // Fallback to regular embedding (reuse variables declared at top of function)
     const service = await getAIService();
-    
+
     const embedding = await callWithRetry<EmbeddingResult | EmbeddingResult[]>(
       () => service.embed(query),
       'embedding generation (fallback)',
@@ -435,10 +439,10 @@ function generateContextualBM25Query(
     logger.debug('Using original query for BM25 (exact match detected)');
     return query;
   }
-  
+
   // For relationship queries, use minimal expansion (just entity names)
   const isRelationship = isRelationshipQuery(query, querySpec);
-  
+
   if (isRelationship) {
     logger.debug('Using minimal expansion for BM25 (relationship query detected)');
     const queryParts: string[] = [query];
@@ -449,9 +453,9 @@ function generateContextualBM25Query(
     const uniqueParts = Array.from(new Set(queryParts.map(p => p.toLowerCase())));
     return uniqueParts.join(' ');
   }
-  
+
   const queryParts: string[] = [query];
-  
+
   // Add query spec entities
   if (querySpec) {
     if (querySpec.parties && querySpec.parties.length > 0) {
@@ -464,7 +468,7 @@ function generateContextualBM25Query(
       queryParts.push(...querySpec.case_names);
     }
   }
-  
+
   // Add task plan context
   if (taskPlan) {
     if (taskPlan.taskType === 'LISTING') {
@@ -473,7 +477,7 @@ function generateContextualBM25Query(
       queryParts.push('total', 'sum', 'amount');
     }
   }
-  
+
   // Remove duplicates and join
   const uniqueParts = Array.from(new Set(queryParts.map(p => p.toLowerCase())));
   return uniqueParts.join(' ');
@@ -488,36 +492,36 @@ function fuseResults(
   bm25Results: SearchResult[]
 ): SearchResult[] {
   const resultMap = new Map<string, SearchResult & { rrfScore: number }>();
-  
+
   // Add vector results with RRF scores
   vectorResults.forEach((result, index) => {
     const key = result.chunk_id || result.doc_id || `${index}`;
     const rrfScore = calculateRRFScore(index + 1);
-    
+
     if (resultMap.has(key)) {
       resultMap.get(key)!.rrfScore += rrfScore;
     } else {
       resultMap.set(key, { ...result, rrfScore });
     }
   });
-  
+
   // Add BM25 results with RRF scores
   bm25Results.forEach((result, index) => {
     const key = result.chunk_id || result.doc_id || `bm25_${index}`;
     const rrfScore = calculateRRFScore(index + 1);
-    
+
     if (resultMap.has(key)) {
       resultMap.get(key)!.rrfScore += rrfScore;
     } else {
       resultMap.set(key, { ...result, rrfScore });
     }
   });
-  
+
   // Sort by RRF score (descending)
   const fused = Array.from(resultMap.values())
     .sort((a, b) => b.rrfScore - a.rrfScore)
     .map(({ rrfScore, ...result }) => result);
-  
+
   return fused;
 }
 
@@ -538,39 +542,39 @@ function applyContextualFilters(
   if (!querySpec) {
     return results;
   }
-  
+
   let filtered = results;
-  
+
   // Filter by parties if specified
   if (querySpec.parties && querySpec.parties.length > 0) {
     filtered = filtered.filter(result => {
       const text = (result.text || '').toLowerCase();
-      return querySpec.parties.some((party: string) => 
+      return querySpec.parties.some((party: string) =>
         text.includes(party.toLowerCase())
       );
     });
   }
-  
+
   // Filter by topics if specified
   if (querySpec.topics && querySpec.topics.length > 0) {
     filtered = filtered.filter(result => {
       const text = (result.text || '').toLowerCase();
-      return querySpec.topics.some((topic: string) => 
+      return querySpec.topics.some((topic: string) =>
         text.includes(topic.toLowerCase())
       );
     });
   }
-  
+
   // Filter by jurisdictions if specified
   if (querySpec.jurisdictions && querySpec.jurisdictions.length > 0) {
     filtered = filtered.filter(result => {
       const text = (result.text || '').toLowerCase();
-      return querySpec.jurisdictions.some((jurisdiction: string) => 
+      return querySpec.jurisdictions.some((jurisdiction: string) =>
         text.includes(jurisdiction.toLowerCase())
       );
     });
   }
-  
+
   return filtered;
 }
 
@@ -589,12 +593,12 @@ function buildDocumentSummary(results: SearchResult[]): Array<{
     chunk_count: number;
     best_score: number;
   }>();
-  
+
   for (const result of results) {
     const docId = result.doc_id || 'unknown';
     const docName = result.original_file_name || docId;
     const score = result.score || 0;
-    
+
     if (docMap.has(docId)) {
       const existing = docMap.get(docId)!;
       existing.chunk_count += 1;
@@ -608,7 +612,7 @@ function buildDocumentSummary(results: SearchResult[]): Array<{
       });
     }
   }
-  
+
   return Array.from(docMap.values())
     .sort((a, b) => b.best_score - a.best_score);
 }

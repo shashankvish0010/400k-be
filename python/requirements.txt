@@ -1,0 +1,7 @@
+# Python dependencies for RLM REPL executor
+# No external dependencies needed for basic RLM functionality
+# All required modules (json, re, math, collections, itertools) are built-in
+
+# Optional: Add these if needed in the future
+# numpy==1.24.0
+# pandas==2.0.0

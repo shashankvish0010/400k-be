@@ -31,14 +31,14 @@ async function initializeRedis(): Promise<void> {
 
     redisClient = client;
     _redisAvailable = isRedisAvailable();
-    
+
     if (_redisAvailable) {
       logger.info('✅ Redis memory service initialized (using shared connection)');
-      
+
       // Verify persistence configuration
       try {
         const persistenceEnabled = await verifyRedisPersistence(redisClient);
-        
+
         if (persistenceEnabled) {
           // Start periodic monitoring (check every hour)
           const checkInterval = parseInt(process.env.REDIS_PERSISTENCE_CHECK_INTERVAL_MINUTES || '60', 10);
@@ -94,36 +94,36 @@ export async function getOrCreateMemory(sessionId: string): Promise<ChatMemory> 
         (c) => c.get(memoryKey),
         null
       );
-      
+
       if (cached) {
         const memoryData = JSON.parse(cached);
         // Convert to ChatMemory entity (we'll need to reconstruct it)
         // Convert documents: retrievedAt from string to Date
         const documents = (memoryData.documents || []).map((doc: any) => ({
           ...doc,
-          retrievedAt: doc.retrievedAt instanceof Date 
-            ? doc.retrievedAt 
+          retrievedAt: doc.retrievedAt instanceof Date
+            ? doc.retrievedAt
             : new Date(doc.retrievedAt || Date.now())
         }));
-        
+
         // Convert queryHistory: timestamp from string to Date
         const queryHistory = (memoryData.queryHistory || []).map((q: any) => ({
           ...q,
-          timestamp: q.timestamp instanceof Date 
-            ? q.timestamp 
+          timestamp: q.timestamp instanceof Date
+            ? q.timestamp
             : new Date(q.timestamp || Date.now())
         }));
-        
+
         // Check if DB record exists, create if not
         return await executeWithDbRetry(async () => {
           const memoryRepo = AppDataSource.getRepository(ChatMemory);
           const sessionRepo = AppDataSource.getRepository(ChatSession);
-          
+
           const session = await sessionRepo.findOne({ where: { id: sessionId } });
           if (!session) {
             throw new Error(`Session ${sessionId} not found`);
           }
-          
+
           let memory: ChatMemory | null = await memoryRepo.findOne({ where: { sessionId } });
           if (!memory) {
             memory = memoryRepo.create({
@@ -150,22 +150,22 @@ export async function getOrCreateMemory(sessionId: string): Promise<ChatMemory> 
     }
   }
   // Redis not available or cache miss - fall through to DB
-  
+
   // Fallback to DB
   const memoryRepo = AppDataSource.getRepository(ChatMemory);
   const sessionRepo = AppDataSource.getRepository(ChatSession);
-  
+
   let memory = await memoryRepo.findOne({
     where: { sessionId },
     relations: ['session']
   });
-  
+
   if (!memory) {
     const session = await sessionRepo.findOne({ where: { id: sessionId } });
     if (!session) {
       throw new Error(`Session ${sessionId} not found`);
     }
-    
+
     memory = memoryRepo.create({
       session,
       sessionId,
@@ -176,13 +176,13 @@ export async function getOrCreateMemory(sessionId: string): Promise<ChatMemory> 
     memory = await memoryRepo.save(memory);
     logger.info('Created new chat memory', { sessionId });
   }
-  
+
   // Hydrate Redis if available
   const redisClientForHydration = await getRedisClient();
   if (redisClientForHydration && isRedisAvailable()) {
     await hydrateMemoryToRedis(sessionId, memory);
   }
-  
+
   return memory;
 }
 
@@ -193,7 +193,7 @@ async function shouldSkipRedisOperations(): Promise<boolean> {
   try {
     const { getRedisMemoryInfo } = await import('./redisMemoryMonitor');
     const memoryInfo = await getRedisMemoryInfo();
-    
+
     if (memoryInfo && (memoryInfo.status === 'critical' || memoryInfo.usagePercentRss >= 90)) {
       return true; // Skip Redis operations if memory is critical
     }
@@ -211,13 +211,13 @@ export async function hydrateMemoryToRedis(sessionId: string, memory?: ChatMemor
   if (!redisClientForHydration || !isRedisAvailable()) {
     return;
   }
-  
+
   // Check if memory is critical before attempting operation
   if (await shouldSkipRedisOperations()) {
     logger.debug('⚠️ Skipping Redis hydration - memory is critical, will use DB only', { sessionId });
     return;
   }
-  
+
   try {
     if (!memory) {
       const memoryRepo = AppDataSource.getRepository(ChatMemory);
@@ -227,7 +227,7 @@ export async function hydrateMemoryToRedis(sessionId: string, memory?: ChatMemor
       }
       memory = foundMemory;
     }
-    
+
     const memoryKey = getMemoryKey(sessionId);
     const memoryData = {
       documents: memory.documents || [],
@@ -235,19 +235,19 @@ export async function hydrateMemoryToRedis(sessionId: string, memory?: ChatMemor
       queryHistory: memory.queryHistory || [],
       lastUpdated: memory.lastUpdated.toISOString()
     };
-    
+
     // Store in Redis with no expiration (will be managed by cron job)
     const result = await executeRedisCommand(
       (c) => c.set(memoryKey, JSON.stringify(memoryData)),
       undefined
     );
-    
+
     // ✅ FIX: Check if operation actually succeeded before logging success
     if (result === undefined) {
       logger.debug('⚠️ Failed to hydrate memory to Redis (OOM or error), will use DB fallback', { sessionId });
       return; // Don't log success if it failed
     }
-    
+
     logger.debug('💾 Hydrated memory to Redis', { sessionId });
   } catch (error) {
     logger.warn('⚠️ Failed to hydrate memory to Redis:', error);
@@ -268,7 +268,7 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
     await executeWithDbRetry(async () => {
       const memoryRepo = AppDataSource.getRepository(ChatMemory);
       const memory = await getOrCreateMemory(sessionId);
-      
+
       if (updates.documents !== undefined) {
         memory.documents = updates.documents;
       }
@@ -283,7 +283,7 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
     });
     return;
   }
-  
+
   // Check if memory is critical before attempting operation
   if (await shouldSkipRedisOperations()) {
     logger.debug('⚠️ Skipping Redis update - memory is critical, falling back to DB', { sessionId });
@@ -291,7 +291,7 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
     await executeWithDbRetry(async () => {
       const memoryRepo = AppDataSource.getRepository(ChatMemory);
       const memory = await getOrCreateMemory(sessionId);
-      
+
       if (updates.documents !== undefined) {
         memory.documents = updates.documents;
       }
@@ -306,14 +306,14 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
     });
     return;
   }
-  
+
   try {
     const memoryKey = getMemoryKey(sessionId);
     const existing = await executeRedisCommand(
       (c) => c.get(memoryKey),
       null
     );
-    
+
     let memoryData: any;
     if (existing) {
       memoryData = JSON.parse(existing);
@@ -325,28 +325,28 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
       memoryData = {
         documents: (memory.documents || []).map(doc => ({
           ...doc,
-          retrievedAt: doc.retrievedAt instanceof Date 
-            ? doc.retrievedAt.toISOString() 
+          retrievedAt: doc.retrievedAt instanceof Date
+            ? doc.retrievedAt.toISOString()
             : (typeof doc.retrievedAt === 'string' ? doc.retrievedAt : new Date().toISOString())
         })),
         conversationSummary: memory.conversationSummary || '',
         queryHistory: (memory.queryHistory || []).map(q => ({
           ...q,
-          timestamp: q.timestamp instanceof Date 
-            ? q.timestamp.toISOString() 
+          timestamp: q.timestamp instanceof Date
+            ? q.timestamp.toISOString()
             : (typeof q.timestamp === 'string' ? q.timestamp : new Date().toISOString())
         })),
         lastUpdated: memory.lastUpdated.toISOString()
       };
     }
-    
+
     // Apply updates
     if (updates.documents !== undefined) {
       // Convert Date objects to ISO strings for Redis storage
       memoryData.documents = updates.documents.map(doc => ({
         ...doc,
-        retrievedAt: doc.retrievedAt instanceof Date 
-          ? doc.retrievedAt.toISOString() 
+        retrievedAt: doc.retrievedAt instanceof Date
+          ? doc.retrievedAt.toISOString()
           : (typeof doc.retrievedAt === 'string' ? doc.retrievedAt : new Date().toISOString())
       }));
     }
@@ -357,19 +357,19 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
       // Convert Date objects to ISO strings for Redis storage
       memoryData.queryHistory = updates.queryHistory.map(q => ({
         ...q,
-        timestamp: q.timestamp instanceof Date 
-          ? q.timestamp.toISOString() 
+        timestamp: q.timestamp instanceof Date
+          ? q.timestamp.toISOString()
           : (typeof q.timestamp === 'string' ? q.timestamp : new Date().toISOString())
       }));
     }
     memoryData.lastUpdated = new Date().toISOString();
-    
+
     // Save to Redis
     const redisResult = await executeRedisCommand(
       (c) => c.set(memoryKey, JSON.stringify(memoryData)),
       undefined
     );
-    
+
     // Check if Redis save succeeded
     // If executeRedisCommand returns undefined, Redis operation failed (OOM or other error)
     if (redisResult === undefined) {
@@ -378,7 +378,7 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
       await executeWithDbRetry(async () => {
         const memoryRepo = AppDataSource.getRepository(ChatMemory);
         const memory = await getOrCreateMemory(sessionId);
-        
+
         if (updates.documents !== undefined) {
           memory.documents = updates.documents;
         }
@@ -394,7 +394,7 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
       });
       return; // Don't log success if Redis failed
     }
-    
+
     logger.debug('💾 Updated memory in Redis', { sessionId });
   } catch (error) {
     logger.error('❌ Failed to update memory in Redis:', error);
@@ -403,7 +403,7 @@ export async function updateMemoryInRedis(sessionId: string, updates: {
       await executeWithDbRetry(async () => {
         const memoryRepo = AppDataSource.getRepository(ChatMemory);
         const memory = await getOrCreateMemory(sessionId);
-        
+
         if (updates.documents !== undefined) {
           memory.documents = updates.documents;
         }
@@ -437,7 +437,7 @@ export async function addDocumentToMemory(
   metadata?: Record<string, any>
 ): Promise<void> {
   const memory = await getOrCreateMemory(sessionId);
-  
+
   const documentEntry = {
     docId,
     docName,
@@ -447,16 +447,16 @@ export async function addDocumentToMemory(
     queryContext,
     metadata
   };
-  
+
   const documents = memory.documents || [];
   const existingDocIndex = documents.findIndex(doc => doc.docId === docId);
-  
+
   if (existingDocIndex >= 0) {
     documents[existingDocIndex] = documentEntry;
   } else {
     documents.push(documentEntry);
   }
-  
+
   // Update in Redis
   await updateMemoryInRedis(sessionId, { documents });
   logger.debug('Added document to memory', { sessionId, docId, docName });
@@ -470,25 +470,25 @@ export async function getRelevantMemory(
   query: string
 ): Promise<MemoryContext | null> {
   const memory = await getOrCreateMemory(sessionId);
-  
+
   if (!memory.documents || memory.documents.length === 0) {
     return null;
   }
-  
+
   return {
     sessionId: memory.sessionId,
     documents: memory.documents.map(doc => ({
       ...doc,
-      retrievedAt: doc.retrievedAt instanceof Date 
-        ? doc.retrievedAt 
+      retrievedAt: doc.retrievedAt instanceof Date
+        ? doc.retrievedAt
         : new Date(doc.retrievedAt)
     })),
     conversationSummary: memory.conversationSummary || '',
     lastUpdated: memory.lastUpdated,
     queryHistory: memory.queryHistory?.map(q => ({
       ...q,
-      timestamp: q.timestamp instanceof Date 
-        ? q.timestamp 
+      timestamp: q.timestamp instanceof Date
+        ? q.timestamp
         : new Date(q.timestamp)
     }))
   };
@@ -530,28 +530,33 @@ export async function addToQueryHistory(
 ): Promise<void> {
   const memory = await getOrCreateMemory(sessionId);
   const queryHistory = memory.queryHistory || [];
-  
+
+  // Keep only top 20 sources to prevent memory bloat
+  const limitedSources = sources && sources.length > 20
+    ? sources.slice(0, 20)
+    : sources;
+
   // Keep only last 50 queries
-  const updatedHistory = queryHistory.length >= 50 
+  const updatedHistory = queryHistory.length >= 50
     ? [...queryHistory.slice(-49), {
-        query,
-        response,
-        timestamp: new Date(),
-        usedRAG,
-        documentIds,
-        documentsUsed,
-        sources
-      }]
+      query,
+      response,
+      timestamp: new Date(),
+      usedRAG,
+      documentIds,
+      documentsUsed,
+      sources: limitedSources
+    }]
     : [...queryHistory, {
-        query,
-        response,
-        timestamp: new Date(),
-        usedRAG,
-        documentIds,
-        documentsUsed,
-        sources
-      }];
-  
+      query,
+      response,
+      timestamp: new Date(),
+      usedRAG,
+      documentIds,
+      documentsUsed,
+      sources: limitedSources
+    }];
+
   await updateMemoryInRedis(sessionId, { queryHistory: updatedHistory });
   logger.debug('Added to query history', { sessionId });
 }
@@ -572,17 +577,17 @@ export async function getDocumentsFromMemory(
   metadata?: Record<string, any>;
 }>> {
   const memory = await getOrCreateMemory(sessionId);
-  
+
   if (!memory.documents) {
     return [];
   }
-  
+
   return memory.documents
     .filter(doc => docIds.includes(doc.docId))
     .map(doc => ({
       ...doc,
-      retrievedAt: doc.retrievedAt instanceof Date 
-        ? doc.retrievedAt 
+      retrievedAt: doc.retrievedAt instanceof Date
+        ? doc.retrievedAt
         : new Date(doc.retrievedAt)
     }));
 }
@@ -595,31 +600,31 @@ export async function flushMemoryToDB(sessionId: string): Promise<boolean> {
   if (!redisClientForFlush || !isRedisAvailable()) {
     return false;
   }
-  
+
   try {
     const memoryKey = getMemoryKey(sessionId);
     const cached = await executeRedisCommand(
       (c) => c.get(memoryKey),
       null
     );
-    
+
     if (!cached) {
       return false; // Nothing to flush
     }
-    
+
     const memoryData = JSON.parse(cached);
     const flushedLastUpdated = new Date(memoryData.lastUpdated || Date.now());
-    
+
     await executeWithDbRetry(async () => {
       const memoryRepo = AppDataSource.getRepository(ChatMemory);
       const sessionRepo = AppDataSource.getRepository(ChatSession);
-      
+
       const session = await sessionRepo.findOne({ where: { id: sessionId } });
       if (!session) {
         logger.warn('⚠️ Session not found for memory flush:', { sessionId });
         throw new Error(`Session ${sessionId} not found`);
       }
-      
+
       let memory = await memoryRepo.findOne({ where: { sessionId } });
       if (!memory) {
         memory = memoryRepo.create({
@@ -634,11 +639,11 @@ export async function flushMemoryToDB(sessionId: string): Promise<boolean> {
         memory.conversationSummary = memoryData.conversationSummary || '';
         memory.queryHistory = memoryData.queryHistory || [];
       }
-      
+
       memory.lastUpdated = flushedLastUpdated;
       await memoryRepo.save(memory);
     });
-    
+
     // Re-read and only delete if unchanged (CAS by lastUpdated)
     const current = await executeRedisCommand(
       (c) => c.get(memoryKey),
@@ -670,7 +675,7 @@ export async function flushMemoryToDB(sessionId: string): Promise<boolean> {
         error: err instanceof Error ? err.message : String(err)
       });
     }
-    
+
     logger.debug('💾 Flushed memory to DB', { sessionId });
     return true;
   } catch (error) {
@@ -687,7 +692,7 @@ export async function getAllMemorySessionIds(): Promise<string[]> {
   if (!redisClientForKeys || !isRedisAvailable()) {
     return [];
   }
-  
+
   try {
     const keys = await executeRedisCommand(
       (c) => c.keys('memory:*'),

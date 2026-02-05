@@ -10,6 +10,7 @@ import dashboardRoutes from "./dashboardRoutes";
 import fileBrowserRoutes from "./fileBrowserRoutes";
 import processingJobRoutes from "./processingJobRoutes";
 import migrationRoutes from "./migrationRoutes";
+import jobStatusRoutes from "./jobStatusRoutes";
 
 const router = Router();
 
@@ -25,5 +26,6 @@ router.use('/dashboard', dashboardRoutes);
 router.use('/files', fileBrowserRoutes);
 router.use('/processing-jobs', processingJobRoutes);
 router.use('/migration', migrationRoutes);
+router.use('/jobs', jobStatusRoutes);
 
 export default router; 

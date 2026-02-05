@@ -13,7 +13,7 @@ import { AppDataSource } from '../Database/config/database';
 import logger from '../utils/logger';
 import { ChatJobData, ChatJobResult } from '../services/queueService';
 import { getBullMQConnection } from '../services/redisConnectionFactory';
-import { 
+import {
   getOrCreateSession,
   getConversationContext,
   saveMessages, // Keep for fallback
@@ -33,6 +33,7 @@ import { createProgressCallback, forceFlushProgress, cleanupProgressTracking } f
 import { ProgressStep } from '../types/progressTypes';
 import { cleanupOldJobs } from '../services/queueService';
 import { clearAllCache } from '../services/ragCacheService';
+import { getS3BucketForRole } from '../utils/roleBasedConfig';
 
 // Lazy initialization - workers created in startChatWorkers()
 let standardWorker: Worker<ChatJobData, ChatJobResult> | null = null;
@@ -41,13 +42,13 @@ let priorityWorker: Worker<ChatJobData, ChatJobResult> | null = null;
 function getWorkerOptions() {
   // Use connection factory for proper ioredis configuration
   const connection = getBullMQConnection();
-  
+
   // Calculate lock duration based on retries and fallbacks
   // With model fallback (3 models × 2 key clusters × 6 retries), jobs can take 10+ minutes
   // Set lock duration to 15 minutes to accommodate longest possible job
   const lockDuration = parseInt(process.env.CHAT_QUEUE_LOCK_DURATION || '900000', 10); // 15 minutes default
   const lockRenewTime = parseInt(process.env.CHAT_QUEUE_LOCK_RENEW_TIME || '300000', 10); // Renew every 5 minutes
-  
+
   return {
     connection,
     concurrency: parseInt(process.env.CHAT_QUEUE_CONCURRENCY || '5', 10), // Process 5 jobs concurrently
@@ -59,7 +60,7 @@ function getWorkerOptions() {
     lockDuration, // How long the lock lasts (15 minutes)
     lockRenewTime, // How often to renew the lock (every 5 minutes)
     // Stall detection: mark jobs as stalled if they don't update for 5 minutes
-    stalledInterval: parseInt(process.env.CHAT_QUEUE_STALLED_INTERVAL || '300000', 10), // 5 minutes default
+    stalledInterval: parseInt(process.env.CHAT_QUEUE_STALLED_INTERVAL || '600000', 10), // 10 minutes default
     maxStalledCount: 2, // Retry stalled jobs up to 2 times
     // Remove stalled jobs after max attempts
     removeOnComplete: {
@@ -77,19 +78,21 @@ function getWorkerOptions() {
  */
 async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<ChatJobResult> {
   const startTime = Date.now();
-  const { sessionId, messageIndex, message, userId, tenantId, searchOptions = {}, searchMode = 'all' } = job.data;
-  
+  const { sessionId, messageIndex, message, userId, tenantId, searchOptions = {}, searchMode = 'all', userRole } = job.data;
+  const bucket = getS3BucketForRole(userRole);
+  const searchOptionsWithBucket = { ...searchOptions, bucket };
+
   logger.info('🔄 Processing chat job:', {
     jobId: job.id,
     sessionId,
     messageIndex,
     messagePreview: message.substring(0, 100)
   });
-  
+
   // Create progress callback for structured progress updates
   const updateProgress = createProgressCallback(job);
   const jobId = job.id;
-  
+
   try {
     // Step 1: Analyzing query
     await updateProgress({
@@ -98,13 +101,13 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       message: 'Understanding your question...',
       details: 'Analyzing query intent and extracting key terms'
     });
-    
+
     // Step 1: Get or create session
     const session = await getOrCreateSession(userId, sessionId, message);
     if (!session) {
       throw new Error('Session not found or could not be created');
     }
-    
+
     // Step 2: Loading context
     await updateProgress({
       percentage: 15,
@@ -112,10 +115,10 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       message: 'Loading conversation context...',
       details: 'Retrieving previous messages and session data'
     });
-    
+
     // Step 2: Get conversation context
     const { conversationContext, conversationHistory } = await getConversationContext(sessionId, session);
-    
+
     // Step 2.5: Validate query (gatekeeper)
     await updateProgress({
       percentage: 20,
@@ -123,7 +126,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       message: 'Validating query...',
       details: 'Checking query validity and permissions'
     });
-    
+
     // Step 2.5: Validate query (gatekeeper)
     const validationResult = await validateQuery(message);
     if (!validationResult.isValid) {
@@ -131,7 +134,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         reason: validationResult.reason,
         category: validationResult.category
       });
-      
+
       // Return validation response without processing
       const validationResponse = {
         text: validationResult.response || 'I can’t do that in this workspace.',
@@ -144,7 +147,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         sources: [],
         documentMatches: []
       };
-      
+
       // Save validation response as a message
       await saveMessages(
         session,
@@ -153,7 +156,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         userId,
         searchOptions
       );
-      
+
       return {
         success: true,
         response: {
@@ -166,7 +169,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         routingDecision: 'validation_failed'
       };
     }
-    
+
     // Step 3: Query Analysis
     await updateProgress({
       percentage: 25,
@@ -174,12 +177,12 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       message: 'Analyzing query requirements...',
       details: 'Determining search strategy and routing decision'
     });
-    
+
     // ✅ GATEKEEPER: Preprocess query to handle modifications
     // This ensures the rest of the system receives a clean, executable query
     const modificationResult = await preprocessQuery(message, conversationHistory || [], sessionId);
     const effectiveQuery = modificationResult.modifiedQuery;
-    
+
     if (modificationResult.isModification) {
       logger.info('🔄 Gatekeeper: Query modification applied', {
         originalQuery: modificationResult.originalQuery?.substring(0, 100),
@@ -188,7 +191,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         confidence: modificationResult.confidence
       });
     }
-    
+
     // Step 3: Query Analysis (Layer 1) - use effectiveQuery instead of message
     const { routingDecision, querySpec } = await analyzeQuery(
       effectiveQuery,
@@ -196,18 +199,18 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       conversationContext,
       conversationHistory
     );
-    
+
     logger.debug('QuerySpec generated:', {
       intent: querySpec.intent,
       confidence: querySpec.confidence,
       routingDecision: querySpec.routing_decision
     });
-    
+
     // Step 4: Route to appropriate handler
     let response: any;
     let usedRAG = false;
     let retrievedDocIds: string[] = [];
-    
+
     if (searchMode === 'web') {
       await updateProgress({
         percentage: 30,
@@ -215,14 +218,14 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         message: 'Searching the web...',
         details: 'Querying external search engines'
       });
-      
+
       logger.info('Using web search (explicitly requested)');
       response = await handleWebSearch(
         effectiveQuery,
         sessionId,
         conversationHistory || [],
         { userId, tenantId },
-        searchOptions
+        searchOptionsWithBucket
       );
     } else if (routingDecision.useMemory && !routingDecision.needsExternalRAG) {
       // Memory-based response
@@ -232,27 +235,28 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         message: 'Retrieving from memory...',
         details: 'Searching conversation history and stored context'
       });
-      
+
       response = await handleMemoryResponse(
         effectiveQuery,
         sessionId,
         routingDecision,
         querySpec,
         conversationHistory || [],
-        { userId, tenantId }
+        { userId, tenantId },
+        bucket
       );
       retrievedDocIds = response.sources?.map((s: any) => s.doc_id).filter(Boolean) || [];
     } else {
       // RAG-based response
       usedRAG = true;
-      
+
       await updateProgress({
         percentage: 25,
         step: ProgressStep.RAG_INIT,
         message: 'Initializing document search...',
         details: 'Preparing retrieval strategy'
       });
-      
+
       // Call handleRAGResponse with progress callback - chain of thoughts will handle progress updates
       response = await handleRAGResponse(
         effectiveQuery,
@@ -261,20 +265,20 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         session,
         conversationHistory || [],
         { userId, tenantId },
-        searchOptions,
+        searchOptionsWithBucket,
         searchMode,
         updateProgress // Pass progress callback for chain of thoughts
       );
       retrievedDocIds = response.documentMatches?.map((d: any) => d.doc_id || '').filter(Boolean) || [];
     }
-    
+
     await updateProgress({
       percentage: 85,
       step: ProgressStep.FINALIZING,
       message: 'Finalizing response...',
       details: 'Saving results and updating memory'
     });
-    
+
     // Step 5: Update query history in memory
     if (sessionId) {
       try {
@@ -285,7 +289,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
           pageNumbers?: number[];
           scores?: number[];
         }> | undefined;
-        
+
         let sourcesForHistory: Array<{
           doc_id: string;
           original_file_name: string;
@@ -314,7 +318,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
           for (const source of response.sources) {
             const docId = source.doc_id;
             const chunkId = source.chunk_id;
-            
+
             if (!docId || !chunkId || !llmChunkIds.has(chunkId)) {
               continue;
             }
@@ -357,18 +361,18 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         logger.warn('Failed to update query history:', error);
       }
     }
-    
+
     await updateProgress({
       percentage: 90,
       step: ProgressStep.SAVING,
       message: 'Saving conversation...',
       details: 'Storing messages and updating session'
     });
-    
+
     // Step 6: Log query transformation
     const topDocIds = (response.sources || []).slice(0, 5).map((s: any) => s.doc_id).filter(Boolean) || [];
     const topDocNames = (response.sources || []).slice(0, 5).map((s: any) => s.original_file_name || 'Unknown') || [];
-    
+
     logQueryTransformation({
       timestamp: new Date(),
       raw_query: effectiveQuery,
@@ -381,9 +385,9 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         top_doc_names: topDocNames
       }
     });
-    
+
     // Query transformation logging is non-blocking, no progress update needed
-    
+
     // Step 7: Save messages to Redis (fast, non-blocking) - write-behind caching pattern
     // This reduces response time by ~5-6 seconds (no DB blocking)
     // Messages will be batch flushed to DB every 15 minutes by cron job
@@ -410,7 +414,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         searchOptions
       );
     }
-    
+
     // CRITICAL: Build result BEFORE final progress update
     // This ensures result is available even if progress update fails
     const jobResult: ChatJobResult = {
@@ -426,11 +430,11 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         processingInfo: response.processingInfo,
         multiLoopResults: response.multiLoopResults
       },
-      routingDecision: typeof querySpec.routing_decision === 'string' 
-        ? querySpec.routing_decision 
+      routingDecision: typeof querySpec.routing_decision === 'string'
+        ? querySpec.routing_decision
         : (querySpec.routing_decision?.reasoning || JSON.stringify(querySpec.routing_decision) || 'RAG')
     };
-    
+
     // Try to update progress to 100%, but don't let failure prevent completion
     try {
       // Try to update progress to 100%, but don't let failure prevent completion
@@ -455,7 +459,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         error: progressError?.message || String(progressError)
       });
     }
-    
+
     const processingTime = Date.now() - startTime;
     logger.info('✅ Chat job completed:', {
       jobId: job.id,
@@ -464,7 +468,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       processingTime,
       hasResult: !!jobResult
     });
-    
+
     // CRITICAL: Always return result, even if progress update failed
     // BullMQ will mark job as completed when this return executes
     return jobResult;
@@ -478,7 +482,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
       stack: error.stack,
       processingTime
     });
-    
+
     return {
       success: false,
       error: error.message || 'Unknown error occurred'
@@ -490,8 +494,8 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
 function setupWorkerEventHandlers() {
   if (standardWorker) {
     standardWorker.on('completed', (job: Job<ChatJobData, ChatJobResult>) => {
-      const processingTime = job.finishedOn && job.processedOn 
-        ? job.finishedOn - job.processedOn 
+      const processingTime = job.finishedOn && job.processedOn
+        ? job.finishedOn - job.processedOn
         : undefined;
       logger.info('✅ Standard worker job completed:', {
         jobId: job.id,
@@ -507,7 +511,7 @@ function setupWorkerEventHandlers() {
       const errorStack = err?.stack || 'No stack trace available';
       const errorName = err?.name || err?.constructor?.name || 'UnknownError';
       const errorType = typeof err;
-      
+
       // Try to extract additional error properties
       let errorDetails: any = {};
       if (err && typeof err === 'object') {
@@ -546,10 +550,10 @@ function setupWorkerEventHandlers() {
         logger.error('❌ Standard worker error: No error object provided');
         return;
       }
-      
+
       const errorMessage = err?.message || err?.toString() || 'Unknown error';
       const errorStack = err?.stack;
-      
+
       logger.error(`❌ Standard worker error: ${errorMessage}`, {
         error: errorMessage,
         stack: errorStack
@@ -567,8 +571,8 @@ function setupWorkerEventHandlers() {
 
   if (priorityWorker) {
     priorityWorker.on('completed', (job: Job<ChatJobData, ChatJobResult>) => {
-      const processingTime = job.finishedOn && job.processedOn 
-        ? job.finishedOn - job.processedOn 
+      const processingTime = job.finishedOn && job.processedOn
+        ? job.finishedOn - job.processedOn
         : undefined;
       logger.info('✅ Priority worker job completed:', {
         jobId: job.id,
@@ -584,7 +588,7 @@ function setupWorkerEventHandlers() {
       const errorStack = err?.stack || 'No stack trace available';
       const errorName = err?.name || err?.constructor?.name || 'UnknownError';
       const errorType = typeof err;
-      
+
       // Try to extract additional error properties
       let errorDetails: any = {};
       if (err && typeof err === 'object') {
@@ -634,16 +638,16 @@ function setupWorkerEventHandlers() {
         });
         return;
       }
-      
+
       // Safely extract error information
       const errorMessage = err?.message || err?.toString() || String(err) || 'Unknown error';
       const errorStack = err?.stack || 'No stack trace available';
       const errorName = err?.name || err?.constructor?.name || 'UnknownError';
       const errorType = typeof err;
-      
+
       // Get Redis connection info for diagnostics
       const connection = getBullMQConnection();
-      
+
       // Try to extract additional error properties
       let errorDetails: any = {};
       if (err && typeof err === 'object') {
@@ -711,7 +715,7 @@ function serializeError(err: any): {
   const name = err?.name || err?.constructor?.name || 'UnknownError';
   const type = typeof err;
   const stack = err?.stack;
-  
+
   let details: Record<string, string> = {};
   if (err && typeof err === 'object') {
     try {
@@ -731,7 +735,7 @@ function serializeError(err: any): {
       // If serialization fails, continue without details
     }
   }
-  
+
   return {
     message,
     name,
@@ -750,7 +754,7 @@ async function checkRedisConnection(): Promise<boolean> {
     // Use connection factory to get connection config
     const connection = getBullMQConnection();
     const Redis = await import('redis');
-    
+
     const testClient = Redis.createClient({
       socket: {
         host: (connection as any).host,
@@ -761,12 +765,12 @@ async function checkRedisConnection(): Promise<boolean> {
       ...((connection as any).password ? { password: (connection as any).password } : {}),
       ...((connection as any).username ? { username: (connection as any).username } : {})
     });
-    
+
     // Suppress error logging for test client (we handle it below)
     testClient.on('error', () => {
       // Silently handle errors - we'll catch them in the try/catch
     });
-    
+
     // Add timeout wrapper to prevent hanging
     const CONNECTION_CHECK_TIMEOUT = 20000; // 20 seconds
     const connectionPromise = (async () => {
@@ -774,18 +778,18 @@ async function checkRedisConnection(): Promise<boolean> {
       await testClient.ping();
       await testClient.quit();
     })();
-    
+
     const timeoutPromise = new Promise<never>((_, reject) => {
       setTimeout(() => reject(new Error('Redis connection check timeout')), CONNECTION_CHECK_TIMEOUT);
     });
-    
+
     await Promise.race([connectionPromise, timeoutPromise]);
-    
+
     logger.info('✅ Redis connection verified');
     return true;
   } catch (error: any) {
     const errorMessage = error?.message || String(error) || 'Unknown error';
-    
+
     // Don't log timeout errors as errors - they're expected if Redis is slow/unreachable
     if (errorMessage.includes('timeout') || errorMessage.includes('Connection timeout')) {
       logger.debug('⚠️ Redis connection check timed out (Redis may be slow or unreachable, but workers will still start)', {
@@ -796,7 +800,7 @@ async function checkRedisConnection(): Promise<boolean> {
         error: errorMessage.substring(0, 200)
       });
     }
-    
+
     // Return false but don't prevent workers from starting
     // Workers will handle connection errors gracefully
     return false;
@@ -808,14 +812,14 @@ async function checkRedisConnection(): Promise<boolean> {
  */
 export async function startChatWorkers(): Promise<void> {
   logger.info('🚀 Starting chat queue workers...');
-  
+
   // Pre-flight check: Verify Redis connection
   const redisHealthy = await checkRedisConnection();
   if (!redisHealthy) {
     logger.error('❌ Redis connection check failed. Workers may not function correctly.');
     // Don't throw - allow workers to start and fail gracefully if Redis is down
   }
-  
+
   // Initialize database if running standalone
   if (!AppDataSource.isInitialized) {
     try {
@@ -826,33 +830,33 @@ export async function startChatWorkers(): Promise<void> {
       throw error;
     }
   }
-  
+
   // Create workers (lazy initialization)
   if (!standardWorker) {
     const workerOptions = getWorkerOptions();
-    
+
     // #region agent log
     const connection = workerOptions.connection as any;
-    fetch('http://127.0.0.1:7242/ingest/f9b8c661-8485-4ce1-8916-373fc7c339db',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'chatQueueWorker.ts:921',message:'Creating standard worker with connection options',data:{commandTimeout:connection?.commandTimeout,connectTimeout:connection?.connectTimeout,lazyConnect:connection?.lazyConnect,enableOfflineQueue:connection?.enableOfflineQueue,maxRetriesPerRequest:connection?.maxRetriesPerRequest,hasConnection:!!connection},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
+    fetch('http://127.0.0.1:7242/ingest/f9b8c661-8485-4ce1-8916-373fc7c339db', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ location: 'chatQueueWorker.ts:921', message: 'Creating standard worker with connection options', data: { commandTimeout: connection?.commandTimeout, connectTimeout: connection?.connectTimeout, lazyConnect: connection?.lazyConnect, enableOfflineQueue: connection?.enableOfflineQueue, maxRetriesPerRequest: connection?.maxRetriesPerRequest, hasConnection: !!connection }, timestamp: Date.now(), sessionId: 'debug-session', runId: 'run1', hypothesisId: 'A' }) }).catch(() => { });
     // #endregion
-    
+
     standardWorker = new Worker<ChatJobData, ChatJobResult>(
       'chat-processing',
       processChatJob,
       workerOptions as any
     );
-    
+
     // #region agent log
     const workerConnection = (standardWorker as any).connection;
-    fetch('http://127.0.0.1:7242/ingest/f9b8c661-8485-4ce1-8916-373fc7c339db',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'chatQueueWorker.ts:928',message:'Standard worker created - checking actual connection options',data:{hasConnection:!!workerConnection,connectionStatus:workerConnection?.status,optionsCommandTimeout:workerConnection?.options?.commandTimeout,optionsConnectTimeout:workerConnection?.options?.connectTimeout,optionsLazyConnect:workerConnection?.options?.lazyConnect,optionsEnableOfflineQueue:workerConnection?.options?.enableOfflineQueue,optionsMaxRetriesPerRequest:workerConnection?.options?.maxRetriesPerRequest,isReady:workerConnection?.status==='ready'},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'B'})}).catch(()=>{});
+    fetch('http://127.0.0.1:7242/ingest/f9b8c661-8485-4ce1-8916-373fc7c339db', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ location: 'chatQueueWorker.ts:928', message: 'Standard worker created - checking actual connection options', data: { hasConnection: !!workerConnection, connectionStatus: workerConnection?.status, optionsCommandTimeout: workerConnection?.options?.commandTimeout, optionsConnectTimeout: workerConnection?.options?.connectTimeout, optionsLazyConnect: workerConnection?.options?.lazyConnect, optionsEnableOfflineQueue: workerConnection?.options?.enableOfflineQueue, optionsMaxRetriesPerRequest: workerConnection?.options?.maxRetriesPerRequest, isReady: workerConnection?.status === 'ready' }, timestamp: Date.now(), sessionId: 'debug-session', runId: 'run1', hypothesisId: 'B' }) }).catch(() => { });
     // #endregion
-    
+
     logger.info('✅ Standard worker created', {
       concurrency: workerOptions.concurrency,
       stalledInterval: workerOptions.stalledInterval
     });
   }
-  
+
   if (!priorityWorker) {
     const workerOptions = getWorkerOptions();
     priorityWorker = new Worker<ChatJobData, ChatJobResult>(
@@ -868,10 +872,10 @@ export async function startChatWorkers(): Promise<void> {
       stalledInterval: workerOptions.stalledInterval
     });
   }
-  
+
   // Set up event handlers
   setupWorkerEventHandlers();
-  
+
   // Add connection monitoring for both workers
   // Note: Connection errors are expected during reconnection and are handled automatically
   if (standardWorker) {
@@ -880,17 +884,17 @@ export async function startChatWorkers(): Promise<void> {
     if (standardConnection) {
       let lastErrorTime: Date | null = null;
       const ERROR_THROTTLE_MS = 60000; // Only log errors once per minute
-      
+
       standardConnection.on('error', (err: any) => {
         const errorMessage = err?.message || String(err) || 'Unknown error';
-        const isTimeoutError = errorMessage.includes('timeout') || 
-                              errorMessage.includes('Command timed out');
-        
+        const isTimeoutError = errorMessage.includes('timeout') ||
+          errorMessage.includes('Command timed out');
+
         // Throttle error logging to prevent spam
         const now = new Date();
-        const shouldLog = !lastErrorTime || 
-                         (now.getTime() - lastErrorTime.getTime()) >= ERROR_THROTTLE_MS;
-        
+        const shouldLog = !lastErrorTime ||
+          (now.getTime() - lastErrorTime.getTime()) >= ERROR_THROTTLE_MS;
+
         if (shouldLog) {
           if (isTimeoutError) {
             // Timeout errors are expected with slow networks - log at debug level
@@ -908,24 +912,24 @@ export async function startChatWorkers(): Promise<void> {
       });
     }
   }
-  
+
   if (priorityWorker) {
     // Monitor Redis connection state
     const priorityConnection = (priorityWorker as any).connection;
     if (priorityConnection) {
       let lastErrorTime: Date | null = null;
       const ERROR_THROTTLE_MS = 60000; // Only log errors once per minute
-      
+
       priorityConnection.on('error', (err: any) => {
         const errorMessage = err?.message || String(err) || 'Unknown error';
-        const isTimeoutError = errorMessage.includes('timeout') || 
-                              errorMessage.includes('Command timed out');
-        
+        const isTimeoutError = errorMessage.includes('timeout') ||
+          errorMessage.includes('Command timed out');
+
         // Throttle error logging to prevent spam
         const now = new Date();
-        const shouldLog = !lastErrorTime || 
-                         (now.getTime() - lastErrorTime.getTime()) >= ERROR_THROTTLE_MS;
-        
+        const shouldLog = !lastErrorTime ||
+          (now.getTime() - lastErrorTime.getTime()) >= ERROR_THROTTLE_MS;
+
         if (shouldLog) {
           if (isTimeoutError) {
             // Timeout errors are expected with slow networks - log at debug level
@@ -943,7 +947,7 @@ export async function startChatWorkers(): Promise<void> {
       });
     }
   }
-  
+
   logger.info('✅ Chat queue workers started');
 }
 
@@ -958,12 +962,12 @@ export async function stopChatWorkers(): Promise<void> {
   if (priorityWorker) {
     await priorityWorker.close();
   }
-  
+
   if (AppDataSource.isInitialized) {
     await AppDataSource.destroy();
     logger.info('✅ Database connection closed');
   }
-  
+
   logger.info('✅ Chat queue workers stopped');
 }
 
@@ -976,12 +980,12 @@ if (require.main === module) {
     logger.error('❌ Failed to start chat workers:', error);
     process.exit(1);
   });
-  
+
   // Graceful shutdown
   process.on('SIGTERM', () => {
     stopChatWorkers().then(() => process.exit(0));
   });
-  
+
   process.on('SIGINT', () => {
     stopChatWorkers().then(() => process.exit(0));
   });

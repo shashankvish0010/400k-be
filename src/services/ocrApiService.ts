@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import path from 'node:path';
 import logger from '../utils/logger';
+import { ocrJobTracker } from './ocrJobTracker';
 
 const API_BASE = process.env.OCR_API_BASE || ' https://api.aizenocr.com';
 const API_TOKEN = process.env.OCR_API_TOKEN || '';
@@ -72,7 +73,7 @@ type JobResult = OCRImageResult | OCRPdfResult;
 async function uploadImage(filePath: string): Promise<string> {
   const formData = new FormData();
   const stream = fsSync.createReadStream(filePath);
-  
+
   formData.append('file', stream, {
     filename: path.basename(filePath),
     contentType: 'image/jpeg', // Default, API should detect
@@ -101,7 +102,7 @@ async function uploadImage(filePath: string): Promise<string> {
 
     // Handle nested response structure: data.data.job_id or data.job_id
     const jobId = response.data?.data?.job_id || response.data?.job_id;
-    
+
     if (!jobId) {
       logger.error('❌ OCR API response missing job_id:', response.data);
       throw new Error(`OCR API did not return a job_id. Response: ${JSON.stringify(response.data)}`);
@@ -129,7 +130,7 @@ async function uploadImage(filePath: string): Promise<string> {
 async function uploadPdf(filePath: string, dpi: number = 300): Promise<string> {
   const formData = new FormData();
   const stream = fsSync.createReadStream(filePath);
-  
+
   formData.append('file', stream, {
     filename: path.basename(filePath),
     contentType: 'application/pdf',
@@ -160,7 +161,7 @@ async function uploadPdf(filePath: string, dpi: number = 300): Promise<string> {
 
     // Handle nested response structure: data.data.job_id or data.job_id
     const jobId = response.data?.data?.job_id || response.data?.job_id;
-    
+
     if (!jobId) {
       logger.error('❌ OCR API response missing job_id:', response.data);
       throw new Error(`OCR API did not return a job_id. Response: ${JSON.stringify(response.data)}`);
@@ -200,7 +201,7 @@ async function pollJobResult(
     attempt++;
     try {
       logger.info(`⏳ Polling job ${jobId} - Attempt ${attempt}...`);
-      
+
       const { data: statusData } = await axios.get<JobResponse>(
         `${API_BASE}/${endpoint}/job/${jobId}`,
         {
@@ -229,20 +230,20 @@ async function pollJobResult(
       // Check if job is completed/successful
       if (isSuccess) {
         logger.info(`✅ Job ${jobId} completed! Extracting result...`);
-        
+
         // For images, text might be directly in the status response
         if (type === 'ocr' && actualData?.text) {
           logger.info(`📥 OCR API Result (from status response) for job ${jobId}:`, {
             textLength: actualData.text.length,
             textPreview: actualData.text.substring(0, 200) + (actualData.text.length > 200 ? '...' : '')
           });
-          
+
           return {
             text: actualData.text,
             status: 'completed'
           } as OCRImageResult;
         }
-        
+
         // For PDFs or if text not in status, fetch from result endpoint
         logger.info(`📥 Fetching result from /result endpoint for job ${jobId}...`);
         const { data: resultResponse } = await axios.get<any>(
@@ -253,7 +254,7 @@ async function pollJobResult(
             },
           }
         );
-        
+
         logger.info(`📥 OCR API Result Response for job ${jobId}:`, {
           status: resultResponse?.status,
           data: resultResponse
@@ -261,7 +262,7 @@ async function pollJobResult(
 
         // Handle nested response structure: resultResponse.data or resultResponse
         const resultData = resultResponse?.data || resultResponse;
-        
+
         // For images, if text is in resultData directly
         if (type === 'ocr' && resultData?.text) {
           return {
@@ -269,7 +270,7 @@ async function pollJobResult(
             status: 'completed'
           } as OCRImageResult;
         }
-        
+
         logger.info(`✅ Retrieved result for job ${jobId}`);
         return resultData;
       }
@@ -281,7 +282,7 @@ async function pollJobResult(
       // Still processing (queued, processing, started, etc.), wait before next poll
       logger.info(`⏸️ Job ${jobId} still ${actualStatus}, waiting ${pollInterval}ms before next poll...`);
       await new Promise(resolve => setTimeout(resolve, pollInterval));
-      
+
     } catch (error: any) {
       logger.error(`❌ Error polling job ${jobId} (attempt ${attempt}):`, {
         message: error.message,
@@ -310,12 +311,30 @@ async function pollJobResult(
  * Process image with OCR API
  * Returns extracted text
  * Deletes file immediately after upload
+ * @param filePath - Path to the image file
+ * @param ourJobId - Optional Redis job ID for status tracking
+ * @param s3Key - Optional S3 key for tracking
  */
-export async function ocrImage(filePath: string): Promise<string> {
-  logger.info(`📤 Uploading image to OCR API: ${filePath}`);
-  
-  const jobId = await uploadImage(filePath);
-  logger.info(`✅ Image uploaded, job ID: ${jobId}`);
+export async function ocrImage(filePath: string, ourJobId?: string, s3Key?: string): Promise<string> {
+  logger.info(`📤 Uploading image to OCR API: ${filePath}${ourJobId ? ` (job: ${ourJobId})` : ''}`);
+
+  const aizenJobId = await uploadImage(filePath);
+  logger.info(`✅ Image uploaded, AizenOCR job ID: ${aizenJobId}`);
+
+  // Get file size before deletion
+  let fileSizeBytes = 0;
+  try {
+    const stats = await fs.stat(filePath);
+    fileSizeBytes = stats.size;
+  } catch (e) {
+    // Ignore if file doesn't exist
+  }
+
+  // Register with tracker for async polling if ourJobId provided
+  if (ourJobId) {
+    ocrJobTracker.addJob(aizenJobId, filePath, 'image', s3Key || filePath, fileSizeBytes, ourJobId);
+    logger.info(`📝 Registered OCR job ${aizenJobId} with tracker for async polling`);
+  }
 
   // Delete file immediately after upload
   try {
@@ -325,13 +344,13 @@ export async function ocrImage(filePath: string): Promise<string> {
     logger.warn(`⚠️ Could not delete image file after upload: ${cleanupError.message}`);
   }
 
-  // Poll for result
-  const result = await pollJobResult(jobId, 'ocr');
-  
+  // Poll for result synchronously (blocking)
+  const result = await pollJobResult(aizenJobId, 'ocr');
+
   if (result.status === 'completed' && 'text' in result) {
     return result.text;
   }
-  
+
   throw new Error('OCR job completed but no text found');
 }
 
@@ -339,12 +358,31 @@ export async function ocrImage(filePath: string): Promise<string> {
  * Process PDF with OCR API using hybrid-extract
  * Returns extracted text from all pages
  * Deletes file immediately after upload
+ * @param filePath - Path to the PDF file
+ * @param dpi - DPI for OCR processing (default: 300)
+ * @param ourJobId - Optional Redis job ID for status tracking
+ * @param s3Key - Optional S3 key for tracking
  */
-export async function ocrPdf(filePath: string, dpi: number = 300): Promise<string> {
-  logger.info(`📤 Uploading PDF to OCR API: ${filePath}`);
-  
-  const jobId = await uploadPdf(filePath, dpi);
-  logger.info(`✅ PDF uploaded, job ID: ${jobId}`);
+export async function ocrPdf(filePath: string, dpi: number = 300, ourJobId?: string, s3Key?: string): Promise<string> {
+  logger.info(`📤 Uploading PDF to OCR API: ${filePath}${ourJobId ? ` (job: ${ourJobId})` : ''}`);
+
+  const aizenJobId = await uploadPdf(filePath, dpi);
+  logger.info(`✅ PDF uploaded, AizenOCR job ID: ${aizenJobId}`);
+
+  // Get file size before deletion
+  let fileSizeBytes = 0;
+  try {
+    const stats = await fs.stat(filePath);
+    fileSizeBytes = stats.size;
+  } catch (e) {
+    // Ignore if file doesn't exist
+  }
+
+  // Register with tracker for async polling if ourJobId provided
+  if (ourJobId) {
+    ocrJobTracker.addJob(aizenJobId, filePath, 'pdf', s3Key || filePath, fileSizeBytes, ourJobId);
+    logger.info(`📝 Registered OCR job ${aizenJobId} with tracker for async polling`);
+  }
 
   // Delete file immediately after upload
   try {
@@ -354,19 +392,19 @@ export async function ocrPdf(filePath: string, dpi: number = 300): Promise<strin
     logger.warn(`⚠️ Could not delete PDF file after upload: ${cleanupError.message}`);
   }
 
-  // Poll for result
-  const result = await pollJobResult(jobId, 'pdf');
-  
+  // Poll for result synchronously (blocking)
+  const result = await pollJobResult(aizenJobId, 'pdf');
+
   if (result.status === 'completed' && 'pages' in result) {
     // Extract text from all pages
     const allText = result.pages
       .sort((a, b) => a.page_number - b.page_number)
       .map(page => page.text)
       .join('\n\n');
-    
+
     return allText || result.full_text || '';
   }
-  
+
   throw new Error('PDF OCR job completed but no text found');
 }
 

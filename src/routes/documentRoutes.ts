@@ -11,17 +11,17 @@ import { GetObjectCommand } from '@aws-sdk/client-s3';
 import path from 'path';
 import os from 'os';
 import fs from 'fs/promises';
-import { 
-  searchChunksByVector, 
-  searchChunksByText, 
-  searchChunksHybrid, 
-  searchDocuments, 
-  getDocumentChunks, 
-  deleteDocumentChunks, 
+import {
+  searchChunksByVector,
+  searchChunksByText,
+  searchChunksHybrid,
+  searchDocuments,
+  getDocumentChunks,
+  deleteDocumentChunks,
   getSearchStats,
   getAllChunksForReindexing,
   updateChunkS3Url,
-  SearchOptions 
+  SearchOptions
 } from '../services/searchService';
 import aiService from '../services/aiService';
 import { getDraftingPrompt, getRedraftingPrompt } from '../prompts/documentPrompts';
@@ -31,6 +31,8 @@ import { convertImageBufferToJpeg } from '../services/textExtractors';
 import { extractText } from '../services/textExtractors';
 import { SummaryService } from '../services/summaryService';
 import logger from '../utils/logger';
+import { jobStatusService, JobStage } from '../services/jobStatusService';
+import { getS3BucketForRole } from '../utils/roleBasedConfig';
 
 // Extend Request type to include user
 interface AuthenticatedRequest extends Request {
@@ -60,31 +62,31 @@ function extractFileNameFromS3Key(s3Key: string | undefined | null): string | un
   const keyParts = s3Key.split('/');
   const fileNameFromKey = keyParts[keyParts.length - 1];
   if (!fileNameFromKey || fileNameFromKey === s3Key) return undefined;
-  
+
   // Try to extract filename from UUID-filename pattern
   const uuidMatch = fileNameFromKey.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-(.+)$/i);
   if (uuidMatch && uuidMatch[1]) {
     return uuidMatch[1];
   }
-  
+
   // Use the key as filename if it looks like a file
   if (fileNameFromKey.includes('.')) {
     return fileNameFromKey;
   }
-  
+
   return undefined;
 }
 
-// Public upload endpoint: single file field name "document"
-router.post('/upload', upload.single('document'), async (req, res) => {
+// Protected upload endpoint with role-based bucket selection
+router.post('/upload', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     logger.info('📤 Upload request received');
-    
+
     if (!req.file) {
       logger.info('❌ No file uploaded');
       return res.status(400).json({ success: false, message: 'No file uploaded. Use field name "document".' });
     }
-    
+
     if (!process.env.AWS_S3_BUCKET) {
       logger.info('❌ S3 bucket not configured');
       return res.status(503).json({ success: false, message: 'S3 is not configured' });
@@ -100,21 +102,52 @@ router.post('/upload', upload.single('document'), async (req, res) => {
 
     const file = req.file;
     const isFolderUpload = req.body.isFolderUpload === 'true';
-    
+
     // Extract and normalize folder path
     const folderPath = req.body.folderPath || '';
     const normalizedFolderPath = folderPath && !folderPath.endsWith('/') ? folderPath + '/' : folderPath;
     const sanitizedFileName = file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_');
-    
+
     // Create object key based on upload type
     // Folders go to root, individual files go to documents/
-    const objectKey = isFolderUpload 
+    const objectKey = isFolderUpload
       ? `${normalizedFolderPath}${uuidv4()}-${sanitizedFileName}`
       : `documents/${normalizedFolderPath}${uuidv4()}-${sanitizedFileName}`;
 
-    logger.info('☁️ Uploading to S3:', objectKey);
-    await uploadBufferToS3(objectKey, file.buffer, file.mimetype);
+    // Get user role and select appropriate bucket
+    const userRole = (req as any).user?.role;
+    const bucket = getS3BucketForRole(userRole);
+    logger.info(`🪣 Using bucket for role ${userRole || 'default'}: ${bucket}`);
+
+    // Create job tracking for this upload
+    const jobId = await jobStatusService.createJob({
+      objectKey,
+      fileName: sanitizedFileName,
+      tenantId: (req as any).user?.tenantId || 'default',
+      fileSize: file.size,
+      contentType: file.mimetype
+    });
+
+    logger.info(`☁️ Uploading to S3: ${objectKey}, jobId: ${jobId}`);
+    await uploadBufferToS3(objectKey, file.buffer, file.mimetype, bucket);
     logger.info('✅ S3 upload successful');
+
+    // Update job status to queued (ready for processing)
+    await jobStatusService.updateJobStatus(jobId, JobStage.QUEUED);
+
+    // Enqueue message to SQS for worker processing
+    logger.info('📨 Enqueuing file for processing...');
+    await enqueueIngest({
+      type: 'INGEST_OBJECT',
+      bucket: bucket,
+      key: objectKey,
+      contentType: file.mimetype,
+      jobId: jobId,
+      tenantId: (req as any).user?.tenantId || 'default',
+      createdByUserId: (req as any).user?.userId || null,
+      userRole: userRole
+    });
+    logger.info('✅ File enqueued for processing');
 
     logger.info('🎉 Upload completed successfully');
     return res.status(201).json({
@@ -122,6 +155,7 @@ router.post('/upload', upload.single('document'), async (req, res) => {
       message: 'File uploaded successfully',
       data: {
         objectKey,
+        jobId,
         contentType: file.mimetype,
         size: file.size,
       },
@@ -136,12 +170,12 @@ router.post('/upload', upload.single('document'), async (req, res) => {
 router.post('/upload-and-process', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     logger.info('📤 Upload and process request received');
-    
+
     if (!req.file) {
       logger.info('❌ No file uploaded');
       return res.status(400).json({ success: false, message: 'No file uploaded. Use field name "document".' });
     }
-    
+
     if (!process.env.AWS_S3_BUCKET) {
       logger.info('❌ S3 bucket not configured');
       return res.status(503).json({ success: false, message: 'S3 is not configured' });
@@ -154,7 +188,7 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
     });
 
     const file = req.file;
-    
+
     // Validate file size (100MB limit)
     if (file.size > 100 * 1024 * 1024) {
       return res.status(413).json({
@@ -164,7 +198,7 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
         fileName: file.originalname
       });
     }
-    
+
     // Validate file type - match upload page supported types
     const allowedTypes = [
       'application/pdf',
@@ -180,7 +214,7 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
       'image/jpeg',
       'image/png',
     ];
-    
+
     if (!allowedTypes.includes(file.mimetype)) {
       return res.status(400).json({
         success: false,
@@ -190,7 +224,7 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
         receivedType: file.mimetype
       });
     }
-    
+
     // Validate file name
     if (!file.originalname || file.originalname.trim().length === 0) {
       return res.status(400).json({
@@ -199,20 +233,23 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
         error: 'Empty file name'
       });
     }
-    
+
     const docId = uuidv4();
     const objectKey = `documents/${docId}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
 
+    const userRole = (req as any).user?.role;
+    const bucket = getS3BucketForRole(userRole);
+
     logger.info('☁️ Uploading to S3:', objectKey);
-    await uploadBufferToS3(objectKey, file.buffer, file.mimetype);
+    await uploadBufferToS3(objectKey, file.buffer, file.mimetype, bucket);
     logger.info('✅ S3 upload successful');
 
     // Extract text from the document
     const contentType = file.mimetype || 'application/pdf';
     logger.info(`🔍 Extracting text from ${contentType} file...`);
-    
+
     const extractResult = await extractText(file.buffer, contentType, file.originalname);
-    
+
     if (!extractResult.text || extractResult.text.trim().length === 0) {
       return res.status(400).json({
         success: false,
@@ -231,7 +268,7 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
     // Create a single chunk for the entire document
     const chunkId = uuidv4();
     const now = new Date().toISOString();
-    
+
     // Generate S3 URL
     const s3Url = await getS3DownloadUrl(objectKey, 86400); // 24 hour expiry
 
@@ -274,11 +311,11 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
     });
   } catch (error: any) {
     logger.error('❌ Upload and process error:', error);
-    
+
     // Provide more specific error messages based on the error type
     let errorMessage = 'Upload and process failed';
     let statusCode = 500;
-    
+
     if (error.message?.includes('S3')) {
       errorMessage = 'Failed to upload file to storage. Please try again.';
       statusCode = 503;
@@ -298,10 +335,10 @@ router.post('/upload-and-process', upload.single('document'), authenticateToken,
       errorMessage = 'Unsupported file format. Please upload PDF, DOC, DOCX, TXT, or CSV files.';
       statusCode = 400;
     }
-    
-    return res.status(statusCode).json({ 
-      success: false, 
-      message: errorMessage, 
+
+    return res.status(statusCode).json({
+      success: false,
+      message: errorMessage,
       error: error?.message,
       fileName: req.file?.originalname || 'Unknown'
     });
@@ -322,11 +359,11 @@ router.get('/', (req, res) => {
 router.post('/search/vector', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
-    
+
     if (!query) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Query is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Query is required'
       });
     }
 
@@ -350,10 +387,10 @@ router.post('/search/vector', authenticateToken, async (req: AuthenticatedReques
     });
   } catch (error: any) {
     logger.error('Vector search error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Vector search failed', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Vector search failed',
+      error: error?.message
     });
   }
 });
@@ -361,11 +398,11 @@ router.post('/search/vector', authenticateToken, async (req: AuthenticatedReques
 router.post('/search/text', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
-    
+
     if (!query) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Query is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Query is required'
       });
     }
 
@@ -385,10 +422,10 @@ router.post('/search/text', authenticateToken, async (req: AuthenticatedRequest,
     });
   } catch (error: any) {
     logger.error('Text search error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Text search failed', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Text search failed',
+      error: error?.message
     });
   }
 });
@@ -396,11 +433,11 @@ router.post('/search/text', authenticateToken, async (req: AuthenticatedRequest,
 router.post('/search/hybrid', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
-    
+
     if (!query) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Query is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Query is required'
       });
     }
 
@@ -424,10 +461,10 @@ router.post('/search/hybrid', authenticateToken, async (req: AuthenticatedReques
     });
   } catch (error: any) {
     logger.error('Hybrid search error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Hybrid search failed', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Hybrid search failed',
+      error: error?.message
     });
   }
 });
@@ -435,11 +472,11 @@ router.post('/search/hybrid', authenticateToken, async (req: AuthenticatedReques
 router.post('/search/documents', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query, options = {} } = req.body;
-    
+
     if (!query) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Query is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Query is required'
       });
     }
 
@@ -459,10 +496,10 @@ router.post('/search/documents', authenticateToken, async (req: AuthenticatedReq
     });
   } catch (error: any) {
     logger.error('Document search error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Document search failed', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Document search failed',
+      error: error?.message
     });
   }
 });
@@ -489,10 +526,10 @@ router.get('/search/document/:docId/chunks', authenticateToken, async (req: Auth
     });
   } catch (error: any) {
     logger.error('Get document chunks error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to get document chunks', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to get document chunks',
+      error: error?.message
     });
   }
 });
@@ -510,10 +547,10 @@ router.delete('/search/document/:docId/chunks', authenticateToken, async (req: A
     });
   } catch (error: any) {
     logger.error('Delete document chunks error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to delete document chunks', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to delete document chunks',
+      error: error?.message
     });
   }
 });
@@ -529,10 +566,10 @@ router.get('/search/stats', authenticateToken, async (req: AuthenticatedRequest,
     });
   } catch (error: any) {
     logger.error('Get search stats error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to get search statistics', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to get search statistics',
+      error: error?.message
     });
   }
 });
@@ -541,16 +578,20 @@ router.get('/search/stats', authenticateToken, async (req: AuthenticatedRequest,
 router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { s3Key, expiresIn = 3600, fileName } = req.body;
-    
+
     if (!s3Key) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'S3 key is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'S3 key is required'
       });
     }
 
+    // Get user role for bucket selection
+    const userRole = (req as any).user?.role;
+    const bucket = getS3BucketForRole(userRole);
+
     // Generate presigned download URL
-    const downloadUrl = await getS3DownloadUrl(s3Key, expiresIn, fileName);
+    const downloadUrl = await getS3DownloadUrl(s3Key, expiresIn, fileName, bucket);
 
     return res.json({
       success: true,
@@ -562,10 +603,10 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
     });
   } catch (error: any) {
     logger.error('Generate download URL error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to generate download URL', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to generate download URL',
+      error: error?.message
     });
   }
 });
@@ -574,11 +615,11 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
 router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { s3Key, expiresIn = 3600 } = req.body;
-    
+
     if (!s3Key) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'S3 key is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'S3 key is required'
       });
     }
 
@@ -588,14 +629,16 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
 
     if (isTiffImage) {
       // For TIF files, convert to JPEG and return as data URL
+      const userRole = (req as any).user?.role;
+      const bucketName = getS3BucketForRole(userRole);
+
       try {
         // Download the TIF file from S3
-        const bucketName = process.env.AWS_S3_BUCKET || process.env.S3_BUCKET || 'lawfirm-docs';
         const getObjectCommand = new GetObjectCommand({
           Bucket: bucketName,
           Key: s3Key
         });
-        
+
         const s3Response = await s3Client.send(getObjectCommand);
         if (!s3Response.Body) {
           throw new Error('Failed to download file from S3');
@@ -610,7 +653,7 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
 
         // Convert TIF to JPEG using sharp (preferred) or fallback to ImageMagick
         const sharp = await import('sharp').catch(() => null);
-        
+
         let jpegBuffer: Buffer;
         if (sharp && sharp.default) {
           // Use sharp to convert buffer directly (preferred method)
@@ -624,18 +667,18 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
           logger.info('⚠️ Sharp not available, using ImageMagick fallback...');
           const tempInputPath = path.join(os.tmpdir(), `tif-input-${uuidv4()}.tmp`);
           const tempOutputPath = path.join(os.tmpdir(), `preview-${uuidv4()}.jpg`);
-          
+
           await fs.writeFile(tempInputPath, imageBuffer);
-          
+
           // Use convertImageBufferToJpeg function
           await convertImageBufferToJpeg(imageBuffer, tempOutputPath);
-          
+
           // Read the converted JPEG
           jpegBuffer = await fs.readFile(tempOutputPath);
-          
+
           // Cleanup temp files
-          await fs.unlink(tempInputPath).catch(() => {});
-          await fs.unlink(tempOutputPath).catch(() => {});
+          await fs.unlink(tempInputPath).catch(() => { });
+          await fs.unlink(tempOutputPath).catch(() => { });
         }
 
         // Convert buffer to base64 data URL
@@ -655,7 +698,7 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
       } catch (conversionError: any) {
         logger.error('TIF conversion error:', conversionError);
         // Fallback to regular presigned URL if conversion fails
-        const previewUrl = await getPresignedGetUrl(s3Key, expiresIn);
+        const previewUrl = await getPresignedGetUrl(s3Key, expiresIn, bucketName);
         return res.json({
           success: true,
           data: {
@@ -670,7 +713,9 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
     }
 
     // For non-TIF files, generate presigned URL normally
-    const previewUrl = await getPresignedGetUrl(s3Key, expiresIn);
+    const userRole = (req as any).user?.role;
+    const bucketName = getS3BucketForRole(userRole);
+    const previewUrl = await getPresignedGetUrl(s3Key, expiresIn, bucketName);
 
     return res.json({
       success: true,
@@ -682,10 +727,10 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
     });
   } catch (error: any) {
     logger.error('Generate preview URL error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to generate preview URL', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to generate preview URL',
+      error: error?.message
     });
   }
 });
@@ -693,27 +738,27 @@ router.post('/preview-url', authenticateToken, async (req: AuthenticatedRequest,
 // Draft/Redraft a document based on S3 URLs and context
 router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    const { 
-      s3Urls, 
-      context, 
-      documentType, 
-      instructions, 
+    const {
+      s3Urls,
+      context,
+      documentType,
+      instructions,
       outputFormat = 'markdown',
-      includeReferences = true 
+      includeReferences = true
     } = req.body;
-    
+
     // Allow empty S3 URLs if context contains extracted text
     if (!s3Urls || !Array.isArray(s3Urls)) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'S3 URLs must be an array' 
+      return res.status(400).json({
+        success: false,
+        message: 'S3 URLs must be an array'
       });
     }
 
     if (!context || !instructions) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Context and instructions are required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Context and instructions are required'
       });
     }
 
@@ -721,9 +766,9 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
 
     // Check if we have extracted text in context (from frontend text extraction)
     const hasExtractedText = context.includes('Extracted text from uploaded file:');
-    
+
     let documentsText = '';
-    
+
     if (hasExtractedText) {
       // Use the extracted text from context instead of processing S3 URLs
       logger.info('📄 Using extracted text from context (no S3 processing needed)');
@@ -742,16 +787,18 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
       for (let i = 0; i < s3Urls.length; i++) {
         const s3Key = s3Urls[i];
         try {
-          logger.info(`📄 Processing document ${i + 1}/${s3Urls.length}: ${s3Key}`);
-          
+          // Get user role for bucket selection
+          const userRole = (req as any).user?.role;
+          const bucketName = getS3BucketForRole(userRole);
+
           // Get the file from S3
           const getObjectCommand = new GetObjectCommand({
-            Bucket: process.env.AWS_S3_BUCKET as string,
+            Bucket: bucketName,
             Key: s3Key
           });
 
           const s3Response = await s3Client.send(getObjectCommand);
-          
+
           if (!s3Response.Body) {
             logger.warn(`⚠️ File not found in S3: ${s3Key}`);
             continue;
@@ -767,7 +814,7 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
           // Extract text from the document
           const contentType = s3Response.ContentType || 'application/pdf';
           const extractResult = await extractText(fileBuffer, contentType, s3Key.split('/').pop());
-          
+
           if (extractResult.text && extractResult.text.trim().length > 0) {
             documentContents.push(extractResult.text);
             documentMetadata.push({
@@ -847,10 +894,10 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
     });
   } catch (error: any) {
     logger.error('Document drafting error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to draft document', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to draft document',
+      error: error?.message
     });
   }
 });
@@ -858,31 +905,31 @@ router.post('/draft', authenticateToken, async (req: AuthenticatedRequest, res: 
 // Redraft an existing document based on S3 URLs and context
 router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
-    const { 
+    const {
       originalDocumentS3Key,
-      referenceS3Urls = [], 
-      context, 
-      instructions, 
-      documentType, 
+      referenceS3Urls = [],
+      context,
+      instructions,
+      documentType,
       outputFormat = 'markdown',
       includeReferences = true,
       preserveStructure = false
     } = req.body;
-    
+
     // Allow empty originalDocumentS3Key if context contains extracted text
     const hasExtractedText = context.includes('Extracted text from uploaded file:');
-    
+
     if (!originalDocumentS3Key && !hasExtractedText) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Either original document S3 key or extracted text in context is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Either original document S3 key or extracted text in context is required'
       });
     }
 
     if (!context || !instructions) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Context and instructions are required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Context and instructions are required'
       });
     }
 
@@ -917,43 +964,46 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
       };
     } else if (originalDocumentS3Key) {
       // Extract text from S3 document (legacy flow)
+      const userRole = (req as any).user?.role;
+      const bucketName = getS3BucketForRole(userRole);
+
       try {
-      const getObjectCommand = new GetObjectCommand({
-        Bucket: process.env.AWS_S3_BUCKET as string,
-        Key: originalDocumentS3Key
-      });
+        const getObjectCommand = new GetObjectCommand({
+          Bucket: bucketName,
+          Key: originalDocumentS3Key
+        });
 
-      const s3Response = await s3Client.send(getObjectCommand);
-      
-      if (!s3Response.Body) {
-        throw new Error('Original document not found in S3');
-      }
+        const s3Response = await s3Client.send(getObjectCommand);
 
-      // Convert stream to buffer
-      const chunks: Buffer[] = [];
-      for await (const chunk of s3Response.Body as any) {
-        chunks.push(chunk);
-      }
-      const fileBuffer = Buffer.concat(chunks);
+        if (!s3Response.Body) {
+          throw new Error('Original document not found in S3');
+        }
 
-      // Extract text from the original document
-      const contentType = s3Response.ContentType || 'application/pdf';
-      const extractResult = await extractText(fileBuffer, contentType, originalDocumentS3Key.split('/').pop());
-      
-      if (!extractResult.text || extractResult.text.trim().length === 0) {
-        throw new Error('Could not extract text from original document');
-      }
+        // Convert stream to buffer
+        const chunks: Buffer[] = [];
+        for await (const chunk of s3Response.Body as any) {
+          chunks.push(chunk);
+        }
+        const fileBuffer = Buffer.concat(chunks);
 
-      originalDocumentText = extractResult.text;
-      originalDocumentMetadata = {
-        s3Key: originalDocumentS3Key,
-        fileName: originalDocumentS3Key.split('/').pop() || 'Unknown',
-        contentType,
-        length: extractResult.text.length,
-        extractedAt: new Date().toISOString()
-      };
+        // Extract text from the original document
+        const contentType = s3Response.ContentType || 'application/pdf';
+        const extractResult = await extractText(fileBuffer, contentType, originalDocumentS3Key.split('/').pop());
 
-      logger.info(`✅ Extracted ${extractResult.text.length} characters from original document`);
+        if (!extractResult.text || extractResult.text.trim().length === 0) {
+          throw new Error('Could not extract text from original document');
+        }
+
+        originalDocumentText = extractResult.text;
+        originalDocumentMetadata = {
+          s3Key: originalDocumentS3Key,
+          fileName: originalDocumentS3Key.split('/').pop() || 'Unknown',
+          contentType,
+          length: extractResult.text.length,
+          extractedAt: new Date().toISOString()
+        };
+
+        logger.info(`✅ Extracted ${extractResult.text.length} characters from original document`);
       } catch (error: any) {
         logger.error('Error processing original document:', error);
         return res.status(400).json({
@@ -977,15 +1027,17 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
     for (let i = 0; i < referenceS3Urls.length; i++) {
       const s3Key = referenceS3Urls[i];
       try {
-        logger.info(`📄 Processing reference document ${i + 1}/${referenceS3Urls.length}: ${s3Key}`);
-        
+        // Get user role for bucket selection
+        const userRole = (req as any).user?.role;
+        const bucketName = getS3BucketForRole(userRole);
+
         const getObjectCommand = new GetObjectCommand({
-          Bucket: process.env.AWS_S3_BUCKET as string,
+          Bucket: bucketName,
           Key: s3Key
         });
 
         const s3Response = await s3Client.send(getObjectCommand);
-        
+
         if (!s3Response.Body) {
           logger.warn(`⚠️ Reference document not found in S3: ${s3Key}`);
           continue;
@@ -1001,7 +1053,7 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
         // Extract text from the reference document
         const contentType = s3Response.ContentType || 'application/pdf';
         const extractResult = await extractText(fileBuffer, contentType, s3Key.split('/').pop());
-        
+
         if (extractResult.text && extractResult.text.trim().length > 0) {
           referenceContents.push(extractResult.text);
           referenceMetadata.push({
@@ -1068,10 +1120,10 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
     });
   } catch (error: any) {
     logger.error('Document redrafting error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to redraft document', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to redraft document',
+      error: error?.message
     });
   }
 });
@@ -1080,12 +1132,12 @@ router.post('/redraft', authenticateToken, async (req: AuthenticatedRequest, res
 router.post('/summarize-file', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     logger.info('📄 Document summarization request received');
-    
+
     const file = req.file;
     if (!file) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'No file provided' 
+      return res.status(400).json({
+        success: false,
+        message: 'No file provided'
       });
     }
 
@@ -1097,9 +1149,9 @@ router.post('/summarize-file', upload.single('document'), authenticateToken, asy
 
     const userId = (req.user as any)?.id;
     if (!userId) {
-      return res.status(401).json({ 
-        success: false, 
-        message: 'User not authenticated' 
+      return res.status(401).json({
+        success: false,
+        message: 'User not authenticated'
       });
     }
 
@@ -1149,10 +1201,10 @@ router.post('/summarize-file', upload.single('document'), authenticateToken, asy
     });
   } catch (error: any) {
     logger.error('Document summarization error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to start document summarization', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to start document summarization',
+      error: error?.message
     });
   }
 });
@@ -1161,16 +1213,16 @@ router.post('/summarize-file', upload.single('document'), authenticateToken, asy
 router.post('/extract-text', upload.single('document'), authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     logger.info('📄 Text extraction request received');
-    
+
     const file = req.file;
-    
+
     if (!file) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'No file uploaded' 
+      return res.status(400).json({
+        success: false,
+        message: 'No file uploaded'
       });
     }
-    
+
     // File size limit: 10MB
     const MAX_FILE_SIZE = 10 * 1024 * 1024;
     if (file.size > MAX_FILE_SIZE) {
@@ -1185,9 +1237,9 @@ router.post('/extract-text', upload.single('document'), authenticateToken, async
     // Extract text from the document
     const contentType = file.mimetype || 'application/pdf';
     logger.info(`🔍 Extracting text from ${contentType} file...`);
-    
+
     const extractResult = await extractText(file.buffer, contentType, file.originalname);
-    
+
     if (!extractResult.text || extractResult.text.trim().length === 0) {
       return res.status(400).json({
         success: false,
@@ -1197,8 +1249,8 @@ router.post('/extract-text', upload.single('document'), authenticateToken, async
     }
 
     // Check if the extracted text is just an error message
-    if (extractResult.text.includes('Unable to extract text from this PDF') || 
-        extractResult.text.includes('Document too large for OCR processing')) {
+    if (extractResult.text.includes('Unable to extract text from this PDF') ||
+      extractResult.text.includes('Document too large for OCR processing')) {
       return res.status(400).json({
         success: false,
         message: extractResult.text,
@@ -1221,10 +1273,10 @@ router.post('/extract-text', upload.single('document'), authenticateToken, async
     });
   } catch (error: any) {
     logger.error('Text extraction error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to extract text from document', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to extract text from document',
+      error: error?.message
     });
   }
 });
@@ -1233,11 +1285,11 @@ router.post('/extract-text', upload.single('document'), authenticateToken, async
 router.post('/summarize-text', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { text, fileName } = req.body;
-    
+
     if (!text || text.trim().length === 0) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Text content is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Text content is required'
       });
     }
 
@@ -1255,7 +1307,7 @@ router.post('/summarize-text', authenticateToken, async (req: AuthenticatedReque
 
     // Generate summary using AI service
     logger.info(`🤖 Generating summary using AI...`);
-    
+
     const CHUNK_SIZE = 8000;
     const OVERLAP = 200;
     let summary: string;
@@ -1263,7 +1315,7 @@ router.post('/summarize-text', authenticateToken, async (req: AuthenticatedReque
     if (text.length <= CHUNK_SIZE) {
       // Small text - summarize directly
       logger.info(`📝 Document is small (${text.length} chars), summarizing directly...`);
-      
+
       const summaryPrompt = getSummaryPrompt(fileName || 'Document', text);
 
       const summaryResponse = await aiService.chat([
@@ -1277,13 +1329,13 @@ router.post('/summarize-text', authenticateToken, async (req: AuthenticatedReque
     } else {
       // Large text - chunk and summarize
       logger.info(`📦 Document is large (${text.length} chars), chunking for processing...`);
-      
+
       const chunks = [];
       for (let i = 0; i < text.length; i += CHUNK_SIZE - OVERLAP) {
         const chunk = text.slice(i, i + CHUNK_SIZE);
         chunks.push(chunk);
       }
-      
+
       logger.info(`📊 Chunking details:`, {
         textLength: text.length,
         chunkSize: CHUNK_SIZE,
@@ -1293,12 +1345,12 @@ router.post('/summarize-text', authenticateToken, async (req: AuthenticatedReque
         actualChunks: chunks.length,
         chunkSizes: chunks.map(c => c.length)
       });
-      
+
       // Summarize each chunk
       const chunkSummaries = [];
       for (let i = 0; i < chunks.length; i++) {
         logger.info(`🔄 Processing chunk ${i + 1}/${chunks.length}...`);
-        
+
         const chunkPrompt = getChunkSummaryPrompt(fileName || 'Document', chunks[i]);
 
         const chunkResponse = await aiService.chat([
@@ -1310,7 +1362,7 @@ router.post('/summarize-text', authenticateToken, async (req: AuthenticatedReque
 
         chunkSummaries.push(chunkResponse.text);
       }
-      
+
       // Combine chunk summaries into final summary
       logger.info(`🔗 Combining ${chunkSummaries.length} chunk summaries...`);
       const combinedPrompt = getCombinedSummaryPrompt(chunkSummaries);
@@ -1339,10 +1391,10 @@ router.post('/summarize-text', authenticateToken, async (req: AuthenticatedReque
     });
   } catch (error: any) {
     logger.error('Text summarization error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to summarize text', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to summarize text',
+      error: error?.message
     });
   }
 });
@@ -1355,17 +1407,17 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
     logger.info('📁 Request file:', req.file ? 'Present' : 'Not present');
     logger.info('📁 Request headers:', req.headers['content-type']);
     logger.info('📁 Multer error:', (req as any).multerError);
-    
+
     const file = req.file;
-    
+
     if (!file) {
       logger.info('❌ No file uploaded');
-      return res.status(400).json({ 
-        success: false, 
-        message: 'No file uploaded' 
+      return res.status(400).json({
+        success: false,
+        message: 'No file uploaded'
       });
     }
-    
+
     logger.info('📁 File details:', {
       originalname: file.originalname,
       mimetype: file.mimetype,
@@ -1386,9 +1438,9 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
     // Extract text from the document
     const contentType = file.mimetype || 'application/pdf';
     logger.info(`🔍 Extracting text from ${contentType} file...`);
-    
+
     const extractResult = await extractText(file.buffer, contentType, file.originalname);
-    
+
     if (!extractResult.text || extractResult.text.trim().length === 0) {
       return res.status(400).json({
         success: false,
@@ -1398,8 +1450,8 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
     }
 
     // Check if the extracted text is just an error message
-    if (extractResult.text.includes('Unable to extract text from this PDF') || 
-        extractResult.text.includes('Document too large for OCR processing')) {
+    if (extractResult.text.includes('Unable to extract text from this PDF') ||
+      extractResult.text.includes('Document too large for OCR processing')) {
       return res.status(400).json({
         success: false,
         message: extractResult.text,
@@ -1413,9 +1465,9 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
     const text = extractResult.text;
     const CHUNK_SIZE = 4000; // Characters per chunk
     const OVERLAP = 200; // Overlap between chunks
-    
+
     let summary = '';
-    
+
     if (text.length <= CHUNK_SIZE) {
       // Small document - summarize directly
       logger.info(`🤖 Generating summary for small document...`);
@@ -1432,13 +1484,13 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
     } else {
       // Large document - chunk and summarize
       logger.info(`📦 Document is large (${text.length} chars), chunking for processing...`);
-      
+
       const chunks = [];
       for (let i = 0; i < text.length; i += CHUNK_SIZE - OVERLAP) {
         const chunk = text.slice(i, i + CHUNK_SIZE);
         chunks.push(chunk);
       }
-      
+
       logger.info(`📊 Chunking details:`, {
         textLength: text.length,
         chunkSize: CHUNK_SIZE,
@@ -1448,12 +1500,12 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
         actualChunks: chunks.length,
         chunkSizes: chunks.map(c => c.length)
       });
-      
+
       // Summarize each chunk
       const chunkSummaries = [];
       for (let i = 0; i < chunks.length; i++) {
         logger.info(`🔄 Processing chunk ${i + 1}/${chunks.length}...`);
-        
+
         const chunkPrompt = getChunkSummaryPrompt(file.originalname || 'Document', chunks[i]);
 
         const chunkResponse = await aiService.chat([
@@ -1465,7 +1517,7 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
 
         chunkSummaries.push(chunkResponse.text);
       }
-      
+
       // Combine chunk summaries into final summary
       logger.info(`🔗 Combining ${chunkSummaries.length} chunk summaries...`);
       const combinedPrompt = getCombinedSummaryPrompt(chunkSummaries);
@@ -1494,10 +1546,10 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
     });
   } catch (error: any) {
     logger.error('Direct document summarization error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to summarize document', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to summarize document',
+      error: error?.message
     });
   }
 });
@@ -1506,18 +1558,18 @@ router.post('/summarize-upload', upload.single('document'), authenticateToken, a
 router.get('/summary/:uploadItemId', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { uploadItemId } = req.params;
-    
+
     if (!uploadItemId) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Upload item ID is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Upload item ID is required'
       });
     }
 
     // Import the summary service
-    
+
     const summaryData = await SummaryService.getSummary(uploadItemId);
-    
+
     if (!summaryData) {
       return res.status(404).json({
         success: false,
@@ -1531,10 +1583,10 @@ router.get('/summary/:uploadItemId', authenticateToken, async (req: Authenticate
     });
   } catch (error: any) {
     logger.error('Get summary error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to get summary', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to get summary',
+      error: error?.message
     });
   }
 });
@@ -1543,11 +1595,11 @@ router.get('/summary/:uploadItemId', authenticateToken, async (req: Authenticate
 router.get('/summaries', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const userId = (req.user as any)?.id;
-    
+
     if (!userId) {
-      return res.status(401).json({ 
-        success: false, 
-        message: 'User not authenticated' 
+      return res.status(401).json({
+        success: false,
+        message: 'User not authenticated'
       });
     }
 
@@ -1559,10 +1611,10 @@ router.get('/summaries', authenticateToken, async (req: AuthenticatedRequest, re
     });
   } catch (error: any) {
     logger.error('Get summaries error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to get summaries', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to get summaries',
+      error: error?.message
     });
   }
 });
@@ -1572,7 +1624,7 @@ router.get('/debug/s3-fields', async (req: AuthenticatedRequest, res: Response):
   try {
     // Get a few chunks to check S3 fields
     const chunks = await getAllChunksForReindexing(5);
-    
+
     const debugInfo = {
       totalChunks: chunks.length,
       chunksWithS3Url: chunks.filter(c => c.s3_url).length,
@@ -1593,10 +1645,10 @@ router.get('/debug/s3-fields', async (req: AuthenticatedRequest, res: Response):
     });
   } catch (error: any) {
     logger.error('Debug S3 fields error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to check S3 fields', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to check S3 fields',
+      error: error?.message
     });
   }
 });
@@ -1605,13 +1657,13 @@ router.get('/debug/s3-fields', async (req: AuthenticatedRequest, res: Response):
 router.post('/debug/test-search', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { query = "Chung" } = req.body;
-    
+
     logger.info('🔍 Testing search with query:', query);
-    
+
     // First, check if there are any chunks at all
     const allChunks = await getAllChunksForReindexing(10);
     logger.info('🔍 Total chunks in OpenSearch:', allChunks.length);
-    
+
     if (allChunks.length === 0) {
       return res.json({
         success: true,
@@ -1624,16 +1676,16 @@ router.post('/debug/test-search', async (req: AuthenticatedRequest, res: Respons
         }
       });
     }
-    
+
     // Test hybrid search
     const embedding = await aiService.embed(query);
     const queryVector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
-    
+
     const searchResults = await searchChunksHybrid(queryVector, query, {
       size: 5,
       tenantId: req.user?.tenantId
     });
-    
+
     logger.info('🔍 Test search results:', {
       resultCount: searchResults.length,
       results: searchResults.map(r => ({
@@ -1646,7 +1698,7 @@ router.post('/debug/test-search', async (req: AuthenticatedRequest, res: Respons
         textPreview: r.text.substring(0, 100) + '...'
       }))
     });
-    
+
     return res.json({
       success: true,
       data: {
@@ -1659,10 +1711,10 @@ router.post('/debug/test-search', async (req: AuthenticatedRequest, res: Respons
     });
   } catch (error: any) {
     logger.error('Test search error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Test search failed', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Test search failed',
+      error: error?.message
     });
   }
 });
@@ -1671,14 +1723,14 @@ router.post('/debug/test-search', async (req: AuthenticatedRequest, res: Respons
 router.post('/reindex-s3-urls', async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     logger.info('🔄 Starting S3 URL re-indexing process...');
-    
+
     // Get all chunks
     const chunks = await getAllChunksForReindexing(1000);
     logger.info(`📊 Found ${chunks.length} chunks to re-index`);
-    
+
     let updatedCount = 0;
     let skippedCount = 0;
-    
+
     for (const chunk of chunks) {
       try {
         // Skip if already has S3 URL
@@ -1686,22 +1738,22 @@ router.post('/reindex-s3-urls', async (req: AuthenticatedRequest, res: Response)
           skippedCount++;
           continue;
         }
-        
+
         // Generate S3 URL from doc_id (assuming doc_id is the S3 key)
         const s3Url = generateS3Url(chunk.doc_id);
-        
+
         // Update the chunk with S3 URL (without requiring embedding)
         await updateChunkS3Url(chunk.chunk_id, s3Url, chunk.doc_id);
-        
+
         updatedCount++;
-        
+
       } catch (error) {
         logger.error(`❌ Failed to update chunk ${chunk.chunk_id}:`, error);
       }
     }
-    
+
     logger.info(`🎉 Re-indexing completed: ${updatedCount} updated, ${skippedCount} skipped`);
-    
+
     return res.json({
       success: true,
       message: 'S3 URL re-indexing completed',
@@ -1713,10 +1765,10 @@ router.post('/reindex-s3-urls', async (req: AuthenticatedRequest, res: Response)
     });
   } catch (error: any) {
     logger.error('Re-indexing error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to re-index chunks', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to re-index chunks',
+      error: error?.message
     });
   }
 });
@@ -1725,17 +1777,17 @@ router.post('/reindex-s3-urls', async (req: AuthenticatedRequest, res: Response)
 router.post('/reindex-filenames', authenticateToken, async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     logger.info('🔄 Starting filename re-indexing process...');
-    
+
     // Get all chunks
     const chunks = await getAllChunksForReindexing(10000);
     logger.info(`📊 Found ${chunks.length} chunks to check`);
-    
+
     let updatedCount = 0;
     let skippedCount = 0;
     let errorCount = 0;
-    
+
     const uploadItemRepo = AppDataSource.getRepository(UploadItem);
-    
+
     for (const chunk of chunks) {
       try {
         // Skip if already has filename
@@ -1743,9 +1795,9 @@ router.post('/reindex-filenames', authenticateToken, async (req: AuthenticatedRe
           skippedCount++;
           continue;
         }
-        
+
         let originalFileName: string | undefined;
-        
+
         // Try to get from UploadItem by doc_id (if it's a UUID)
         if (chunk.doc_id && UUID_REGEX.test(chunk.doc_id)) {
           const item = await uploadItemRepo.findOne({ where: { id: chunk.doc_id } });
@@ -1753,7 +1805,7 @@ router.post('/reindex-filenames', authenticateToken, async (req: AuthenticatedRe
             originalFileName = item.originalFileName;
           }
         }
-        
+
         // Try to get from UploadItem by s3_key
         if (!originalFileName && chunk.s3_key) {
           const item = await uploadItemRepo.findOne({ where: { objectKey: chunk.s3_key } });
@@ -1761,17 +1813,17 @@ router.post('/reindex-filenames', authenticateToken, async (req: AuthenticatedRe
             originalFileName = item.originalFileName;
           }
         }
-        
+
         // Fallback: extract from s3_key
         if (!originalFileName && chunk.s3_key) {
           originalFileName = extractFileNameFromS3Key(chunk.s3_key);
         }
-        
+
         // Fallback: extract from doc_id if it looks like a path
         if (!originalFileName && chunk.doc_id && chunk.doc_id.includes('/')) {
           originalFileName = extractFileNameFromS3Key(chunk.doc_id);
         }
-        
+
         if (originalFileName && chunk.s3_key) {
           const s3Url = chunk.s3_url || generateS3Url(chunk.s3_key);
           await updateChunkS3Url(chunk.chunk_id, s3Url, chunk.s3_key, originalFileName);
@@ -1781,15 +1833,15 @@ router.post('/reindex-filenames', authenticateToken, async (req: AuthenticatedRe
           skippedCount++;
           logger.info(`⚠️ Could not determine filename for chunk ${chunk.chunk_id}`);
         }
-        
+
       } catch (error) {
         errorCount++;
         logger.error(`❌ Failed to update chunk ${chunk.chunk_id}:`, error);
       }
     }
-    
+
     logger.info(`🎉 Filename re-indexing completed: ${updatedCount} updated, ${skippedCount} skipped, ${errorCount} errors`);
-    
+
     return res.json({
       success: true,
       message: 'Filename re-indexing completed',
@@ -1802,10 +1854,10 @@ router.post('/reindex-filenames', authenticateToken, async (req: AuthenticatedRe
     });
   } catch (error: any) {
     logger.error('Filename re-indexing error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to re-index filenames', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to re-index filenames',
+      error: error?.message
     });
   }
 });
@@ -1816,9 +1868,9 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
     const { s3Key, fileName, docId, expiresIn = 3600 } = req.body;
 
     if (!s3Key && !docId) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Either s3Key or docId is required to generate a download link' 
+      return res.status(400).json({
+        success: false,
+        message: 'Either s3Key or docId is required to generate a download link'
       });
     }
 
@@ -1886,12 +1938,12 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
     if (!resolvedKey && candidateIds.size > 0) {
       for (const id of candidateIds) {
         if (!UUID_REGEX.test(id)) continue;
-        
+
         try {
           const uploadItem = await uploadItemRepo.findOne({ where: { id } });
           if (uploadItem) {
             logger.info(`📄 Found UploadItem for UUID ${id}, objectKey: ${uploadItem.objectKey}`);
-            
+
             // Check if the UploadItem's objectKey exists
             resolvedKey = await ensureKeyExists(uploadItem.objectKey);
             if (resolvedKey) {
@@ -1975,10 +2027,10 @@ router.post('/download-url', authenticateToken, async (req: AuthenticatedRequest
     });
   } catch (error: any) {
     logger.error('Error generating download URL:', error);
-    return res.status(500).json({ 
-      success: false, 
+    return res.status(500).json({
+      success: false,
       message: 'Failed to generate download URL',
-      error: error?.message 
+      error: error?.message
     });
   }
 });

@@ -6,10 +6,10 @@ import { RoutingDecision } from '../../types/ragTypes';
 import { QuerySpec, ConversationContext } from '../../types/queryTransformation';
 import { ChatResponse } from '../../services/aiService';
 import { ProgressCallback, ProgressStep } from '../../types/progressTypes';
-import { 
-  getRelevantMemory, 
-  addDocumentToMemory, 
-  getDocumentsFromMemory 
+import {
+  getRelevantMemory,
+  addDocumentToMemory,
+  getDocumentsFromMemory
 } from '../../services/memoryService';
 import { sanitizeSourceText } from '../../utils/sourceUtils';
 import { trackError } from '../../services/monitoringService';
@@ -55,10 +55,10 @@ async function shouldUseDocumentContext(
     'find', 'show', 'list', 'which', 'what are', 'details', 'specific',
     'from these', 'from those', 'in these', 'in those', 'among these'
   ];
-  
+
   const queryLower = query.toLowerCase();
   const hasFilterKeyword = filterKeywords.some(keyword => queryLower.includes(keyword));
-  
+
   if (hasFilterKeyword) {
     logger.info('📚 Filter/analysis keyword detected - document context needed');
     return true;
@@ -66,7 +66,7 @@ async function shouldUseDocumentContext(
 
   const detailKeywords = ['page', 'section', 'clause', 'paragraph', 'quote', 'exact', 'precise'];
   const hasDetailKeyword = detailKeywords.some(keyword => queryLower.includes(keyword));
-  
+
   if (hasDetailKeyword) {
     logger.info('📚 Detail keyword detected - document context needed');
     return true;
@@ -82,9 +82,9 @@ async function shouldUseDocumentContext(
 function extractKeyFacts(text: string): string[] {
   const sentences = text.split(/[.!?]+/).filter(s => s.trim().length > 20);
   const keyFacts: string[] = [];
-  
+
   const legalKeywords = ['court', 'order', 'judgment', 'case', 'party', 'plaintiff', 'defendant', 'contract', 'agreement', 'clause'];
-  
+
   for (const sentence of sentences.slice(0, 5)) {
     const lowerSentence = sentence.toLowerCase();
     if (legalKeywords.some(keyword => lowerSentence.includes(keyword))) {
@@ -92,11 +92,11 @@ function extractKeyFacts(text: string): string[] {
       if (keyFacts.length >= 5) break;
     }
   }
-  
+
   if (keyFacts.length === 0 && sentences.length > 0) {
     keyFacts.push(...sentences.slice(0, 3).map(s => s.trim().substring(0, 200)));
   }
-  
+
   return keyFacts;
 }
 
@@ -111,13 +111,13 @@ export async function handleWebSearch(
   searchOptions: any
 ): Promise<ChatResponse> {
   logger.info('Using web search with memory context');
-  
+
   const response = await aiService.simpleChat(message, {
     tenantId: user?.tenantId,
     model: searchOptions.model || getDefaultModel(), // Use AI_TYPE-based model, not hardcoded
     ...searchOptions
   });
-  
+
   return response;
 }
 
@@ -130,11 +130,12 @@ export async function handleMemoryResponse(
   routingDecision: RoutingDecision,
   querySpec: QuerySpec,
   conversationHistory: Array<{ type: 'user' | 'assistant'; content: string }>,
-  user: AuthenticatedRequest['user']
+  user: AuthenticatedRequest['user'],
+  bucket?: string
 ): Promise<ChatResponse> {
   logger.info('Answering from memory');
   const memoryContext = sessionId ? await getRelevantMemory(sessionId, message) : null;
-  
+
   if (memoryContext && memoryContext.documents.length > 0) {
     const memoryDocs = routingDecision.memoryReferences && routingDecision.memoryReferences.length > 0 && sessionId
       ? await getDocumentsFromMemory(sessionId, routingDecision.memoryReferences)
@@ -148,16 +149,16 @@ export async function handleMemoryResponse(
 
     let ragContext: any = null;
     let searchResults: any[] = [];
-    
+
     if (needsDocumentContext) {
       logger.info('📚 Document context needed - searching OpenSearch with memory document IDs');
-      
+
       const docIds = memoryDocs.map(doc => doc.docId);
-      
+
       try {
         const queryVector = await aiService.embed(message);
         const vector = Array.isArray(queryVector) ? queryVector[0].vector : queryVector.vector;
-        
+
         searchResults = await searchChunksHybrid(
           vector,
           message,
@@ -170,9 +171,9 @@ export async function handleMemoryResponse(
             }
           }
         );
-        
+
         logger.info(`✅ Found ${searchResults.length} relevant chunks from memory documents`);
-        
+
         if (searchResults.length > 0) {
           ragContext = {
             chunks: searchResults,
@@ -185,7 +186,7 @@ export async function handleMemoryResponse(
     }
 
     const docNamesList = memoryDocs.map(doc => doc.docName).join(', ');
-    let memoryContextText = `## Available Documents in Memory:\n${docNamesList}\n\n## Document Details:\n${memoryDocs.map(doc => 
+    let memoryContextText = `## Available Documents in Memory:\n${docNamesList}\n\n## Document Details:\n${memoryDocs.map(doc =>
       `Document: ${doc.docName} (${doc.docId})\nSummary: ${doc.summary}\nKey Facts: ${doc.keyFacts.join(', ')}`
     ).join('\n\n')}`;
 
@@ -194,7 +195,7 @@ export async function handleMemoryResponse(
       const historyText = recentHistory.map((q, idx) => {
         const isMostRecent = idx === recentHistory.length - 1;
         let text = `${isMostRecent ? '**MOST RECENT QUERY:**\n' : ''}Q: ${q.query}\nA: ${q.response.substring(0, 200)}${q.response.length > 200 ? '...' : ''}`;
-        
+
         if (q.documentsUsed && q.documentsUsed.length > 0) {
           const docNames = q.documentsUsed.map(d => d.docName).join(', ');
           text += `\n**📄 Documents used in this response: ${docNames}**`;
@@ -210,15 +211,15 @@ export async function handleMemoryResponse(
         }
         return text;
       }).join('\n\n---\n\n');
-      
+
       memoryContextText = `${memoryContextText}\n\n## Recent Query History (with document sources):\n${historyText}`;
     }
 
     if (ragContext && ragContext.chunks.length > 0) {
-      const ragText = ragContext.chunks.map((chunk: any) => 
+      const ragText = ragContext.chunks.map((chunk: any) =>
         `[Document: ${chunk.original_file_name || chunk.doc_id}, Page ${chunk.page_number || 'N/A'}]\n${chunk.text?.substring(0, 500) || ''}`
       ).join('\n\n---\n\n');
-      
+
       memoryContextText = `${memoryContextText}\n\n## Detailed Document Content:\n${ragText}`;
     }
 
@@ -234,10 +235,11 @@ export async function handleMemoryResponse(
         },
         filterInstructions: routingDecision.filterInstructions,
         memoryDocuments: memoryDocs,
-        ragContext: ragContext
+        ragContext: ragContext,
+        bucket
       }
     );
-    
+
     // ✅ FIX: Check if response indicates insufficient information and fallback to RAG
     const insufficientInfoIndicators = [
       "don't have enough",
@@ -255,19 +257,19 @@ export async function handleMemoryResponse(
       "memory doesn't contain",
       "memory does not contain"
     ];
-    
+
     const responseLower = response.text.toLowerCase();
-    const indicatesInsufficient = insufficientInfoIndicators.some(indicator => 
+    const indicatesInsufficient = insufficientInfoIndicators.some(indicator =>
       responseLower.includes(indicator)
     );
-    
+
     // Also check if response is very short (likely indicates insufficient info)
     const isTooBrief = response.text.trim().length < 100 && (
-      responseLower.includes("i ") || 
+      responseLower.includes("i ") ||
       responseLower.includes("the ") ||
       responseLower.includes("based on")
     );
-    
+
     if (indicatesInsufficient || (isTooBrief && !ragContext)) {
       logger.warn('⚠️ Memory response indicates insufficient information, falling back to RAG:', {
         indicatesInsufficient,
@@ -275,7 +277,7 @@ export async function handleMemoryResponse(
         responseLength: response.text.length,
         responsePreview: response.text.substring(0, 150)
       });
-      
+
       // Fallback to RAG - need to get session for handleRAGResponse
       if (sessionId) {
         try {
@@ -283,7 +285,7 @@ export async function handleMemoryResponse(
           const session = await sessionRepository.findOne({
             where: { id: sessionId }
           });
-          
+
           if (session) {
             logger.info('🔄 Falling back to RAG for insufficient memory response');
             // Update routing decision to force RAG
@@ -293,7 +295,7 @@ export async function handleMemoryResponse(
               needsExternalRAG: true,
               reasoning: 'Memory response insufficient, falling back to RAG'
             };
-            
+
             // Call handleRAGResponse directly (it's in the same file, exported)
             return await handleRAGResponse(
               message,
@@ -312,19 +314,19 @@ export async function handleMemoryResponse(
         }
       }
     }
-    
+
     return response;
   } else {
     // ✅ FIX: When memory is empty, fallback to RAG instead of returning failure message
     logger.info('⚠️ Memory is empty or has no documents, falling back to RAG');
-    
+
     if (sessionId) {
       try {
         const sessionRepository = AppDataSource.getRepository(ChatSession);
         const session = await sessionRepository.findOne({
           where: { id: sessionId }
         });
-        
+
         if (session) {
           logger.info('🔄 Falling back to RAG - memory is empty');
           // Update routing decision to force RAG
@@ -334,7 +336,7 @@ export async function handleMemoryResponse(
             needsExternalRAG: true,
             reasoning: 'Memory is empty, falling back to RAG'
           };
-          
+
           // Call handleRAGResponse directly (it's in the same file, exported)
           return await handleRAGResponse(
             message,
@@ -351,7 +353,7 @@ export async function handleMemoryResponse(
         logger.error('❌ Failed to fallback to RAG when memory is empty:', fallbackError);
       }
     }
-    
+
     // If fallback fails, return the original failure message
     return {
       text: "I don't have enough context from our previous conversation to answer this question. Could you provide more details or ask me to search for new documents?",
@@ -379,7 +381,7 @@ export async function handleRAGResponse(
   updateProgress?: ProgressCallback
 ): Promise<ChatResponse> {
   logger.info('Performing RAG with clean architecture');
-  
+
   // Determine document filter
   const { docIdFilter, updatedQuerySpec } = determineDocumentFilter(
     querySpec,
@@ -398,7 +400,7 @@ export async function handleRAGResponse(
       details: 'Analyzing query and determining search approach'
     });
   }
-  
+
   const taskPlan = await planTask(message, querySpec, {
     recentMessages: conversationHistory.map(m => ({
       type: m.type,
@@ -407,7 +409,7 @@ export async function handleRAGResponse(
     attachedDocuments: session.attachedDocuments || [],
     activeDocuments: session.attachedDocuments || []
   });
-  
+
   logger.info('📋 Task plan created:', {
     taskType: taskPlan.taskType,
     retrievalStrategy: taskPlan.retrievalStrategy,
@@ -415,7 +417,7 @@ export async function handleRAGResponse(
     complexity: taskPlan.estimatedComplexity,
     requiresAggregation: taskPlan.requiresAggregation
   });
-  
+
   // Store active state for future filter refinements
   if (session.id && taskPlan.taskType !== 'FILTER_REFINEMENT' && taskPlan.taskType !== 'SORT_REFINEMENT') {
     querySpecStateManager.setActiveState(session.id, querySpec, taskPlan);
@@ -431,7 +433,7 @@ export async function handleRAGResponse(
       logger.warn('⚠️ query_text is missing in updatedQuerySpec, preserving original message');
       updatedQuerySpec.query_text = message;
     }
-    
+
     // Step 2: Layer 2 - Retrieve RAG Context (with mandatory merger)
     if (updateProgress) {
       await updateProgress({
@@ -441,7 +443,7 @@ export async function handleRAGResponse(
         details: 'Retrieving relevant document segments'
       });
     }
-    
+
     const cleanRAGContext = await retrieveRAGContext(
       message,
       {
@@ -457,6 +459,7 @@ export async function handleRAGResponse(
         maxResults: displayLimit,
         minScore: searchOptions.minScore ?? 0.6,
         searchType: searchMode === 'document' ? 'text' : (searchOptions.searchType || 'hybrid'),
+        chunksIndex: searchOptions.chunksIndex,
         querySpec: {
           ...updatedQuerySpec,
           query_text: updatedQuerySpec.query_text || message, // Ensure query_text is always set
@@ -472,12 +475,12 @@ export async function handleRAGResponse(
         percentage: 50,
         step: ProgressStep.PROCESSING,
         message: 'Generating response...',
-        details: cleanRAGContext.chunks.length > 0 
+        details: cleanRAGContext.chunks.length > 0
           ? `Processing ${cleanRAGContext.chunks.length} document segments`
           : 'Preparing response'
       });
     }
-    
+
     let response = await generateResponse(
       message,
       cleanRAGContext,
@@ -491,7 +494,8 @@ export async function handleRAGResponse(
         conversationHistory,
         attachedDocuments: session.attachedDocuments || [],
         model: searchOptions.model || getDefaultModel(),
-        progressCallback: updateProgress // Pass progress callback for master-slave updates
+        progressCallback: updateProgress, // Pass progress callback for master-slave updates
+        bucket: searchOptions.bucket
       }
     );
 
@@ -519,32 +523,37 @@ export async function handleRAGResponse(
     // ✅ OPTIMIZATION: Update memory in background (fire-and-forget) to reduce response latency
     // Memory operations don't need to block the response - they can happen asynchronously
     const retrievedDocIds = response.documentMatches?.map((d: any) => d.doc_id || '').filter(Boolean) || [];
-    
+
     // ✅ TypeScript fix: Capture sources array before async function to avoid type narrowing issues
     const sourcesToSave = response.sources && response.sources.length > 0 ? response.sources.slice(0, 10) : [];
-    
+
     if (session.id && sourcesToSave.length > 0) {
       logger.info('💾 Scheduling background memory save:', {
         sessionId: session.id,
         sourcesCount: sourcesToSave.length,
         retrievedDocIdsCount: retrievedDocIds.length
       });
-      
+
       // Fire and forget - don't await, let it run in background
       (async () => {
         try {
-          const savedDocIds = new Set<string>();
-          
-          for (const source of sourcesToSave) {
+          // ✅ OPTIMIZATION: Process document saves in parallel using Promise.all
+          // This reduces post-processing latency from minutes to seconds.
+          const uniqueDocsToSave = new Map<string, any>();
+          for (const s of sourcesToSave) {
+            if (s.doc_id && !uniqueDocsToSave.has(s.doc_id)) {
+              uniqueDocsToSave.set(s.doc_id, s);
+            }
+          }
+
+          await Promise.all(Array.from(uniqueDocsToSave.values()).map(async (source) => {
             const docId = source.doc_id;
-            if (!docId || savedDocIds.has(docId)) continue;
-            
             try {
               const summary = source.text.substring(0, 500) + (source.text.length > 500 ? '...' : '');
               const keyFacts = extractKeyFacts(source.text);
-              
+
               await addDocumentToMemory(
-                session.id,
+                session.id!,
                 docId,
                 source.original_file_name || 'Unknown',
                 summary,
@@ -556,8 +565,6 @@ export async function handleRAGResponse(
                   section_title: source.section_title
                 }
               );
-              
-              savedDocIds.add(docId);
             } catch (error) {
               const errorMessage = error instanceof Error ? error.message : String(error);
               logger.warn('Failed to add document to memory (background):', { docId, error: errorMessage });
@@ -569,8 +576,9 @@ export async function handleRAGResponse(
                 context: { docId, operation: 'addDocumentToMemory' }
               });
             }
-          }
-          logger.info('✅ Background memory save complete');
+          }));
+
+          logger.info(`✅ Background memory save complete (${uniqueDocsToSave.size} docs)`);
         } catch (error) {
           logger.error('❌ Background memory save failed:', error);
         }
@@ -597,7 +605,7 @@ export async function getOrCreateSession(
 
   if (sessionId) {
     const foundSession = await sessionRepo.findOne({
-      where: { 
+      where: {
         id: sessionId,
         user: { id: userId }
       }
@@ -636,19 +644,19 @@ export async function getConversationContext(
   const messageRepo = AppDataSource.getRepository(ChatMessage);
   let conversationContext: ConversationContext | undefined;
   let conversationHistory: Array<{ type: 'user' | 'assistant'; content: string }> = [];
-  
+
   if (sessionId) {
     const recentMessages = await messageRepo.find({
       where: { session: { id: sessionId } },
       order: { createdAt: 'ASC' },
       take: 30,
     });
-    
+
     conversationHistory = recentMessages.map((msg) => ({
       type: msg.type,
       content: msg.content,
     }));
-    
+
     conversationContext = {
       recentMessages: recentMessages.map((msg) => ({
         type: msg.type,
@@ -678,7 +686,7 @@ function determineDocumentFilter(
 ): { docIdFilter: string | undefined; updatedQuerySpec: QuerySpec } {
   let docIdFilter: string | undefined;
   const updatedQuerySpec = { ...querySpec };
-  
+
   if (querySpec.doc_refs && querySpec.doc_refs.length > 0) {
     docIdFilter = querySpec.doc_refs[0];
     logger.debug(`Using doc_ref from QuerySpec:`, {
@@ -724,8 +732,8 @@ function calculateSearchLimits(searchOptions: any): { llmLimit: number; displayL
   const resolvedDisplayLimitCandidate = typeof searchOptions.displayLimit === 'number' && Number.isFinite(searchOptions.displayLimit) && searchOptions.displayLimit > 0
     ? Math.floor(searchOptions.displayLimit)
     : Math.max((typeof searchOptions.maxResults === 'number' && Number.isFinite(searchOptions.maxResults) && searchOptions.maxResults > 0
-        ? Math.floor(searchOptions.maxResults)
-        : 20), 5);
+      ? Math.floor(searchOptions.maxResults)
+      : 20), 5);
   const llmLimit = Math.max(1, resolvedLlmLimit);
   const displayLimit = Math.max(llmLimit, resolvedDisplayLimitCandidate);
 
@@ -751,23 +759,23 @@ export async function saveMessages(
         originalSourcesCount: response.sources?.length || 0,
         originalDocumentMatchesCount: response.documentMatches?.length || 0
       });
-      
+
       let sanitizedSearchOptions = sanitizeSearchOptions(effectiveSearchOptions);
       let sanitizedActiveDocuments = sanitizeActiveDocuments(session.attachedDocuments);
       let sanitizedSources = sanitizeSources(response.sources);
       let sanitizedDocumentMatches = sanitizeDocumentMatches(response.documentMatches);
       let sanitizedUsage = sanitizeUsage(response.usage);
-      
+
       logger.debug('🔧 After initial sanitization:', {
         sanitizedSourcesCount: sanitizedSources?.length || 0,
         sanitizedDocumentMatchesCount: sanitizedDocumentMatches?.length || 0
       });
-      
+
       // Sanitize llmContextChunkIds - ensure it's a clean array of strings
       let sanitizedLlmContextChunkIds = Array.isArray(response.llmContextChunkIds)
         ? response.llmContextChunkIds
-            .filter(id => id !== null && id !== undefined)
-            .map(id => String(id))
+          .filter(id => id !== null && id !== undefined)
+          .map(id => String(id))
         : undefined;
 
       // Apply deep sanitization as final pass to catch any edge cases
@@ -778,7 +786,7 @@ export async function saveMessages(
       sanitizedDocumentMatches = sanitizeForJSON(sanitizedDocumentMatches);
       sanitizedUsage = sanitizeForJSON(sanitizedUsage);
       sanitizedLlmContextChunkIds = sanitizeForJSON(sanitizedLlmContextChunkIds);
-      
+
       logger.debug('🔧 After deep sanitization:', {
         finalSourcesCount: sanitizedSources?.length || 0,
         finalDocumentMatchesCount: sanitizedDocumentMatches?.length || 0
@@ -810,18 +818,18 @@ export async function saveMessages(
       }
 
       // Create and save user message
-    const userMsg = messageRepo.create({
-      session,
-      user: { id: userId } as any,
-      type: 'user',
-      content: userMessage,
-        metadata: { 
-          searchOptions: sanitizedSearchOptions 
+      const userMsg = messageRepo.create({
+        session,
+        user: { id: userId } as any,
+        type: 'user',
+        content: userMessage,
+        metadata: {
+          searchOptions: sanitizedSearchOptions
         },
         activeDocuments: sanitizedActiveDocuments
       });
-      
-    await messageRepo.save(userMsg);
+
+      await messageRepo.save(userMsg);
       logger.debug('✅ User message saved successfully');
 
       // Create and save AI message
@@ -833,13 +841,13 @@ export async function saveMessages(
         documentMatches: sanitizedDocumentMatches,
         llmContextChunkIds: sanitizedLlmContextChunkIds
       };
-      
+
       // Final validation and forced JSON serialization/parsing to ensure clean JSONB
       // This forces TypeORM to receive already-validated JSON that PostgreSQL will accept
       let finalSources: any = null;
       let finalMetadata: any = null;
       let finalActiveDocuments: any = null;
-      
+
       try {
         // Force stringify/parse cycle to ensure clean JSON
         if (sanitizedSources) {
@@ -847,11 +855,11 @@ export async function saveMessages(
           finalSources = JSON.parse(sourcesJson);
           logger.debug(`✅ Sources validated: ${finalSources.length} sources`);
         }
-        
+
         const metadataJson = JSON.stringify(aiMetadata);
         finalMetadata = JSON.parse(metadataJson);
         logger.debug('✅ Metadata validated');
-        
+
         if (sanitizedActiveDocuments) {
           const activeDocsJson = JSON.stringify(sanitizedActiveDocuments);
           finalActiveDocuments = JSON.parse(activeDocsJson);
@@ -869,55 +877,55 @@ export async function saveMessages(
         throw new Error(`Final JSON validation failed: ${jsonError.message}`);
       }
 
-    // Log final counts before save for debugging
-    logger.info('💾 Attempting to save AI message:', {
-      sourcesCount: finalSources?.length || 0,
-      documentMatchesCount: finalMetadata?.documentMatches?.length || 0,
-      hasMetadata: !!finalMetadata,
-      hasActiveDocuments: !!finalActiveDocuments,
-      contentLength: (response.text || '').length
-    });
+      // Log final counts before save for debugging
+      logger.info('💾 Attempting to save AI message:', {
+        sourcesCount: finalSources?.length || 0,
+        documentMatchesCount: finalMetadata?.documentMatches?.length || 0,
+        hasMetadata: !!finalMetadata,
+        hasActiveDocuments: !!finalActiveDocuments,
+        contentLength: (response.text || '').length
+      });
 
-    const aiMsg = messageRepo.create({
-      session,
-      user: { id: userId } as any,
-      type: 'assistant',
+      const aiMsg = messageRepo.create({
+        session,
+        user: { id: userId } as any,
+        type: 'assistant',
         content: response.text || '',
         sources: finalSources,
-      metadata: finalMetadata,
+        metadata: finalMetadata,
         activeDocuments: finalActiveDocuments
       });
-      
-    // Try to save with detailed error logging
-    try {
-    await messageRepo.save(aiMsg);
-      logger.debug('✅ AI message saved successfully');
-    } catch (saveError: any) {
-      // Enhanced error logging to identify which field is causing the issue
-      logger.error('❌ Failed to save AI message - detailed diagnostics:', {
-        error: saveError.message,
-        errorName: saveError.name,
-        sourcesCount: finalSources?.length || 0,
-        sourcesSample: finalSources?.slice(0, 2).map((s: any) => ({
-          chunk_id: s?.chunk_id?.substring(0, 50),
-          doc_id: s?.doc_id?.substring(0, 50),
-          textLength: s?.text?.length || 0,
-          hasNullBytes: s?.text?.includes('\u0000'),
-          hasInvalidChars: /[\uFFFE\uFFFF]/.test(s?.text || '')
-        })),
-        documentMatchesCount: finalMetadata?.documentMatches?.length || 0,
-        metadataKeys: Object.keys(finalMetadata || {}),
-        hasActiveDocuments: !!finalActiveDocuments,
-        activeDocumentsCount: finalActiveDocuments?.length || 0
-      });
-      throw saveError;
-    }
+
+      // Try to save with detailed error logging
+      try {
+        await messageRepo.save(aiMsg);
+        logger.debug('✅ AI message saved successfully');
+      } catch (saveError: any) {
+        // Enhanced error logging to identify which field is causing the issue
+        logger.error('❌ Failed to save AI message - detailed diagnostics:', {
+          error: saveError.message,
+          errorName: saveError.name,
+          sourcesCount: finalSources?.length || 0,
+          sourcesSample: finalSources?.slice(0, 2).map((s: any) => ({
+            chunk_id: s?.chunk_id?.substring(0, 50),
+            doc_id: s?.doc_id?.substring(0, 50),
+            textLength: s?.text?.length || 0,
+            hasNullBytes: s?.text?.includes('\u0000'),
+            hasInvalidChars: /[\uFFFE\uFFFF]/.test(s?.text || '')
+          })),
+          documentMatchesCount: finalMetadata?.documentMatches?.length || 0,
+          metadataKeys: Object.keys(finalMetadata || {}),
+          hasActiveDocuments: !!finalActiveDocuments,
+          activeDocumentsCount: finalActiveDocuments?.length || 0
+        });
+        throw saveError;
+      }
 
       // Update session
-    session.messageCount += 2;
-    session.lastMessageAt = new Date();
-    await sessionRepo.save(session);
-      
+      session.messageCount += 2;
+      session.lastMessageAt = new Date();
+      await sessionRepo.save(session);
+
       logger.debug('✅ Session updated successfully');
     } catch (error: any) {
       // Enhanced error logging with context
@@ -936,7 +944,7 @@ export async function saveMessages(
         hasSearchOptions: !!effectiveSearchOptions,
         searchOptionsKeys: effectiveSearchOptions ? Object.keys(effectiveSearchOptions) : []
       });
-      
+
       // Re-throw to let executeWithDbRetry handle retries
       throw error;
     }
@@ -1004,7 +1012,7 @@ function sanitizeForJSON(obj: any, seen = new WeakSet()): any {
  */
 export function sanitizeSearchOptions(options: any): any {
   if (!options) return null;
-  
+
   try {
     // Create a clean copy with only serializable fields
     const sanitized: any = {
@@ -1051,15 +1059,15 @@ export function sanitizeSearchOptions(options: any): any {
         } : undefined,
         // Routing decision - extract only serializable fields
         routing_decision: querySpec.routing_decision ? (
-          typeof querySpec.routing_decision === 'string' 
-            ? querySpec.routing_decision 
+          typeof querySpec.routing_decision === 'string'
+            ? querySpec.routing_decision
             : {
-                needsRAG: querySpec.routing_decision.needsRAG,
-                needsWeb: querySpec.routing_decision.needsWeb,
-                useMemory: querySpec.routing_decision.useMemory,
-                confidence: querySpec.routing_decision.confidence,
-                reasoning: querySpec.routing_decision.reasoning
-              }
+              needsRAG: querySpec.routing_decision.needsRAG,
+              needsWeb: querySpec.routing_decision.needsWeb,
+              useMemory: querySpec.routing_decision.useMemory,
+              confidence: querySpec.routing_decision.confidence,
+              reasoning: querySpec.routing_decision.reasoning
+            }
         ) : undefined,
         // Simple string fields
         similar_to_doc_id: querySpec.similar_to_doc_id,
@@ -1107,7 +1115,7 @@ export function sanitizeSearchOptions(options: any): any {
  */
 export function sanitizeUsage(usage: any): any {
   if (!usage) return usage;
-  
+
   return {
     inputTokens: typeof usage.inputTokens === 'number' ? usage.inputTokens : undefined,
     outputTokens: typeof usage.outputTokens === 'number' ? usage.outputTokens : undefined,
@@ -1121,18 +1129,18 @@ export function sanitizeUsage(usage: any): any {
  */
 export function sanitizeActiveDocuments(docs: any[] | undefined): any[] | undefined {
   if (!docs || !Array.isArray(docs)) return [];
-  
+
   const sanitized = docs
     .filter(doc => doc && doc.docId && doc.docName && doc.s3Key) // Remove invalid entries
     .map(doc => ({
       docId: String(doc.docId),
       docName: String(doc.docName),
       s3Key: String(doc.s3Key),
-      uploadedAt: doc.uploadedAt instanceof Date 
-        ? doc.uploadedAt.toISOString() 
+      uploadedAt: doc.uploadedAt instanceof Date
+        ? doc.uploadedAt.toISOString()
         : (typeof doc.uploadedAt === 'string' ? doc.uploadedAt : new Date().toISOString())
     }));
-  
+
   // Apply deep sanitization as final pass to catch any edge cases
   return sanitizeForJSON(sanitized) as any[] | undefined;
 }
@@ -1143,20 +1151,18 @@ export function sanitizeActiveDocuments(docs: any[] | undefined): any[] | undefi
  */
 export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
   if (!sources) return sources;
-  
+
   // Limit sources to prevent PostgreSQL JSONB size issues AND Node.js heap issues
-  // Reduced from 1500 to 500 to prevent system OOM on 8GB RAM server
-  // Each source can be 1-5KB, so 500 sources = ~2.5MB just for sources array
-  // With sanitization copies, this can easily become 10-15MB per request
-  const MAX_SOURCES = 500;
-  const sourcesToProcess = sources.length > MAX_SOURCES 
-    ? sources.slice(0, MAX_SOURCES) 
+  // Crucial for performance of history fetching
+  const MAX_SOURCES = 300;
+  const sourcesToProcess = sources.length > MAX_SOURCES
+    ? sources.slice(0, MAX_SOURCES)
     : sources;
-  
+
   if (sources.length > MAX_SOURCES) {
     logger.warn(`⚠️ Limiting sources from ${sources.length} to ${MAX_SOURCES} to prevent JSONB size issues`);
   }
-  
+
   const sanitized = sourcesToProcess
     .filter(source => source !== null && source !== undefined) // Remove null/undefined
     .map(source => {
@@ -1166,40 +1172,40 @@ export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
         const cleaned = {
           chunk_id: source.chunk_id ? sanitizeSourceText(String(source.chunk_id)) : '',
           doc_id: source.doc_id ? sanitizeSourceText(String(source.doc_id)) : '',
-          original_file_name: source.original_file_name 
-            ? sanitizeSourceText(String(source.original_file_name)) 
+          original_file_name: source.original_file_name
+            ? sanitizeSourceText(String(source.original_file_name))
             : undefined,
-          s3_url: source.s3_url 
-            ? sanitizeSourceText(String(source.s3_url)) 
+          s3_url: source.s3_url
+            ? sanitizeSourceText(String(source.s3_url))
             : undefined,
-          s3_key: source.s3_key 
-            ? sanitizeSourceText(String(source.s3_key)) 
+          s3_key: source.s3_key
+            ? sanitizeSourceText(String(source.s3_key))
             : undefined,
-          text: sanitizeSourceText(source.text),
-          score: typeof source.score === 'number' && !isNaN(source.score) 
-            ? Number(source.score) 
+          text: sanitizeSourceText(source.text?.substring(0, 10000)), // Increased limit for accuracy
+          score: typeof source.score === 'number' && !isNaN(source.score)
+            ? Number(source.score)
             : 0,
-          page_number: typeof source.page_number === 'number' && !isNaN(source.page_number) 
-            ? Math.floor(Number(source.page_number)) 
+          page_number: typeof source.page_number === 'number' && !isNaN(source.page_number)
+            ? Math.floor(Number(source.page_number))
             : undefined,
-          section_title: source.section_title 
-            ? sanitizeSourceText(String(source.section_title)) 
+          section_title: source.section_title
+            ? sanitizeSourceText(String(source.section_title))
             : undefined,
-          clause_number: source.clause_number 
-            ? sanitizeSourceText(String(source.clause_number)) 
+          clause_number: source.clause_number
+            ? sanitizeSourceText(String(source.clause_number))
             : undefined,
-          source_context: source.source_context 
-            ? sanitizeSourceText(String(source.source_context)) 
+          source_context: source.source_context
+            ? sanitizeSourceText(String(source.source_context))
             : undefined
         };
-        
+
         // Remove undefined values to reduce JSON size
         Object.keys(cleaned).forEach(key => {
           if (cleaned[key as keyof typeof cleaned] === undefined) {
             delete cleaned[key as keyof typeof cleaned];
           }
         });
-        
+
         return cleaned;
       } catch (error) {
         logger.warn('⚠️ Error sanitizing source, skipping:', error);
@@ -1207,7 +1213,7 @@ export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
       }
     })
     .filter(source => source !== null); // Remove failed sanitizations
-  
+
   // Apply deep sanitization as final pass to catch any edge cases
   return sanitizeForJSON(sanitized) as any[] | undefined;
 }
@@ -1218,50 +1224,46 @@ export function sanitizeSources(sources: any[] | undefined): any[] | undefined {
  */
 export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | undefined {
   if (!matches) return matches;
-  
-  // Limit documentMatches to prevent PostgreSQL JSONB size issues AND Node.js heap issues
-  // Reduced from 750 to 200 to prevent system OOM on 8GB RAM server
-  // Each match with snippets can be 2-10KB, so 200 matches = ~2MB
-  // With sanitization copies, this can easily become 8-10MB per request
-  const MAX_DOCUMENT_MATCHES = 200;
-  const matchesToProcess = matches.length > MAX_DOCUMENT_MATCHES 
-    ? matches.slice(0, MAX_DOCUMENT_MATCHES) 
+
+  // Limit documentMatches to prevent PostgreSQL JSONB size issues
+  const MAX_DOCUMENT_MATCHES = 100;
+  const matchesToProcess = matches.length > MAX_DOCUMENT_MATCHES
+    ? matches.slice(0, MAX_DOCUMENT_MATCHES)
     : matches;
-  
+
   if (matches.length > MAX_DOCUMENT_MATCHES) {
     logger.warn(`⚠️ Limiting documentMatches from ${matches.length} to ${MAX_DOCUMENT_MATCHES} to prevent JSONB size issues`);
   }
-  
+
   const filtered = matchesToProcess
     .filter(match => match !== null && match !== undefined)
     .map(match => {
       try {
-        // Limit topSnippets per match to prevent excessive nesting AND memory usage
-        // Reduced from 10 to 5 to prevent system OOM on 8GB RAM server
+        // Limit topSnippets per match
         const MAX_SNIPPETS_PER_MATCH = 5;
-        const topSnippets = Array.isArray(match.topSnippets) 
+        const topSnippets = Array.isArray(match.topSnippets)
           ? match.topSnippets
-              .slice(0, MAX_SNIPPETS_PER_MATCH) // Limit snippets per match
-              .filter((snippet: any) => snippet !== null && snippet !== undefined)
-              .map((snippet: any) => {
-                const sanitized = {
-                  chunk_id: snippet.chunk_id ? String(snippet.chunk_id) : '',
-                  text: sanitizeSourceText(snippet.text),
-                  score: typeof snippet.score === 'number' ? snippet.score : undefined,
-                  page_number: typeof snippet.page_number === 'number' ? snippet.page_number : undefined,
-                  section_title: snippet.section_title ? String(snippet.section_title) : undefined,
-                  clause_number: snippet.clause_number ? String(snippet.clause_number) : undefined
-                };
-                // Remove undefined values
-                Object.keys(sanitized).forEach(key => {
-                  if (sanitized[key as keyof typeof sanitized] === undefined) {
-                    delete sanitized[key as keyof typeof sanitized];
-                  }
-                });
-                return sanitized;
-              })
+            .slice(0, MAX_SNIPPETS_PER_MATCH) // Limit snippets per match
+            .filter((snippet: any) => snippet !== null && snippet !== undefined)
+            .map((snippet: any) => {
+              const sanitized = {
+                chunk_id: snippet.chunk_id ? String(snippet.chunk_id) : '',
+                text: sanitizeSourceText(snippet.text),
+                score: typeof snippet.score === 'number' ? snippet.score : undefined,
+                page_number: typeof snippet.page_number === 'number' ? snippet.page_number : undefined,
+                section_title: snippet.section_title ? String(snippet.section_title) : undefined,
+                clause_number: snippet.clause_number ? String(snippet.clause_number) : undefined
+              };
+              // Remove undefined values
+              Object.keys(sanitized).forEach(key => {
+                if (sanitized[key as keyof typeof sanitized] === undefined) {
+                  delete sanitized[key as keyof typeof sanitized];
+                }
+              });
+              return sanitized;
+            })
           : [];
-        
+
         // ✅ FIX: Preserve enhanced fields from EnhancedDocumentMatch
         const sanitized: any = {
           doc_id: match.doc_id ? String(match.doc_id) : undefined,
@@ -1270,12 +1272,12 @@ export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | und
           s3_key: match.s3_key ? String(match.s3_key) : undefined,
           bestScore: typeof match.bestScore === 'number' ? match.bestScore : 0,
           totalMatches: typeof match.totalMatches === 'number' ? match.totalMatches : 0,
-          pageNumbers: Array.isArray(match.pageNumbers) 
+          pageNumbers: Array.isArray(match.pageNumbers)
             ? match.pageNumbers.filter((p: any) => typeof p === 'number').map((p: number) => Number(p))
             : [],
           topSnippets
         };
-        
+
         // ✅ FIX: Preserve enhanced ranking fields
         if (match.relevanceTier !== undefined) {
           sanitized.relevanceTier = String(match.relevanceTier);
@@ -1286,7 +1288,7 @@ export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | und
         if (typeof match.verified === 'boolean') {
           sanitized.verified = match.verified;
         }
-        
+
         // ✅ FIX: Preserve pageSegments (limit size to prevent JSONB issues)
         if (Array.isArray(match.pageSegments) && match.pageSegments.length > 0) {
           sanitized.pageSegments = match.pageSegments.slice(0, 20).map((seg: any) => ({
@@ -1295,7 +1297,7 @@ export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | und
             pageCount: typeof seg.pageCount === 'number' ? seg.pageCount : undefined
           })).filter((seg: any) => seg.startPage !== undefined);
         }
-        
+
         // ✅ FIX: Preserve sectionSegments (limit size)
         if (Array.isArray(match.sectionSegments) && match.sectionSegments.length > 0) {
           sanitized.sectionSegments = match.sectionSegments.slice(0, 10).map((seg: any) => ({
@@ -1304,31 +1306,31 @@ export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | und
             chunkCount: typeof seg.chunkCount === 'number' ? seg.chunkCount : undefined
           })).filter((seg: any) => seg.section_title !== undefined);
         }
-        
+
         // ✅ FIX: Preserve verificationResult (simplified)
         if (match.verificationResult && typeof match.verificationResult === 'object') {
           sanitized.verificationResult = {
-            verified: typeof match.verificationResult.verified === 'boolean' 
-              ? match.verificationResult.verified 
+            verified: typeof match.verificationResult.verified === 'boolean'
+              ? match.verificationResult.verified
               : undefined,
             confidence: typeof match.verificationResult.confidence === 'number'
               ? match.verificationResult.confidence
               : undefined
           };
           // Remove if no useful data
-          if (sanitized.verificationResult.verified === undefined && 
-              sanitized.verificationResult.confidence === undefined) {
+          if (sanitized.verificationResult.verified === undefined &&
+            sanitized.verificationResult.confidence === undefined) {
             delete sanitized.verificationResult;
           }
         }
-        
+
         // Remove undefined values to reduce JSON size
         Object.keys(sanitized).forEach(key => {
           if (sanitized[key] === undefined) {
             delete sanitized[key];
           }
         });
-        
+
         return sanitized;
       } catch (error) {
         logger.warn('⚠️ Error sanitizing document match, skipping:', error);
@@ -1336,7 +1338,7 @@ export function sanitizeDocumentMatches(matches: any[] | undefined): any[] | und
       }
     })
     .filter(match => match !== null);
-  
+
   // Apply deep sanitization as final pass to catch any edge cases
   return sanitizeForJSON(filtered) as any[] | undefined;
 }

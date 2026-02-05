@@ -58,15 +58,15 @@ export async function validateAndFixIndexMapping(): Promise<void> {
     logger.info('🔍 Checking chunks index mapping...');
     logger.info('📋 Requesting mapping for index:', CHUNKS_INDEX);
     const mapping = await request(`/${CHUNKS_INDEX}/_mapping`, { method: 'GET' });
-    
+
     // console.log('📦 Full mapping response:', JSON.stringify(mapping, null, 2));
     logger.info('📦 Full mapping response:', JSON.stringify(mapping, null, 2));
-    
+
     const properties = mapping[CHUNKS_INDEX]?.mappings?.properties;
     logger.info('📋 All available fields in index:', Object.keys(properties || {}));
-    
+
     const vectorField = properties?.[VECTOR_FIELD];
-    
+
     const mappingInfo = {
       field: VECTOR_FIELD,
       fieldExists: !!vectorField,
@@ -78,15 +78,15 @@ export async function validateAndFixIndexMapping(): Promise<void> {
       expectedDimension: EMBED_DIM,
       allProperties: Object.keys(properties || {})
     };
-    
+
     // console.log('📋 Current vector field mapping:', JSON.stringify(mappingInfo, null, 2));
     // console.log('📋 Vector field exists?', !!vectorField);
     // console.log('📋 Vector field type:', vectorField?.type);
     // console.log('📋 Vector field dimension:', vectorField?.dimension);
     // console.log('📋 All available fields:', Object.keys(properties || {}));
-    
+
     logger.info('📋 Current vector field mapping:', mappingInfo);
-    
+
     if (vectorField?.type !== 'knn_vector' || vectorField?.dimension !== EMBED_DIM) {
       // console.log('❌ Invalid vector field mapping detected. Recreating index...');
       // console.log('   Current:', { type: vectorField?.type, dimension: vectorField?.dimension });
@@ -102,7 +102,7 @@ export async function validateAndFixIndexMapping(): Promise<void> {
         const docCount = stats?.indices?.[CHUNKS_INDEX]?.total?.docs?.count || 0;
         // console.log('📊 Index document count:', docCount);
         logger.info('📊 Index document count:', docCount);
-        
+
         // Try to refresh the index to ensure ANN is built
         try {
           await request(`/${CHUNKS_INDEX}/_refresh`, { method: 'POST' });
@@ -116,7 +116,7 @@ export async function validateAndFixIndexMapping(): Promise<void> {
         // console.warn('⚠️ Failed to get index stats:', statsError);
         logger.warn('⚠️ Failed to get index stats:', statsError);
       }
-      
+
       // console.log('✅ Vector field mapping is correct');
       logger.info('✅ Vector field mapping is correct');
     }
@@ -141,16 +141,16 @@ async function recreateChunksIndex(): Promise<void> {
     } catch (deleteError) {
       logger.info('ℹ️ Index may not exist, proceeding with creation');
     }
-    
+
     // Wait a moment for deletion to propagate
     await new Promise(resolve => setTimeout(resolve, 2000));
-    
+
     logger.info('🔧 Creating new chunks index with correct mapping...');
     await ensureChunksIndex();
-    
+
     logger.info('✅ Chunks index recreated successfully');
     logger.info('⚠️ Note: You will need to re-index your documents');
-    
+
   } catch (error) {
     logger.error('❌ Failed to recreate chunks index:', error);
     throw error;
@@ -164,13 +164,13 @@ function authHeaders() {
     userLength: USER?.length || 0,
     passLength: PASS?.length || 0
   });
-  
+
   if (USER && PASS) {
     const basic = Buffer.from(`${USER}:${PASS}`).toString('base64');
     logger.info('🔐 Using Basic Auth for OpenSearch');
     return { Authorization: `Basic ${basic}` } as Record<string, string>;
   }
-  
+
   logger.info('⚠️ No OpenSearch credentials provided - using anonymous access');
   return {};
 }
@@ -181,22 +181,22 @@ function authHeaders() {
  */
 function shouldUseFuzziness(queryText: string): boolean {
   if (!queryText || queryText.trim().length === 0) return false;
-  
+
   // Check for identifier-like patterns
   const hasDigits = /\d/.test(queryText);
   const hasHyphen = /-/.test(queryText);
   const hasSlash = /\//.test(queryText);
-  
+
   // Count uppercase tokens (many uppercase suggests codes/identifiers)
   const tokens = queryText.trim().split(/\s+/);
   const uppercaseTokens = tokens.filter(t => /^[A-Z]+$/.test(t)).length;
   const hasManyUppercase = uppercaseTokens > 2 || (uppercaseTokens > 0 && tokens.length <= 5);
-  
+
   // If query looks like identifier/party (has digits, hyphens, slashes, or many uppercase), no fuzziness
   if (hasDigits || hasHyphen || hasSlash || hasManyUppercase) {
     return false;
   }
-  
+
   // Otherwise, allow fuzziness for topic-ish queries
   return true;
 }
@@ -206,11 +206,11 @@ function shouldUseFuzziness(queryText: string): boolean {
  */
 function sanitizeQueryForLogging(query: any): any {
   if (!query || typeof query !== 'object') return query;
-  
+
   if (Array.isArray(query)) {
     return query.map(item => sanitizeQueryForLogging(item));
   }
-  
+
   const sanitized: any = {};
   for (const [key, value] of Object.entries(query)) {
     // Remove vector/embedding fields but keep structure
@@ -229,26 +229,26 @@ function sanitizeQueryForLogging(query: any): any {
       sanitized[key] = value;
     }
   }
-  
+
   return sanitized;
 }
 
 async function request(path: string, init: RequestInit): Promise<any> {
   if (!BASE_URL) throw new Error('OPENSEARCH_URL is not configured');
-  
+
   const authHeadersObj = authHeaders();
   const finalHeaders = {
     'content-type': 'application/json',
     ...(init.headers || {}),
     ...authHeadersObj,
   };
-  
+
   const fullUrl = `${BASE_URL}${path}`;
   const requestBody = init.body ? (typeof init.body === 'string' ? JSON.parse(init.body) : init.body) : null;
-  
+
   // Sanitize request body for logging (remove embeddings but keep structure)
   const sanitizedBody = requestBody ? sanitizeQueryForLogging(requestBody) : null;
-  
+
   logger.info('🌐 OpenSearch Request Debug:', {
     url: fullUrl,
     method: init.method || 'GET',
@@ -256,23 +256,23 @@ async function request(path: string, init: RequestInit): Promise<any> {
     authHeader: authHeadersObj.Authorization ? 'Basic ***' : 'None',
     baseUrl: BASE_URL,
     path: path,
-    ...(sanitizedBody && { 
+    ...(sanitizedBody && {
       requestBody: JSON.stringify(sanitizedBody, null, 2),
       requestBodySize: JSON.stringify(requestBody).length,
       sanitizedSize: JSON.stringify(sanitizedBody).length
     })
   });
-  
+
   // Use HTTP agent with connection pooling for better performance
   const agent = getAgent(fullUrl);
-  
+
   const res = await fetch(fullUrl, {
     ...init,
     headers: finalHeaders,
     // @ts-ignore - agent is supported in Node.js fetch but not in types
     agent: agent,
   });
-  
+
   const responseHeaders: Record<string, string> = {};
   try {
     res.headers.forEach((value, key) => {
@@ -281,7 +281,7 @@ async function request(path: string, init: RequestInit): Promise<any> {
   } catch {
     // Headers.forEach might not be available in all environments
   }
-  
+
   logger.info('📡 OpenSearch Response Debug:', {
     status: res.status,
     statusText: res.statusText,
@@ -289,7 +289,7 @@ async function request(path: string, init: RequestInit): Promise<any> {
     ok: res.ok,
     headers: responseHeaders
   });
-  
+
   if (!res.ok) {
     const text = await res.text();
     let errorBody;
@@ -298,10 +298,10 @@ async function request(path: string, init: RequestInit): Promise<any> {
     } catch {
       errorBody = text;
     }
-    
+
     // Sanitize request body for error logging
     const sanitizedRequestBody = requestBody ? sanitizeQueryForLogging(requestBody) : null;
-    
+
     const errorDetails = {
       status: res.status,
       statusText: res.statusText,
@@ -311,7 +311,7 @@ async function request(path: string, init: RequestInit): Promise<any> {
       requestBodySize: requestBody ? JSON.stringify(requestBody).length : 0,
       sanitizedSize: sanitizedRequestBody ? JSON.stringify(sanitizedRequestBody).length : 0
     };
-    
+
     // Use console.log to ensure visibility
     // console.error('❌ OpenSearch Error Response:', JSON.stringify(errorDetails, null, 2));
     // console.error('❌ OpenSearch Error Status:', res.status, res.statusText);
@@ -320,13 +320,13 @@ async function request(path: string, init: RequestInit): Promise<any> {
     // if (requestBody) {
     //   console.error('❌ OpenSearch Request Body:', JSON.stringify(requestBody, null, 2));
     // }
-    
+
     logger.error('❌ OpenSearch Error Response:', errorDetails);
     throw new Error(`OpenSearch ${init.method || 'GET'} ${path} failed: ${res.status} ${text}`);
   }
   if (res.status === 204) return null;
   const responseData = await res.json();
-  
+
   // Log response for search queries
   if (path.includes('_search')) {
     logger.info('📊 OpenSearch Search Response:', {
@@ -336,7 +336,7 @@ async function request(path: string, init: RequestInit): Promise<any> {
       timedOut: responseData.timed_out
     });
   }
-  
+
   return responseData;
 }
 
@@ -466,7 +466,8 @@ export async function indexChunk(doc: {
   topics?: string[];
   case_numbers?: string[];
   language?: string[];
-}) {
+}, chunksIndex?: string) {
+  const targetIndex = chunksIndex || CHUNKS_INDEX;
   logger.info('📝 Indexing chunk to OpenSearch:', {
     chunk_id: doc.chunk_id,
     doc_id: doc.doc_id,
@@ -475,7 +476,8 @@ export async function indexChunk(doc: {
     model_version: doc.model_version,
     page_start: doc.page_start,
     page_end: doc.page_end,
-    created_at: doc.created_at
+    created_at: doc.created_at,
+    index: targetIndex
   });
 
   try {
@@ -487,37 +489,39 @@ export async function indexChunk(doc: {
         delete docToIndex.dates; // Remove empty array
       }
     }
-    
-    const response = await request(`/${CHUNKS_INDEX}/_doc/${encodeURIComponent(doc.chunk_id)}`, {
+
+    const response = await request(`/${targetIndex}/_doc/${encodeURIComponent(doc.chunk_id)}`, {
       method: 'PUT',
       body: JSON.stringify(docToIndex),
     });
-    
+
     logger.info('✅ Chunk indexed successfully:', {
       chunk_id: doc.chunk_id,
       doc_id: doc.doc_id,
       response: response,
       hasEmbedding: !!doc.embedding,
-      embeddingLength: doc.embedding?.length || 0
+      embeddingLength: doc.embedding?.length || 0,
+      index: targetIndex
     });
-    
+
     // Refresh the index to ensure the embedding field is built for ANN search
     // This is important for knn_vector fields to be searchable
     if (doc.embedding && doc.embedding.length > 0) {
       try {
-        await request(`/${CHUNKS_INDEX}/_refresh`, { method: 'POST' });
+        await request(`/${targetIndex}/_refresh`, { method: 'POST' });
         logger.info('🔄 Index refreshed after indexing chunk with embedding');
       } catch (refreshError) {
         logger.warn('⚠️ Failed to refresh index after indexing:', refreshError);
         // Don't throw - indexing was successful, refresh is just optimization
       }
     }
-    
+
     return response;
   } catch (error) {
     logger.error('❌ Failed to index chunk:', {
       chunk_id: doc.chunk_id,
       doc_id: doc.doc_id,
+      index: targetIndex,
       error: error
     });
     throw error;
@@ -532,6 +536,7 @@ export interface SearchOptions {
   minScore?: number;
   includeMetadata?: boolean;
   querySpec?: import('../types/queryTransformation').QuerySpec;
+  chunksIndex?: string; // Optional: override default chunks index for role-based routing
 }
 
 /**
@@ -615,7 +620,7 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
     // Calculate max parties: 3 clauses per party, so max 300 parties = 900 clauses (safe under 1024)
     const maxPartiesForClauses = 300;
     const maxPartiesForTerms = 1000; // terms query can handle more
-    
+
     if (querySpec.parties.length > maxPartiesForTerms) {
       // Too many parties - use simple terms query
       const parties = querySpec.parties.slice(0, maxPartiesForTerms);
@@ -659,44 +664,44 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
       // Search in both parties field AND text field to catch mentions not in parties field
       const parties = querySpec.parties.slice(0, maxPartiesForClauses);
       const partyClauses = parties.flatMap(party => [
-      {
-        match_phrase_prefix: {
-          parties: {
-            query: party,
-            max_expansions: 10
+        {
+          match_phrase_prefix: {
+            parties: {
+              query: party,
+              max_expansions: 10
+            }
+          }
+        },
+        {
+          wildcard: {
+            parties: `*${party}*`
+          }
+        },
+        {
+          match: {
+            parties: {
+              query: party,
+              fuzziness: 'AUTO',
+              operator: 'or'
+            }
+          }
+        },
+        // Also search in text field
+        {
+          match_phrase: {
+            text: party
+          }
+        },
+        {
+          match: {
+            text: {
+              query: party,
+              fuzziness: 'AUTO',
+              operator: 'or'
+            }
           }
         }
-      },
-      {
-        wildcard: {
-          parties: `*${party}*`
-        }
-      },
-      {
-        match: {
-          parties: {
-            query: party,
-            fuzziness: 'AUTO',
-            operator: 'or'
-          }
-        }
-      },
-      // Also search in text field
-      {
-        match_phrase: {
-          text: party
-        }
-      },
-      {
-        match: {
-          text: {
-            query: party,
-            fuzziness: 'AUTO',
-            operator: 'or'
-          }
-        }
-      }
-    ]);
+      ]);
 
       // Check if total clauses would exceed limit
       const totalClauses = partyClauses.length;
@@ -717,12 +722,12 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
           }
         });
       } else {
-    filters.push({
-      bool: {
-        should: partyClauses,
-        minimum_should_match: 1
-      }
-    });
+        filters.push({
+          bool: {
+            should: partyClauses,
+            minimum_should_match: 1
+          }
+        });
       }
     }
   }
@@ -731,11 +736,11 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
   if (querySpec.mustHaveEntities && querySpec.mustHaveEntities.length >= 2) {
     // Create must clauses for entity co-occurrence
     const entityMustClauses = querySpec.mustHaveEntities.map(entity => ({
-      match_phrase: { 
-        text: entity 
+      match_phrase: {
+        text: entity
       }
     }));
-    
+
     filters.push({
       bool: {
         must: entityMustClauses,
@@ -764,12 +769,12 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
     // We'll filter these out post-search since doc_type might not be in chunks index
     // This will be handled in the search functions after getting results
   }
-  
+
   // ✅ Geographic filter for customer location
   // Filters documents based on customer address/location mentioned in text
   if (querySpec.additionalFilters?.geographic) {
     const geo = querySpec.additionalFilters.geographic;
-    
+
     // Define terms to match for each geography
     const geoTerms: Record<string, string[]> = {
       'Korea': ['KOREA', 'Korea', 'korea', 'Seoul', 'Busan', 'Incheon', 'Daegu', 'Gwangju', 'Daejeon', 'Ulsan', 'Gyeonggi', '한국', '대한민국', 'KR', 'ROK'],
@@ -779,14 +784,14 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
       'Germany': ['GERMANY', 'Germany', 'germany', 'Berlin', 'Munich', 'Hamburg', 'Frankfurt', 'DE'],
       'France': ['FRANCE', 'France', 'france', 'Paris', 'Lyon', 'Marseille', 'FR']
     };
-    
+
     const terms = geoTerms[geo];
     if (terms && terms.length > 0) {
       // Create match_phrase queries for each term
       const geoMatchClauses = terms.map(term => ({
         match_phrase: { text: term }
       }));
-      
+
       // Add as a should clause (at least one term must match)
       filters.push({
         bool: {
@@ -794,7 +799,7 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
           minimum_should_match: 1
         }
       });
-      
+
       logger.info(`🌍 Added geographic filter to OpenSearch: ${geo} (${terms.length} terms)`);
     } else {
       logger.warn(`⚠️ No geographic terms defined for: ${geo}`);
@@ -843,19 +848,19 @@ function filterByDocumentDates(
         try {
           const date = new Date(dateStr);
           if (isNaN(date.getTime())) return false;
-          
+
           const dateISO = date.toISOString().split('T')[0]; // YYYY-MM-DD
-          
+
           if (minDate && dateISO < minDate) return false;
           if (maxDate && dateISO > maxDate) return false;
-          
+
           return true;
         } catch {
           return false;
         }
       });
     }
-    
+
     // If no dates field, include the result (don't filter out)
     // This allows results that match created_at but don't have document dates
     return true;
@@ -909,7 +914,7 @@ export interface DocumentSearchResult {
 
 // Vector similarity search using KNN
 export async function searchChunksByVector(
-  queryVector: number[], 
+  queryVector: number[],
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
   try {
@@ -935,16 +940,17 @@ export async function searchChunksByVector(
       size: options.size || 10,
       query: {
         bool: {
-          must: [ vectorClause ],
+          must: [vectorClause],
           filter: filters
         }
       },
       ...(options.minScore ? { min_score: options.minScore } : {})
     };
 
+    const targetIndex = options.chunksIndex || CHUNKS_INDEX;
     // console.log('🔍 Vector search request body:', JSON.stringify(body, null, 2));
     const searchDetails = {
-      index: CHUNKS_INDEX,
+      index: targetIndex,
       vectorField: VECTOR_FIELD,
       vectorLength: queryVector.length,
       size: options.size || 10,
@@ -955,7 +961,7 @@ export async function searchChunksByVector(
     logger.info('🔍 Vector search request body:', JSON.stringify(body, null, 2));
     logger.info('🔍 Vector search details:', searchDetails);
 
-    const response = await request(`/${CHUNKS_INDEX}/_search`, {
+    const response = await request(`/${targetIndex}/_search`, {
       method: 'POST',
       body: JSON.stringify(body)
     });
@@ -965,63 +971,63 @@ export async function searchChunksByVector(
       hitsReturned: response.hits?.hits?.length || 0
     });
 
-  let results = response.hits.hits.map((hit: any) => ({
-    _id: hit._id, // OpenSearch document ID for deduplication
-    chunk_id: hit._source.chunk_id,
-    doc_id: hit._source.doc_id,
-    tenant_id: hit._source.tenant_id,
-    original_file_name: hit._source.original_file_name,
-    s3_url: hit._source.s3_url,
-    s3_key: hit._source.s3_key,
-    text: hit._source.text,
-    page_start: hit._source.page_start,
-    page_end: hit._source.page_end,
-    page_number: hit._source.page_number,
-    section_title: hit._source.section_title,
-    clause_number: hit._source.clause_number,
-    source_context: hit._source.source_context,
-    start_index: hit._source.start_index,
-    end_index: hit._source.end_index,
-    model_version: hit._source.model_version,
-    created_at: hit._source.created_at,
-    score: hit._score,
-    ...(options.includeMetadata && { metadata: hit._source })
-  }));
+    let results = response.hits.hits.map((hit: any) => ({
+      _id: hit._id, // OpenSearch document ID for deduplication
+      chunk_id: hit._source.chunk_id,
+      doc_id: hit._source.doc_id,
+      tenant_id: hit._source.tenant_id,
+      original_file_name: hit._source.original_file_name,
+      s3_url: hit._source.s3_url,
+      s3_key: hit._source.s3_key,
+      text: hit._source.text,
+      page_start: hit._source.page_start,
+      page_end: hit._source.page_end,
+      page_number: hit._source.page_number,
+      section_title: hit._source.section_title,
+      clause_number: hit._source.clause_number,
+      source_context: hit._source.source_context,
+      start_index: hit._source.start_index,
+      end_index: hit._source.end_index,
+      model_version: hit._source.model_version,
+      created_at: hit._source.created_at,
+      score: hit._score,
+      ...(options.includeMetadata && { metadata: hit._source })
+    }));
 
-  // Apply document type filter post-search (since doc_type might not be in chunks index)
-  if (options.querySpec?.filters?.doc_types && options.querySpec.filters.doc_types.length > 0) {
-    const allowedDocTypes = options.querySpec.filters.doc_types.map(t => t.toLowerCase());
-    results = results.filter((result: any) => {
-      // Check if filename or text contains document type keywords
-      const fileName = (result.original_file_name || '').toLowerCase();
-      const text = (result.text || '').toLowerCase();
-      
-      return allowedDocTypes.some(docType => {
-        const keywords: Record<string, string[]> = {
-          'invoice': ['invoice', 'inv-', 'inv_'],
-          'shipping_document': ['shipping', 'shipment', 'delivery', 'packing list', 'bill of lading'],
-          'purchase_order': ['purchase order', 'po-', 'po_', 'p.o.'],
-          'receipt': ['receipt', 'rec-', 'rec_'],
-          'bill': ['bill', 'billing'],
-          'statement': ['statement', 'stmt'],
-          'report': ['report', 'rpt'],
-          'memo': ['memo', 'memorandum'],
-          'letter': ['letter'],
-          'email': ['email', 'e-mail'],
-          'contract': ['contract', 'agreement'],
-          'agreement': ['agreement', 'contract'],
-          'order': ['order', 'court order'],
-          'judgment': ['judgment', 'judgement'],
-          'case_law': ['case', 'law', 'legal'],
-        };
-        
-        const typeKeywords = keywords[docType] || [docType];
-        return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
+    // Apply document type filter post-search (since doc_type might not be in chunks index)
+    if (options.querySpec?.filters?.doc_types && options.querySpec.filters.doc_types.length > 0) {
+      const allowedDocTypes = options.querySpec.filters.doc_types.map(t => t.toLowerCase());
+      results = results.filter((result: any) => {
+        // Check if filename or text contains document type keywords
+        const fileName = (result.original_file_name || '').toLowerCase();
+        const text = (result.text || '').toLowerCase();
+
+        return allowedDocTypes.some(docType => {
+          const keywords: Record<string, string[]> = {
+            'invoice': ['invoice', 'inv-', 'inv_'],
+            'shipping_document': ['shipping', 'shipment', 'delivery', 'packing list', 'bill of lading'],
+            'purchase_order': ['purchase order', 'po-', 'po_', 'p.o.'],
+            'receipt': ['receipt', 'rec-', 'rec_'],
+            'bill': ['bill', 'billing'],
+            'statement': ['statement', 'stmt'],
+            'report': ['report', 'rpt'],
+            'memo': ['memo', 'memorandum'],
+            'letter': ['letter'],
+            'email': ['email', 'e-mail'],
+            'contract': ['contract', 'agreement'],
+            'agreement': ['agreement', 'contract'],
+            'order': ['order', 'court order'],
+            'judgment': ['judgment', 'judgement'],
+            'case_law': ['case', 'law', 'legal'],
+          };
+
+          const typeKeywords = keywords[docType] || [docType];
+          return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
+        });
       });
-    });
-  }
+    }
 
-  return results;
+    return results;
   } catch (error: any) {
     const errorMsg = error.message || String(error);
     const errorDetails = {
@@ -1032,7 +1038,7 @@ export async function searchChunksByVector(
       vectorField: VECTOR_FIELD,
       index: CHUNKS_INDEX
     };
-    
+
     // Use console.log to ensure visibility
     // console.error('❌ Vector search error details:', JSON.stringify(errorDetails, null, 2));
     // console.error('❌ Vector search error message:', errorMsg);
@@ -1040,14 +1046,14 @@ export async function searchChunksByVector(
     // console.error('❌ Vector search full error:', JSON.stringify(error, Object.getOwnPropertyNames(error), 2));
     // console.error('❌ Vector field being used:', VECTOR_FIELD);
     // console.error('❌ Index being used:', CHUNKS_INDEX);
-    
+
     logger.error('❌ Vector search error details:', errorDetails);
-    
-    if (errorMsg.includes('not knn_vector type') || 
-        errorMsg.includes('embedding') || 
-        errorMsg.includes('field') || 
-        errorMsg.includes('mapping') ||
-        errorMsg.includes('Unknown key')) {
+
+    if (errorMsg.includes('not knn_vector type') ||
+      errorMsg.includes('embedding') ||
+      errorMsg.includes('field') ||
+      errorMsg.includes('mapping') ||
+      errorMsg.includes('Unknown key')) {
       // console.log('🔧 Vector field mapping issue detected, attempting to fix...');
       logger.info('🔧 Vector field mapping issue detected, attempting to fix...');
       await validateAndFixIndexMapping();
@@ -1110,7 +1116,8 @@ export async function searchChunksByText(
     // Remove min_score - we want all chunks from attached documents
   };
 
-  const response = await request(`/${CHUNKS_INDEX}/_search`, {
+  const targetIndex = options.chunksIndex || CHUNKS_INDEX;
+  const response = await request(`/${targetIndex}/_search`, {
     method: 'POST',
     body: JSON.stringify(body)
   });
@@ -1154,7 +1161,7 @@ export async function searchChunksByText(
   // If no results and we have docIds, fallback to getting ALL chunks from those documents
   if (results.length === 0 && docIdsToSearch.length > 0) {
     logger.info('⚠️ Text search returned no results, falling back to get all chunks from attached documents...');
-    
+
     // Get all chunks from each document
     const allChunks: SearchResult[] = [];
     for (const docId of docIdsToSearch) {
@@ -1170,12 +1177,12 @@ export async function searchChunksByText(
         logger.warn(`⚠️ Failed to get chunks for document ${docId}:`, error.message);
       }
     }
-    
+
     // Sort by page number and limit to requested size
     results = allChunks
       .sort((a, b) => (a.page_start || 0) - (b.page_start || 0))
       .slice(0, options.size || 1000);
-    
+
     logger.info(`✅ Fallback retrieved ${results.length} total chunks from ${docIdsToSearch.length} document(s)`);
   }
 
@@ -1201,7 +1208,7 @@ export async function searchChunksByText(
       // Check if filename or text contains document type keywords
       const fileName = (result.original_file_name || '').toLowerCase();
       const text = (result.text || '').toLowerCase();
-      
+
       return allowedDocTypes.some(docType => {
         const keywords: Record<string, string[]> = {
           'invoice': ['invoice', 'inv-', 'inv_'],
@@ -1220,7 +1227,7 @@ export async function searchChunksByText(
           'judgment': ['judgment', 'judgement'],
           'case_law': ['case', 'law', 'legal'],
         };
-        
+
         const typeKeywords = keywords[docType] || [docType];
         return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
       });
@@ -1261,7 +1268,7 @@ function countClausesInQuery(query: any): number {
   // If it's a bool query, count all clauses in must/should/filter/must_not
   if (query.bool) {
     let count = 0;
-    
+
     // Helper to count clauses in an array
     const countClausesInArray = (clauses: any[]): number => {
       let arrayCount = 0;
@@ -1276,7 +1283,7 @@ function countClausesInQuery(query: any): number {
       }
       return arrayCount;
     };
-    
+
     if (Array.isArray(query.bool.must)) {
       count += countClausesInArray(query.bool.must);
     }
@@ -1289,7 +1296,7 @@ function countClausesInQuery(query: any): number {
     if (Array.isArray(query.bool.must_not)) {
       count += countClausesInArray(query.bool.must_not);
     }
-    
+
     return count;
   }
 
@@ -1307,13 +1314,13 @@ function limitClausesToMax(clauses: any[], maxClauses: number, useTermsForMany: 
   }
 
   logger.warn(`⚠️ Limiting clauses from ${clauses.length} to ${maxClauses} to prevent OpenSearch error`);
-  
+
   // If we have too many clauses, use terms/multi_match for efficiency
   if (useTermsForMany && clauses.length > 100) {
     // Extract values from match_phrase clauses
     const values: string[] = [];
     let field: string | null = null;
-    
+
     for (const clause of clauses.slice(0, maxClauses)) {
       if (clause.match_phrase) {
         const clauseField = Object.keys(clause.match_phrase)[0];
@@ -1325,7 +1332,7 @@ function limitClausesToMax(clauses: any[], maxClauses: number, useTermsForMany: 
         }
       }
     }
-    
+
     if (values.length > 0 && field) {
       if (field === 'parties') {
         return [{
@@ -1345,7 +1352,7 @@ function limitClausesToMax(clauses: any[], maxClauses: number, useTermsForMany: 
       }
     }
   }
-  
+
   // Otherwise, just slice to max
   return clauses.slice(0, maxClauses);
 }
@@ -1370,37 +1377,37 @@ function buildEntityBasedQuery(
   translatedQueryText?: string
 ): any {
   // Note: doc_types filter is not applied here as doc_type field doesn't exist in chunks index
-  
+
   const mustClauses: any[] = [];
   const shouldClauses: any[] = [];
-  
+
   // Note: doc_type filter is NOT applied here because doc_type field does not exist
   // in the chunks index. Document type filtering should be done post-search or
   // at the document level (DOCS_INDEX), not at the chunk level.
-  
+
   // Phase 1: Budget slicing - compute entity budget BEFORE generating clauses
   // Reserve clauses for vector/text (2) and base query structure
   const entityBudget = MAX_SAFE_CLAUSES - BASE_QUERY_CLAUSES - 2; // Reserve for vector/text
   const idBudget = Math.floor(entityBudget * 0.6); // 60% for identifiers
   const partyBudget = Math.floor(entityBudget * 0.4); // 40% for parties
-  
+
   // 1. Identifiers - match_phrase on text field
   // Phase 1: Slice identifiers based on budget BEFORE generating clauses
   if (querySpec?.exactIdentifiers && querySpec.exactIdentifiers.length > 0) {
     // Apply budget slicing: use the smaller of idBudget or MAX_ENTITIES_PER_QUERY
     const maxIdentifiers = Math.min(idBudget, MAX_ENTITIES_PER_QUERY);
     const identifiers = querySpec.exactIdentifiers.slice(0, maxIdentifiers);
-    
+
     if (querySpec.exactIdentifiers.length > maxIdentifiers) {
       logger.warn(`⚠️ Budget slicing: Limited identifiers from ${querySpec.exactIdentifiers.length} to ${maxIdentifiers} (budget: ${idBudget})`);
     }
-    
+
     // Phase 1: Lower threshold from 100 to 50 for multi_match fallback
     if (identifiers.length > 50) {
       // Use multi_match with operator 'or' for many identifiers
       const rc = querySpec.retrievalCharacteristics;
       const identifiersInMust = rc?.identifiersInMust !== false;
-      
+
       const identifierQuery = {
         multi_match: {
           query: identifiers.join(' '),
@@ -1409,13 +1416,13 @@ function buildEntityBasedQuery(
           operator: 'or'
         }
       };
-      
+
       if (identifiersInMust) {
         mustClauses.push(identifierQuery);
       } else {
         shouldClauses.push(identifierQuery);
       }
-      
+
       logger.warn(`⚠️ Too many identifiers (${querySpec.exactIdentifiers.length}), using multi_match instead of individual clauses. Limited to ${identifiers.length}.`);
     } else {
       // Use individual match_phrase clauses for smaller sets
@@ -1424,43 +1431,43 @@ function buildEntityBasedQuery(
           text: identifier
         }
       }));
-      
+
       const rc = querySpec.retrievalCharacteristics;
       const identifiersInMust = rc?.identifiersInMust !== false;
-      
+
       if (identifiersInMust) {
         mustClauses.push(...identifierClauses);
       } else {
         shouldClauses.push(...identifierClauses);
       }
-      
+
     }
   }
-  
+
   // 2. Parties - match_phrase on parties field AND text field
   // Phase 1: Slice parties based on budget BEFORE generating clauses
   if (querySpec?.parties && querySpec.parties.length > 0) {
     // Apply budget slicing: use the smaller of partyBudget or MAX_ENTITIES_PER_QUERY
     const maxParties = Math.min(partyBudget, MAX_ENTITIES_PER_QUERY);
     const parties = querySpec.parties.slice(0, maxParties);
-    
+
     if (querySpec.parties.length > maxParties) {
       logger.warn(`⚠️ Budget slicing: Limited parties from ${querySpec.parties.length} to ${maxParties} (budget: ${partyBudget})`);
     }
-    
+
     // Phase 1: Lower threshold from 100 to 50 for terms fallback
     if (parties.length > 50) {
       // Use terms query for many parties (more efficient)
       const rc = querySpec.retrievalCharacteristics;
       const partiesInMust = rc?.partiesInMust === true;
-      
+
       // Search in parties field
       const partyQuery = {
         terms: {
           parties: parties
         }
       };
-      
+
       // Also search in text field to catch mentions not in parties field
       const partyTextQuery = {
         multi_match: {
@@ -1470,13 +1477,13 @@ function buildEntityBasedQuery(
           operator: 'or'
         }
       };
-      
+
       if (partiesInMust) {
         mustClauses.push(partyQuery, partyTextQuery);
       } else {
         shouldClauses.push(partyQuery, partyTextQuery);
       }
-      
+
       logger.warn(`⚠️ Too many parties (${querySpec.parties.length}), using terms query instead of individual clauses. Limited to ${parties.length}.`);
     } else {
       // Use individual match_phrase clauses for smaller sets
@@ -1493,29 +1500,29 @@ function buildEntityBasedQuery(
           }
         }
       ]);
-      
+
       const rc = querySpec.retrievalCharacteristics;
       const partiesInMust = rc?.partiesInMust === true;
-      
+
       if (partiesInMust) {
         mustClauses.push(...partyClauses);
       } else {
         shouldClauses.push(...partyClauses);
       }
-      
+
     }
   }
-  
+
   // 3. Add vector/semantic search to should if available
   // Vector embeddings are language-agnostic, so one vector search works for both languages
   if (queryVector && queryText) {
     const vectorClause = buildVectorClause(queryVector, options.size || 10);
     shouldClauses.push(vectorClause);
-    
+
     // CRITICAL FIX: Detect rewrite-risk queries (long questions cause match_phrase rewrite explosion)
     const tokenCount = queryText.trim().split(/\s+/).length;
     const isRewriteRisk = tokenCount > 20 || queryText.length > 120;
-    
+
     if (isRewriteRisk) {
       // Use multi_match with auto_generate_synonyms_phrase_query: false to prevent rewrite explosion
       logger.info('🛡️ Rewrite-risk query detected, using multi_match (not match_phrase):', {
@@ -1523,7 +1530,7 @@ function buildEntityBasedQuery(
         tokenCount,
         queryPreview: queryText.substring(0, 100)
       });
-      
+
       shouldClauses.push({
         multi_match: {
           query: queryText,
@@ -1533,7 +1540,7 @@ function buildEntityBasedQuery(
           auto_generate_synonyms_phrase_query: false  // CRITICAL: Prevents synonym expansion rewrite
         }
       });
-      
+
       // Add bilingual search: if translated query exists and is different, add it too
       if (translatedQueryText && translatedQueryText.trim() !== queryText.trim()) {
         shouldClauses.push({
@@ -1550,7 +1557,7 @@ function buildEntityBasedQuery(
       // Short queries: use standard multi_match
       // Only use fuzziness for topic-ish queries (not identifiers/parties)
       const useFuzziness = shouldUseFuzziness(queryText);
-      
+
       shouldClauses.push({
         multi_match: {
           query: queryText,
@@ -1559,7 +1566,7 @@ function buildEntityBasedQuery(
           ...(useFuzziness ? { fuzziness: 'AUTO' } : {})
         }
       });
-      
+
       // Add bilingual search: if translated query exists and is different, add it too
       if (translatedQueryText && translatedQueryText.trim() !== queryText.trim()) {
         const useFuzzinessTranslated = shouldUseFuzziness(translatedQueryText);
@@ -1574,21 +1581,21 @@ function buildEntityBasedQuery(
       }
     }
   }
-  
+
   // Build final bool query
   const boolQuery: any = {};
-  
+
   if (mustClauses.length > 0) {
     boolQuery.must = mustClauses;
   }
-  
+
   if (shouldClauses.length > 0) {
     // Phase 1: Hard cap should clauses
     if (shouldClauses.length > MAX_SHOULD_CLAUSES) {
       logger.warn(`⚠️ Hard cap: Truncating should clauses from ${shouldClauses.length} to ${MAX_SHOULD_CLAUSES}`);
       shouldClauses.length = MAX_SHOULD_CLAUSES;
     }
-    
+
     boolQuery.should = shouldClauses;
     // Only require should match if we have must clauses (strict mode)
     // Otherwise, should clauses are optional boosts
@@ -1598,30 +1605,30 @@ function buildEntityBasedQuery(
       boolQuery.minimum_should_match = 1; // At least one should clause must match
     }
   }
-  
+
   const finalQuery = {
     bool: boolQuery
   };
-  
+
   // Phase 2: Check clause count and apply fallback if needed
   const clauseCount = countClausesInQuery(finalQuery);
   let fallbackModeUsed = false;
   let fallbackMode: string | null = null;
-  
+
   if (clauseCount > MAX_SAFE_CLAUSES) {
     logger.warn(`⚠️ Query has ${clauseCount} clauses, exceeding safe limit of ${MAX_SAFE_CLAUSES}. Applying fallback...`);
     fallbackModeUsed = true;
-    
+
     // Fallback A (preferred): Vector-only + filters
     if (queryVector) {
       fallbackMode = 'vector-only';
       logger.info('🔄 Fallback A: Using vector-only search with filters');
-      
+
       // Keep only vector clause and must clauses (filters)
       const fallbackShould: any[] = [];
       const vectorClause = buildVectorClause(queryVector, options.size || 10);
       fallbackShould.push(vectorClause);
-      
+
       // Keep must clauses (they're likely filters)
       return {
         bool: {
@@ -1634,7 +1641,7 @@ function buildEntityBasedQuery(
       // Fallback B: Single multi_match + filters
       fallbackMode = 'single-multi-match';
       logger.info('🔄 Fallback B: Using single multi_match with filters');
-      
+
       // Collect all identifiers and parties for single multi_match
       const allTerms: string[] = [];
       if (querySpec?.exactIdentifiers) {
@@ -1646,9 +1653,9 @@ function buildEntityBasedQuery(
       if (queryText) {
         allTerms.push(queryText);
       }
-      
+
       const combinedQuery = allTerms.join(' ');
-      
+
       return {
         bool: {
           must: mustClauses.length > 0 ? mustClauses : undefined,
@@ -1665,14 +1672,14 @@ function buildEntityBasedQuery(
       };
     }
   }
-  
+
   // Final validation: Count actual clauses in the final query
   const finalClauseCount = countClausesInQuery(finalQuery);
   if (finalClauseCount > MAX_OPENSEARCH_CLAUSES) {
     logger.error(`❌ Final query has ${finalClauseCount} clauses, exceeding OpenSearch limit of ${MAX_OPENSEARCH_CLAUSES}`);
     throw new Error(`Query exceeds OpenSearch clause limit. Total clauses: ${finalClauseCount}, limit: ${MAX_OPENSEARCH_CLAUSES}. Please reduce parties/identifiers.`);
   }
-  
+
   return finalQuery;
 }
 
@@ -1689,7 +1696,7 @@ function buildAdaptiveQuery(
   translatedQueryText?: string
 ): any {
   const hasExactCodes = characteristics?.hasExactCodes && characteristics.hasExactCodes.length > 0;
-  
+
   if (hasExactCodes && characteristics.hasExactCodes) {
     // Build strict term/phrase matching for codes
     const codeClauses = characteristics.hasExactCodes.map(code => ({
@@ -1706,7 +1713,7 @@ function buildAdaptiveQuery(
       .split(/\s+/)
       .filter(term => {
         const upperTerm = term.toUpperCase();
-        return !characteristics.hasExactCodes!.some(code => 
+        return !characteristics.hasExactCodes!.some(code =>
           upperTerm.includes(code.toUpperCase()) || code.toUpperCase().includes(upperTerm)
         );
       })
@@ -1714,10 +1721,10 @@ function buildAdaptiveQuery(
       .join(' ');
 
     const vectorClause = buildVectorClause(queryVector, options.size || 10);
-    
+
     // Build query with codes in must, semantic terms in should
     const shouldClauses: any[] = [vectorClause];
-    
+
     if (semanticTerms.trim().length > 0) {
       shouldClauses.push({
         multi_match: {
@@ -1728,7 +1735,7 @@ function buildAdaptiveQuery(
         }
       });
     }
-    
+
     // Add bilingual search: if translated query exists, add it too
     if (translatedQueryText && translatedQueryText.trim() !== queryText.trim()) {
       // Extract semantic terms from translated query (remove codes)
@@ -1736,13 +1743,13 @@ function buildAdaptiveQuery(
         .split(/\s+/)
         .filter(term => {
           const upperTerm = term.toUpperCase();
-          return !characteristics.hasExactCodes!.some(code => 
+          return !characteristics.hasExactCodes!.some(code =>
             upperTerm.includes(code.toUpperCase()) || code.toUpperCase().includes(upperTerm)
           );
         })
         .filter(term => term.length > 2)
         .join(' ');
-      
+
       if (translatedSemanticTerms.trim().length > 0) {
         shouldClauses.push({
           multi_match: {
@@ -1763,7 +1770,7 @@ function buildAdaptiveQuery(
       }
     };
   }
-  
+
   // Default: use existing hybrid query building
   const vectorClause = buildVectorClause(queryVector, options.size || 10);
   const shouldClauses: any[] = [
@@ -1777,7 +1784,7 @@ function buildAdaptiveQuery(
       }
     }
   ];
-  
+
   // Add bilingual search: if translated query exists, add it too
   if (translatedQueryText && translatedQueryText.trim() !== queryText.trim()) {
     shouldClauses.push({
@@ -1789,12 +1796,12 @@ function buildAdaptiveQuery(
       }
     });
   }
-  
+
   // Add exact match boosting if exact matches are detected
   try {
     const { extractExactMatches, buildExactMatchBoosts } = require('../utils/exactMatchDetection');
     const exactMatches = extractExactMatches(queryText);
-    
+
     if (exactMatches.length > 0) {
       const exactMatchBoosts = buildExactMatchBoosts(exactMatches);
       shouldClauses.push(...exactMatchBoosts);
@@ -1802,7 +1809,7 @@ function buildAdaptiveQuery(
   } catch (error) {
     // Continue without exact match boosts
   }
-  
+
   return {
     bool: {
       should: shouldClauses
@@ -1842,22 +1849,22 @@ export async function searchChunksHybrid(
     // Otherwise fall back to adaptive query building
     // Note: doc_types are not used here as doc_type field doesn't exist in chunks index
     const hasEntities = (options.querySpec?.exactIdentifiers && options.querySpec.exactIdentifiers.length > 0) ||
-                       (options.querySpec?.parties && options.querySpec.parties.length > 0);
-    
+      (options.querySpec?.parties && options.querySpec.parties.length > 0);
+
     let queryClause: any;
-    
+
     // 🌐 BILINGUAL SEARCH: Detect if query is Korean and get translation
     let translatedQueryText: string | undefined;
     const isKorean = /[\uAC00-\uD7A3]/.test(queryText);
-    
+
     if (isKorean) {
       try {
         const detectedLang = await detectLanguage(queryText);
-        
+
         if (detectedLang === 'ko') {
           logger.info('🌐 Korean query detected, generating English translation for bilingual search');
           translatedQueryText = await translateQuery(queryText, 'ko', 'en');
-          
+
           logger.info('🌐 Bilingual search enabled:', {
             original: queryText.substring(0, 100),
             translated: translatedQueryText.substring(0, 100),
@@ -1870,7 +1877,7 @@ export async function searchChunksHybrid(
         // Continue with original query only
       }
     }
-    
+
     if (hasEntities) {
       // Phase 0: Log clause prediction before building query
       const identifiersCount = options.querySpec?.exactIdentifiers?.length || 0;
@@ -1880,7 +1887,7 @@ export async function searchChunksHybrid(
       const estimatedEntityClauses = identifiersCount + partiesCount;
       const estimatedFilterClauses = filters.length;
       const predictedClauseCount = estimatedBaseClauses + estimatedEntityClauses + estimatedFilterClauses;
-      
+
       logger.info('📊 Clause prediction (hybrid):', {
         requestType: 'hybrid',
         predictedClauseCount,
@@ -1897,10 +1904,10 @@ export async function searchChunksHybrid(
         },
         hasTranslation: !!translatedQueryText
       });
-      
+
       // Use entity-based query building (proper bool structure with term/match_phrase)
       queryClause = buildEntityBasedQuery(options.querySpec, queryVector, queryText, options, translatedQueryText);
-      
+
       // Phase 0: Log actual clause count after building query
       const actualClauseCount = countClausesInQuery(queryClause);
       // Note: fallbackModeUsed will be set in buildEntityBasedQuery if fallback is applied
@@ -1916,7 +1923,7 @@ export async function searchChunksHybrid(
           shouldCount: queryClause.bool?.should?.length || 0
         }
       });
-      
+
       logger.info('🎯 Using entity-based query building:', {
         hasIdentifiers: identifiersCount > 0,
         hasParties: partiesCount > 0,
@@ -1939,7 +1946,7 @@ export async function searchChunksHybrid(
           }
         }
       ];
-      
+
       // Add bilingual search: if translated query exists, add it too
       if (translatedQueryText && translatedQueryText.trim() !== queryText.trim()) {
         shouldClauses.push({
@@ -1951,11 +1958,11 @@ export async function searchChunksHybrid(
           }
         });
       }
-      
+
       // Add exact match boosting if exact matches are detected
       try {
         const exactMatches = extractExactMatches(queryText);
-        
+
         if (exactMatches.length > 0) {
           logger.info('🎯 Adding exact match boosts to hybrid search:', { exactMatches });
           const exactMatchBoosts = buildExactMatchBoosts(exactMatches);
@@ -1964,24 +1971,24 @@ export async function searchChunksHybrid(
       } catch (error) {
         logger.warn('Failed to add exact match boosts:', error);
       }
-      
+
       queryClause = {
         bool: {
           should: shouldClauses
         }
       };
     }
-    
+
     // ✅ For exhaustive queries, use much higher size to fetch more chunks
     // Use utility function instead of inline check
     const requiresExhaustive = isExhaustiveQuery(options.querySpec);
     const defaultSize = requiresExhaustive ? 2000 : 10;  // 2000 for exhaustive, 10 for normal
     const finalSize = options.size || defaultSize;
-    
+
     if (requiresExhaustive && finalSize < 2000) {
       logger.warn(`⚠️ Exhaustive query but size=${finalSize} is low, consider increasing to 2000+`);
     }
-    
+
     const body = {
       size: finalSize,
       query: {
@@ -1992,16 +1999,16 @@ export async function searchChunksHybrid(
       },
       ...(options.minScore ? { min_score: options.minScore } : {})
     };
-    
+
     // Phase 0: Log final clause count before sending to OpenSearch
     // Phase 2: Emergency final check - force fallback if > 1000 clauses
     let finalClauseCount = countClausesInQuery(body.query);
     let emergencyFallbackApplied = false;
-    
+
     if (finalClauseCount > 1000) {
       logger.error(`🚨 Emergency: Final query has ${finalClauseCount} clauses (> 1000), forcing vector-only fallback`);
       emergencyFallbackApplied = true;
-      
+
       // Force fallback A: Vector-only + filters
       if (queryVector) {
         const vectorClause = buildVectorClause(queryVector, finalSize);
@@ -2025,7 +2032,7 @@ export async function searchChunksHybrid(
         finalClauseCount = countClausesInQuery(body.query);
       }
     }
-    
+
     logger.info('📊 Final clause count before OpenSearch request (hybrid):', {
       requestType: 'hybrid',
       finalClauseCount,
@@ -2049,16 +2056,16 @@ export async function searchChunksHybrid(
         if (clause.knn) {
           return { type: 'knn', field: clause.knn.field, k: clause.knn.k };
         } else if (clause.multi_match) {
-          return { 
-            type: 'multi_match', 
+          return {
+            type: 'multi_match',
             query: clause.multi_match.query, // ✅ THE ACTUAL QUERY TEXT
             fields: clause.multi_match.fields,
             matchType: clause.multi_match.type
           };
         } else if (clause.match_phrase) {
           const field = Object.keys(clause.match_phrase)[0];
-          return { 
-            type: 'match_phrase', 
+          return {
+            type: 'match_phrase',
             field: field,
             query: clause.match_phrase[field] // ✅ THE ACTUAL QUERY TEXT
           };
@@ -2071,14 +2078,14 @@ export async function searchChunksHybrid(
       simplifiedQuery.query.bool.must = body.query.bool.must.map((clause: any) => {
         if (clause.match_phrase) {
           const field = Object.keys(clause.match_phrase)[0];
-          return { 
-            type: 'match_phrase', 
+          return {
+            type: 'match_phrase',
             field: field,
             query: clause.match_phrase[field] // ✅ THE ACTUAL QUERY TEXT
           };
         } else if (clause.term) {
-          return { 
-            type: 'term', 
+          return {
+            type: 'term',
             field: Object.keys(clause.term)[0],
             value: Object.values(clause.term)[0]
           };
@@ -2118,7 +2125,7 @@ export async function searchChunksHybrid(
       filters: filters.length,
       hasMinScore: !!options.minScore
     };
-    
+
     // Log full query structure without embeddings for debugging
     const sanitizedBody = sanitizeQueryForLogging(body);
     logger.info('🔍 Hybrid search query structure (without embeddings):', {
@@ -2136,13 +2143,14 @@ export async function searchChunksHybrid(
         filterCount: body.query?.bool?.filter?.length || 0
       }
     });
-    
+
     logger.info('🔍 Hybrid search details:', hybridSearchDetails);
 
     // CRITICAL FIX: Catch too_many_nested_clauses error and retry with vector-only
+    const targetIndex = options.chunksIndex || CHUNKS_INDEX;
     let response: any;
     try {
-      response = await request(`/${CHUNKS_INDEX}/_search`, {
+      response = await request(`/${targetIndex}/_search`, {
         method: 'POST',
         body: JSON.stringify(body)
       });
@@ -2150,7 +2158,7 @@ export async function searchChunksHybrid(
       const errorMessage = error.message || String(error);
       if (errorMessage.includes('too_many_nested_clauses')) {
         logger.warn('🔄 too_many_nested_clauses detected, retrying with vector-only fallback');
-        
+
         // Build vector-only query (no full-text clauses to avoid rewrite)
         const vectorOnlyBody = {
           size: body.size,
@@ -2163,10 +2171,10 @@ export async function searchChunksHybrid(
           },
           ...(body.min_score ? { min_score: body.min_score } : {})
         };
-        
+
         // Retry once with vector-only
         try {
-          response = await request(`/${CHUNKS_INDEX}/_search`, {
+          response = await request(`/${targetIndex}/_search`, {
             method: 'POST',
             body: JSON.stringify(vectorOnlyBody)
           });
@@ -2201,7 +2209,7 @@ export async function searchChunksHybrid(
       .map((h: any) => h?._source?.chunk_id)
       .filter(Boolean)
       .slice(0, 5);
-    
+
     logger.info('✅ Hybrid search successful:', {
       totalHits,
       hitsReturned,
@@ -2210,7 +2218,7 @@ export async function searchChunksHybrid(
       docIdSample,
       chunkIdSample
     });
-    
+
     // ✅ CRITICAL: Log warning if OpenSearch returned 0 hits
     if (hitsReturned === 0) {
       logger.warn('⚠️ OpenSearch returned 0 hits in hybrid search!', {
@@ -2233,84 +2241,84 @@ export async function searchChunksHybrid(
       });
     }
 
-  // Filter by file extension if specified in QuerySpec
-  let results = response.hits.hits.map((hit: any) => ({
-    _id: hit._id, // OpenSearch document ID for deduplication
-    chunk_id: hit._source.chunk_id,
-    doc_id: hit._source.doc_id,
-    tenant_id: hit._source.tenant_id,
-    original_file_name: hit._source.original_file_name,
-    s3_url: hit._source.s3_url,
-    s3_key: hit._source.s3_key,
-    text: hit._source.text,
-    page_start: hit._source.page_start,
-    page_end: hit._source.page_end,
-    page_number: hit._source.page_number,
-    section_title: hit._source.section_title,
-    clause_number: hit._source.clause_number,
-    source_context: hit._source.source_context,
-    start_index: hit._source.start_index,
-    end_index: hit._source.end_index,
-    model_version: hit._source.model_version,
-    created_at: hit._source.created_at,
-    score: hit._score,
-    // Entity fields
-    judiciary: hit._source.judiciary,
-    parties: hit._source.parties,
-    dates: hit._source.dates,
-    jurisdictions: hit._source.jurisdictions,
-    case_names: hit._source.case_names,
-    topics: hit._source.topics,
-    case_numbers: hit._source.case_numbers,
-    language: hit._source.language,
-    ...(options.includeMetadata && { metadata: hit._source })
-  }));
+    // Filter by file extension if specified in QuerySpec
+    let results = response.hits.hits.map((hit: any) => ({
+      _id: hit._id, // OpenSearch document ID for deduplication
+      chunk_id: hit._source.chunk_id,
+      doc_id: hit._source.doc_id,
+      tenant_id: hit._source.tenant_id,
+      original_file_name: hit._source.original_file_name,
+      s3_url: hit._source.s3_url,
+      s3_key: hit._source.s3_key,
+      text: hit._source.text,
+      page_start: hit._source.page_start,
+      page_end: hit._source.page_end,
+      page_number: hit._source.page_number,
+      section_title: hit._source.section_title,
+      clause_number: hit._source.clause_number,
+      source_context: hit._source.source_context,
+      start_index: hit._source.start_index,
+      end_index: hit._source.end_index,
+      model_version: hit._source.model_version,
+      created_at: hit._source.created_at,
+      score: hit._score,
+      // Entity fields
+      judiciary: hit._source.judiciary,
+      parties: hit._source.parties,
+      dates: hit._source.dates,
+      jurisdictions: hit._source.jurisdictions,
+      case_names: hit._source.case_names,
+      topics: hit._source.topics,
+      case_numbers: hit._source.case_numbers,
+      language: hit._source.language,
+      ...(options.includeMetadata && { metadata: hit._source })
+    }));
 
-  // Apply file extension filter if specified
-  if (options.querySpec?.filters?.file_extensions && options.querySpec.filters.file_extensions.length > 0) {
-    const allowedExtensions = options.querySpec.filters.file_extensions.map(ext => ext.toLowerCase());
-    results = results.filter((result: any) => {
-      if (!result.original_file_name) return false;
-      const fileName = result.original_file_name.toLowerCase();
-      const fileExtension = fileName.split('.').pop()?.toLowerCase();
-      return fileExtension && allowedExtensions.includes(fileExtension);
-    });
-  }
-
-  // Apply document type filter post-search (since doc_type might not be in chunks index)
-  if (options.querySpec?.filters?.doc_types && options.querySpec.filters.doc_types.length > 0) {
-    const allowedDocTypes = options.querySpec.filters.doc_types.map(t => t.toLowerCase());
-    results = results.filter((result: any) => {
-      // Check if filename or text contains document type keywords
-      const fileName = (result.original_file_name || '').toLowerCase();
-      const text = (result.text || '').toLowerCase();
-      
-      return allowedDocTypes.some(docType => {
-        const keywords: Record<string, string[]> = {
-          'invoice': ['invoice', 'inv-', 'inv_'],
-          'shipping_document': ['shipping', 'shipment', 'delivery', 'packing list', 'bill of lading'],
-          'purchase_order': ['purchase order', 'po-', 'po_', 'p.o.'],
-          'receipt': ['receipt', 'rec-', 'rec_'],
-          'bill': ['bill', 'billing'],
-          'statement': ['statement', 'stmt'],
-          'report': ['report', 'rpt'],
-          'memo': ['memo', 'memorandum'],
-          'letter': ['letter'],
-          'email': ['email', 'e-mail'],
-          'contract': ['contract', 'agreement'],
-          'agreement': ['agreement', 'contract'],
-          'order': ['order', 'court order'],
-          'judgment': ['judgment', 'judgement'],
-          'case_law': ['case', 'law', 'legal'],
-        };
-        
-        const typeKeywords = keywords[docType] || [docType];
-        return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
+    // Apply file extension filter if specified
+    if (options.querySpec?.filters?.file_extensions && options.querySpec.filters.file_extensions.length > 0) {
+      const allowedExtensions = options.querySpec.filters.file_extensions.map(ext => ext.toLowerCase());
+      results = results.filter((result: any) => {
+        if (!result.original_file_name) return false;
+        const fileName = result.original_file_name.toLowerCase();
+        const fileExtension = fileName.split('.').pop()?.toLowerCase();
+        return fileExtension && allowedExtensions.includes(fileExtension);
       });
-    });
-  }
+    }
 
-  return results;
+    // Apply document type filter post-search (since doc_type might not be in chunks index)
+    if (options.querySpec?.filters?.doc_types && options.querySpec.filters.doc_types.length > 0) {
+      const allowedDocTypes = options.querySpec.filters.doc_types.map(t => t.toLowerCase());
+      results = results.filter((result: any) => {
+        // Check if filename or text contains document type keywords
+        const fileName = (result.original_file_name || '').toLowerCase();
+        const text = (result.text || '').toLowerCase();
+
+        return allowedDocTypes.some(docType => {
+          const keywords: Record<string, string[]> = {
+            'invoice': ['invoice', 'inv-', 'inv_'],
+            'shipping_document': ['shipping', 'shipment', 'delivery', 'packing list', 'bill of lading'],
+            'purchase_order': ['purchase order', 'po-', 'po_', 'p.o.'],
+            'receipt': ['receipt', 'rec-', 'rec_'],
+            'bill': ['bill', 'billing'],
+            'statement': ['statement', 'stmt'],
+            'report': ['report', 'rpt'],
+            'memo': ['memo', 'memorandum'],
+            'letter': ['letter'],
+            'email': ['email', 'e-mail'],
+            'contract': ['contract', 'agreement'],
+            'agreement': ['agreement', 'contract'],
+            'order': ['order', 'court order'],
+            'judgment': ['judgment', 'judgement'],
+            'case_law': ['case', 'law', 'legal'],
+          };
+
+          const typeKeywords = keywords[docType] || [docType];
+          return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
+        });
+      });
+    }
+
+    return results;
   } catch (error: any) {
     const errorMsg = error.message || String(error);
     const errorDetails = {
@@ -2322,7 +2330,7 @@ export async function searchChunksHybrid(
       textField: TEXT_FIELD,
       index: CHUNKS_INDEX
     };
-    
+
     // Use console.log to ensure visibility
     // console.error('❌ Hybrid search error details:', JSON.stringify(errorDetails, null, 2));
     // console.error('❌ Hybrid search error message:', errorMsg);
@@ -2331,14 +2339,14 @@ export async function searchChunksHybrid(
     // console.error('❌ Vector field being used:', VECTOR_FIELD);
     // console.error('❌ Text field being used:', TEXT_FIELD);
     // console.error('❌ Index being used:', CHUNKS_INDEX);
-    
+
     logger.error('❌ Hybrid search error details:', errorDetails);
-    
-    if (errorMsg.includes('not knn_vector type') || 
-        errorMsg.includes('embedding') || 
-        errorMsg.includes('field') || 
-        errorMsg.includes('mapping') ||
-        errorMsg.includes('Unknown key')) {
+
+    if (errorMsg.includes('not knn_vector type') ||
+      errorMsg.includes('embedding') ||
+      errorMsg.includes('field') ||
+      errorMsg.includes('mapping') ||
+      errorMsg.includes('Unknown key')) {
       // console.log('🔧 Vector field mapping issue detected in hybrid search, falling back to text-only...');
       // console.log('⚠️ Using text-only search until index mapping is fixed');
       logger.info('🔧 Vector field mapping issue detected in hybrid search, falling back to text-only...');
@@ -2359,7 +2367,7 @@ export async function searchChunksExhaustive(
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
   const maxExhaustiveResults = parseInt(process.env.MAX_EXHAUSTIVE_RESULTS || '1000', 10);
-  
+
   try {
     // Apply docId filter from QuerySpec if available
     const effectiveDocId = options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 0
@@ -2382,7 +2390,7 @@ export async function searchChunksExhaustive(
     filters.push(...querySpecFilters);
 
     const vectorClause = buildVectorClause(queryVector, maxExhaustiveResults);
-    
+
     // Build should clauses
     const shouldClauses: any[] = [
       vectorClause,
@@ -2395,11 +2403,11 @@ export async function searchChunksExhaustive(
         }
       }
     ];
-    
+
     // Add exact match boosting if exact matches are detected
     try {
       const exactMatches = extractExactMatches(queryText);
-      
+
       if (exactMatches.length > 0) {
         logger.info('🎯 Adding exact match boosts to exhaustive search:', { exactMatches });
         const exactMatchBoosts = buildExactMatchBoosts(exactMatches);
@@ -2408,7 +2416,7 @@ export async function searchChunksExhaustive(
     } catch (error) {
       logger.warn('Failed to add exact match boosts:', error);
     }
-    
+
     // Initial search with scroll
     const body = {
       size: Math.min(1000, maxExhaustiveResults), // Scroll batch size
@@ -2447,8 +2455,8 @@ export async function searchChunksExhaustive(
         if (clause.knn) {
           return { type: 'knn', field: clause.knn.field, k: clause.knn.k };
         } else if (clause.multi_match) {
-          return { 
-            type: 'multi_match', 
+          return {
+            type: 'multi_match',
             query: clause.multi_match.query, // ✅ THE ACTUAL QUERY TEXT
             fields: clause.multi_match.fields,
             matchType: clause.multi_match.type
@@ -2481,7 +2489,7 @@ export async function searchChunksExhaustive(
       const errorMessage = error.message || String(error);
       if (errorMessage.includes('too_many_nested_clauses')) {
         logger.warn('🔄 too_many_nested_clauses detected in exhaustive search, retrying with vector-only');
-        
+
         // Build vector-only query (no full-text clauses to avoid rewrite)
         const vectorOnlyBody = {
           size: body.size,
@@ -2494,7 +2502,7 @@ export async function searchChunksExhaustive(
           },
           ...(body.min_score ? { min_score: body.min_score } : {})
         };
-        
+
         // Retry once with vector-only
         try {
           initialResponse = await request(`/${CHUNKS_INDEX}/_search?scroll=1m`, {
@@ -2620,7 +2628,7 @@ export async function searchChunksExhaustive(
 
     // Limit to maxExhaustiveResults
     const limitedResults = allResults.slice(0, maxExhaustiveResults);
-    
+
     // ✅ Log exhaustive search results
     logger.info('📊 Exhaustive search results collected:', {
       totalResults: allResults.length,
@@ -2630,7 +2638,7 @@ export async function searchChunksExhaustive(
       querySpecQueryText: options.querySpec?.query_text?.substring(0, 100) || 'MISSING',
       sampleChunkIds: limitedResults.slice(0, 3).map(r => r.chunk_id).filter(Boolean)
     });
-    
+
     // ✅ CRITICAL: Log warning if no results found
     if (limitedResults.length === 0) {
       logger.warn('⚠️ Exhaustive search returned 0 chunks!', {
@@ -2668,7 +2676,7 @@ export async function searchChunksExhaustive(
       results = results.filter((result: any) => {
         const fileName = (result.original_file_name || '').toLowerCase();
         const text = (result.text || '').toLowerCase();
-        
+
         return allowedDocTypes.some(docType => {
           const keywords: Record<string, string[]> = {
             'invoice': ['invoice', 'inv-', 'inv_'],
@@ -2687,7 +2695,7 @@ export async function searchChunksExhaustive(
             'judgment': ['judgment', 'judgement'],
             'case_law': ['case', 'law', 'legal'],
           };
-          
+
           const typeKeywords = keywords[docType] || [docType];
           return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
         });
@@ -2699,7 +2707,7 @@ export async function searchChunksExhaustive(
 
     const docIdSample = Array.from(new Set(results.map(r => r.doc_id).filter(Boolean))).slice(0, 5);
     const chunkIdSample = results.map(r => r.chunk_id).filter(Boolean).slice(0, 5);
-    
+
     logger.info('✅ Exhaustive search complete:', {
       totalRetrieved: allResults.length,
       finalResults: results.length,
@@ -2727,10 +2735,10 @@ export async function searchChunksDeterministic(
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
   const maxResults = parseInt(process.env.MAX_DETERMINISTIC_RESULTS || '10000', 10);
-  
+
   try {
     console.log('🎯 Starting DETERMINISTIC search (filter-based, no vector similarity)');
-    
+
     // Phase 0: Log clause prediction before building query
     const identifiersCount = querySpec.exactIdentifiers?.length || 0;
     const partiesCount = querySpec.parties?.length || 0;
@@ -2738,7 +2746,7 @@ export async function searchChunksDeterministic(
     const estimatedEntityClauses = identifiersCount + partiesCount;
     const estimatedFilterClauses = 2; // tenant + docId (estimated)
     const predictedClauseCount = estimatedBaseClauses + estimatedEntityClauses + estimatedFilterClauses;
-    
+
     logger.info('📊 Clause prediction (deterministic):', {
       requestType: 'deterministic',
       predictedClauseCount,
@@ -2757,7 +2765,7 @@ export async function searchChunksDeterministic(
       },
       fallbackModeUsed: false // Will be updated in Phase 2
     });
-    
+
     logger.info('🎯 Starting DETERMINISTIC search:', {
       query: querySpec.query_text?.substring(0, 100),
       hasParties: partiesCount > 0,
@@ -2770,14 +2778,14 @@ export async function searchChunksDeterministic(
 
     // Build MUST filters (deterministic, no scoring)
     const mustFilters: any[] = [];
-    
+
     // 1. Tenant filter removed - field doesn't exist in OpenSearch index
-    
+
     // 2. Doc ID filter (if specified)
     const effectiveDocId = querySpec.doc_refs && querySpec.doc_refs.length > 0
       ? querySpec.doc_refs[0]
       : options.docId;
-    
+
     if (effectiveDocId) {
       if (querySpec.doc_refs && querySpec.doc_refs.length > 1) {
         mustFilters.push({ terms: { doc_id: querySpec.doc_refs } });
@@ -2785,25 +2793,25 @@ export async function searchChunksDeterministic(
         mustFilters.push({ term: { doc_id: effectiveDocId } });
       }
     }
-    
+
     // 3-5. Build query structure based on flags (parties and identifiers)
     const rc = querySpec.retrievalCharacteristics;
     const useShouldClause = rc?.useShouldClause !== false; // Default to true
     const partiesInMust = rc?.partiesInMust === true;
     const identifiersInMust = rc?.identifiersInMust === true;
     const minimumShouldMatch = rc?.minimumShouldMatch || 1;
-    
+
     // Build party clauses
     // Limit parties to prevent clause overflow
     const partyClauses: any[] = [];
     if (querySpec.parties && querySpec.parties.length > 0) {
       const maxParties = Math.min(querySpec.parties.length, MAX_ENTITIES_PER_QUERY);
       const parties = querySpec.parties.slice(0, maxParties);
-      
+
       if (querySpec.parties.length > maxParties) {
         logger.warn(`⚠️ Too many parties (${querySpec.parties.length}), limiting to ${maxParties} to prevent clause overflow`);
       }
-      
+
       // If too many parties, use terms query instead
       if (parties.length > 100) {
         partyClauses.push({
@@ -2813,29 +2821,29 @@ export async function searchChunksDeterministic(
         });
       } else {
         parties.forEach(party => {
-        partyClauses.push({
-          match_phrase: { 
-            parties: {
-              query: party,
-              slop: 0
+          partyClauses.push({
+            match_phrase: {
+              parties: {
+                query: party,
+                slop: 0
+              }
             }
-          }
+          });
         });
-      });
       }
     }
-    
+
     // Build identifier clauses
     // Limit identifiers to prevent clause overflow
     const identifierClauses: any[] = [];
     if (querySpec.exactIdentifiers && querySpec.exactIdentifiers.length > 0) {
       const maxIdentifiers = Math.min(querySpec.exactIdentifiers.length, MAX_ENTITIES_PER_QUERY);
       const identifiers = querySpec.exactIdentifiers.slice(0, maxIdentifiers);
-      
+
       if (querySpec.exactIdentifiers.length > maxIdentifiers) {
         logger.warn(`⚠️ Too many identifiers (${querySpec.exactIdentifiers.length}), limiting to ${maxIdentifiers} to prevent clause overflow`);
       }
-      
+
       // If too many identifiers, use multi_match instead
       if (identifiers.length > 100) {
         identifierClauses.push({
@@ -2848,31 +2856,31 @@ export async function searchChunksDeterministic(
         });
       } else {
         identifiers.forEach(identifier => {
-        identifierClauses.push({
-          match_phrase: { 
-            text: {
-              query: identifier,
-              slop: 0  // No word reordering allowed
+          identifierClauses.push({
+            match_phrase: {
+              text: {
+                query: identifier,
+                slop: 0  // No word reordering allowed
+              }
             }
-          }
+          });
         });
-      });
       }
-      
-      logger.info('🎯 Adding exact identifier filters:', { 
+
+      logger.info('🎯 Adding exact identifier filters:', {
         identifiers: identifiers,
         identifierCount: identifiers.length,
         originalCount: querySpec.exactIdentifiers.length
       });
       console.log('🎯 Adding exact identifier filters:', identifiers);
     }
-    
+
     // 4. Date range filter will be handled in final query building (to separate required vs flexible filters)
-    
+
     // Calculate required filters that will be added later
     // tenant_id filter removed - field doesn't exist in OpenSearch index
     const requiredFiltersCount = (effectiveDocId ? 1 : 0) + (querySpec.date_range ? 1 : 0);
-    
+
     // Calculate total clause count BEFORE building nested structures
     // Account for:
     // - Existing mustFilters (each counts as 1, but may contain nested bool which adds more)
@@ -2883,32 +2891,32 @@ export async function searchChunksDeterministic(
     const partyClauseCount = partyClauses.length;
     const identifierClauseCount = identifierClauses.length;
     const existingMustFilterCount = mustFilters.length;
-    
+
     // Estimate nested structure overhead:
     // - If useShouldClause: 2 nested bool wrappers (inner + outer) = +2 clauses
     // - If not useShouldClause: 1-2 bool wrappers depending on structure = +1-2 clauses
     const nestedWrapperOverhead = useShouldClause ? 2 : (partyClauses.length > 0 && identifierClauses.length > 0 ? 2 : 1);
-    
-    const totalEstimatedClauses = 
-      existingMustFilterCount + 
-      partyClauseCount + 
-      identifierClauseCount + 
-      nestedWrapperOverhead + 
+
+    const totalEstimatedClauses =
+      existingMustFilterCount +
+      partyClauseCount +
+      identifierClauseCount +
+      nestedWrapperOverhead +
       requiredFiltersCount;
-    
+
     // Limit clauses BEFORE building nested structures to ensure we never exceed 1024
     if (totalEstimatedClauses > MAX_OPENSEARCH_CLAUSES) {
       logger.warn(`⚠️ Estimated clause count (${totalEstimatedClauses}) exceeds OpenSearch limit (${MAX_OPENSEARCH_CLAUSES}), limiting clauses...`);
-      
+
       // Calculate safe limits (reserve space for wrappers and required filters)
       const reservedForWrappers = nestedWrapperOverhead;
       const reservedForRequired = requiredFiltersCount;
       const reservedForExisting = existingMustFilterCount;
       const availableForEntities = MAX_OPENSEARCH_CLAUSES - reservedForWrappers - reservedForRequired - reservedForExisting;
-      
+
       // Split available space between parties and identifiers
       const maxEntitiesPerType = Math.floor(availableForEntities / 2);
-      
+
       // Limit parties
       if (partyClauseCount > maxEntitiesPerType) {
         const limitedParties = querySpec.parties?.slice(0, maxEntitiesPerType) || [];
@@ -2924,7 +2932,7 @@ export async function searchChunksDeterministic(
           // Use individual match_phrase for smaller sets
           limitedParties.forEach(party => {
             partyClauses.push({
-              match_phrase: { 
+              match_phrase: {
                 parties: {
                   query: party,
                   slop: 0
@@ -2935,7 +2943,7 @@ export async function searchChunksDeterministic(
         }
         logger.warn(`⚠️ Limited parties to ${partyClauses.length} clauses (from ${partyClauseCount}) to prevent exceeding ${MAX_OPENSEARCH_CLAUSES} clause limit`);
       }
-      
+
       // Limit identifiers
       if (identifierClauseCount > maxEntitiesPerType) {
         const limitedIdentifiers = querySpec.exactIdentifiers?.slice(0, maxEntitiesPerType) || [];
@@ -2954,7 +2962,7 @@ export async function searchChunksDeterministic(
           // Use individual match_phrase for smaller sets
           limitedIdentifiers.forEach(identifier => {
             identifierClauses.push({
-              match_phrase: { 
+              match_phrase: {
                 text: {
                   query: identifier,
                   slop: 0
@@ -2966,12 +2974,12 @@ export async function searchChunksDeterministic(
         logger.warn(`⚠️ Limited identifiers to ${identifierClauses.length} clauses (from ${identifierClauseCount}) to prevent exceeding ${MAX_OPENSEARCH_CLAUSES} clause limit`);
       }
     }
-    
+
     // Build query structure based on flags
     if (useShouldClause && (partyClauses.length > 0 || identifierClauses.length > 0)) {
       // Use should clause with minimum_should_match (flexible matching)
       const shouldClauses: any[] = [];
-      
+
       // Combine parties and identifiers in a nested should clause
       if (partyClauses.length > 0 || identifierClauses.length > 0) {
         const combinedShould: any[] = [];
@@ -2981,7 +2989,7 @@ export async function searchChunksDeterministic(
         if (identifierClauses.length > 0) {
           combinedShould.push(...identifierClauses);
         }
-        
+
         // Create nested bool.should structure matching the example
         shouldClauses.push({
           bool: {
@@ -2990,7 +2998,7 @@ export async function searchChunksDeterministic(
           }
         });
       }
-      
+
       // Wrap in outer should clause
       mustFilters.push({
         bool: {
@@ -3015,7 +3023,7 @@ export async function searchChunksDeterministic(
           }
         });
       }
-      
+
       if (identifiersInMust && identifierClauses.length > 0) {
         mustFilters.push({
           bool: {
@@ -3032,23 +3040,23 @@ export async function searchChunksDeterministic(
         });
       }
     }
-    
+
     if (querySpec.exactIdentifiers && querySpec.exactIdentifiers.length === 0) {
       logger.warn('⚠️ No exact identifiers available for deterministic search filter');
       console.log('⚠️ No exact identifiers available for deterministic search filter');
     }
-    
+
     // If no filters, we can't do deterministic search (would return everything)
     if (mustFilters.length === 0) {
       logger.warn('⚠️ No filters available for deterministic search, falling back to exhaustive');
       // Fallback: use exhaustive search with vector similarity
       const embeddingResult = await embed(querySpec.query_text);
-      const queryVector = Array.isArray(embeddingResult) 
-        ? embeddingResult[0].vector 
+      const queryVector = Array.isArray(embeddingResult)
+        ? embeddingResult[0].vector
         : embeddingResult.vector;
       return await searchChunksExhaustive(queryVector, querySpec.query_text, options);
     }
-    
+
     // Build query structure: Use should at top level if useShouldClause is true
     // Separate required filters (doc_id) from flexible filters (parties, identifiers)
     const requiredFilters: any[] = [];
@@ -3060,20 +3068,20 @@ export async function searchChunksDeterministic(
         requiredFilters.push({ term: { doc_id: effectiveDocId } });
       }
     }
-    
+
     // Date range filters are also required
     if (querySpec.date_range) {
       const dateFilters = buildQuerySpecFilters({ ...querySpec, parties: undefined });
       requiredFilters.push(...dateFilters.filter(f => f.script));
     }
-    
+
     // Phase 3: Build flat query structure (no nested bool wrappers)
     let finalQuery: any;
-    
+
     // Build flat should clauses for boosting (max 50)
     const flatShouldClauses: any[] = [];
     const maxShouldForBoosting = 50; // Limit should clauses for boosting
-    
+
     if (useShouldClause && (partyClauses.length > 0 || identifierClauses.length > 0)) {
       // Phase 3: Build flat should list instead of nested structure
       if (partyClauses.length > 0) {
@@ -3089,22 +3097,22 @@ export async function searchChunksDeterministic(
           flatShouldClauses.push(...identifierClauses.slice(0, remainingBudget));
         }
       }
-      
+
       // Apply hard cap
       if (flatShouldClauses.length > maxShouldForBoosting) {
         flatShouldClauses.length = maxShouldForBoosting;
         logger.warn(`⚠️ Limited should clauses to ${maxShouldForBoosting} for boosting`);
       }
     }
-    
+
     // Phase 3: Build flat structure: filter for constraints, must for strict matches, should for boosting
     const boolQuery: any = {};
-    
+
     // Use filter for required constraints (docId, date_range)
     if (requiredFilters.length > 0) {
       boolQuery.filter = requiredFilters;
     }
-    
+
     // Use must for strict matches (if partiesInMust or identifiersInMust)
     const strictMustClauses: any[] = [];
     if (partiesInMust && partyClauses.length > 0) {
@@ -3116,13 +3124,13 @@ export async function searchChunksDeterministic(
     if (strictMustClauses.length > 0) {
       boolQuery.must = strictMustClauses;
     }
-    
+
     // Use should for boosting (flexible matching)
     if (flatShouldClauses.length > 0) {
       boolQuery.should = flatShouldClauses;
       boolQuery.minimum_should_match = strictMustClauses.length > 0 ? 0 : minimumShouldMatch;
     }
-    
+
     // If no should clauses and no strict must, use must filters
     if (flatShouldClauses.length === 0 && strictMustClauses.length === 0) {
       // Use must clauses (strict matching) - combine all filters
@@ -3130,25 +3138,25 @@ export async function searchChunksDeterministic(
       boolQuery.must = allMustFilters;
       delete boolQuery.filter; // Already in must
     }
-    
+
     finalQuery = {
       bool: boolQuery
     };
-    
+
     // Phase 0: Log actual clause count after building query
     // Phase 2: Check clause count and apply fallback if needed
     let actualClauseCount = countClausesInQuery(finalQuery);
     let fallbackModeUsed = false;
     let fallbackMode: string | null = null;
-    
+
     if (actualClauseCount > MAX_SAFE_CLAUSES) {
       logger.warn(`⚠️ Deterministic query has ${actualClauseCount} clauses, exceeding safe limit of ${MAX_SAFE_CLAUSES}. Applying fallback...`);
       fallbackModeUsed = true;
-      
+
       // Fallback: Single multi_match + filters (deterministic doesn't use vectors)
       fallbackMode = 'single-multi-match';
       logger.info('🔄 Fallback: Using single multi_match with filters');
-      
+
       // Collect all identifiers and parties for single multi_match
       const allTerms: string[] = [];
       if (querySpec.exactIdentifiers) {
@@ -3160,9 +3168,9 @@ export async function searchChunksDeterministic(
       if (querySpec.query_text) {
         allTerms.push(querySpec.query_text);
       }
-      
+
       const combinedQuery = allTerms.join(' ');
-      
+
       // Build fallback query with only required filters and single multi_match
       finalQuery = {
         bool: {
@@ -3178,11 +3186,11 @@ export async function searchChunksDeterministic(
           minimum_should_match: requiredFilters.length > 0 ? 0 : 1
         }
       };
-      
+
       actualClauseCount = countClausesInQuery(finalQuery);
       logger.info(`🔄 Fallback applied: Reduced to ${actualClauseCount} clauses (single multi_match)`);
     }
-    
+
     logger.info('📊 Actual clause count (deterministic):', {
       requestType: 'deterministic',
       actualClauseCount,
@@ -3199,149 +3207,149 @@ export async function searchChunksDeterministic(
       fallbackModeUsed,
       fallbackMode
     });
-    
-      // Final validation: Count actual clauses in the final query
-      if (actualClauseCount > MAX_OPENSEARCH_CLAUSES) {
-        logger.error(`❌ Final query has ${actualClauseCount} clauses, exceeding OpenSearch limit of ${MAX_OPENSEARCH_CLAUSES}`);
-        logger.warn('⚠️ Applying emergency clause reduction...');
-        
-        // Emergency fallback: Simplify query structure
-        // Keep only top clauses and use terms/multi_match for the rest
-        if (finalQuery.bool?.should) {
-          const shouldClauses = finalQuery.bool.should;
-          if (Array.isArray(shouldClauses) && shouldClauses.length > 0) {
-            // Find the nested bool.should with combinedShould
-            for (const clause of shouldClauses) {
-              if (clause.bool?.should && Array.isArray(clause.bool.should)) {
-                const combinedShould = clause.bool.should;
-                if (combinedShould.length > MAX_OPENSEARCH_CLAUSES - 10) {
-                  // Extract values and use terms/multi_match
-                  const partyValues: string[] = [];
-                  const identifierValues: string[] = [];
-                  
-                  for (const subClause of combinedShould) {
-                    if (subClause.match_phrase?.parties) {
-                      const query = subClause.match_phrase.parties;
-                      const value = typeof query === 'string' ? query : query?.query || '';
-                      if (value) partyValues.push(value);
-                    } else if (subClause.match_phrase?.text) {
-                      const query = subClause.match_phrase.text;
-                      const value = typeof query === 'string' ? query : query?.query || '';
-                      if (value) identifierValues.push(value);
+
+    // Final validation: Count actual clauses in the final query
+    if (actualClauseCount > MAX_OPENSEARCH_CLAUSES) {
+      logger.error(`❌ Final query has ${actualClauseCount} clauses, exceeding OpenSearch limit of ${MAX_OPENSEARCH_CLAUSES}`);
+      logger.warn('⚠️ Applying emergency clause reduction...');
+
+      // Emergency fallback: Simplify query structure
+      // Keep only top clauses and use terms/multi_match for the rest
+      if (finalQuery.bool?.should) {
+        const shouldClauses = finalQuery.bool.should;
+        if (Array.isArray(shouldClauses) && shouldClauses.length > 0) {
+          // Find the nested bool.should with combinedShould
+          for (const clause of shouldClauses) {
+            if (clause.bool?.should && Array.isArray(clause.bool.should)) {
+              const combinedShould = clause.bool.should;
+              if (combinedShould.length > MAX_OPENSEARCH_CLAUSES - 10) {
+                // Extract values and use terms/multi_match
+                const partyValues: string[] = [];
+                const identifierValues: string[] = [];
+
+                for (const subClause of combinedShould) {
+                  if (subClause.match_phrase?.parties) {
+                    const query = subClause.match_phrase.parties;
+                    const value = typeof query === 'string' ? query : query?.query || '';
+                    if (value) partyValues.push(value);
+                  } else if (subClause.match_phrase?.text) {
+                    const query = subClause.match_phrase.text;
+                    const value = typeof query === 'string' ? query : query?.query || '';
+                    if (value) identifierValues.push(value);
+                  }
+                }
+
+                // Replace with efficient queries
+                clause.bool.should = [];
+                if (partyValues.length > 0) {
+                  clause.bool.should.push({
+                    terms: { parties: partyValues.slice(0, 1000) }
+                  });
+                }
+                if (identifierValues.length > 0) {
+                  clause.bool.should.push({
+                    multi_match: {
+                      query: identifierValues.slice(0, 1000).join(' '),
+                      fields: ['text^2'],
+                      type: 'phrase',
+                      operator: 'or'
                     }
-                  }
-                  
-                  // Replace with efficient queries
-                  clause.bool.should = [];
-                  if (partyValues.length > 0) {
-                    clause.bool.should.push({
-                      terms: { parties: partyValues.slice(0, 1000) }
-                    });
-                  }
-                  if (identifierValues.length > 0) {
-                    clause.bool.should.push({
-                      multi_match: {
-                        query: identifierValues.slice(0, 1000).join(' '),
-                        fields: ['text^2'],
-                        type: 'phrase',
-                        operator: 'or'
-                      }
-                    });
-                  }
+                  });
                 }
               }
             }
           }
         }
+      }
 
-        // If no should clauses (must-only), try limiting must clauses directly
-        if ((!finalQuery.bool?.should || finalQuery.bool.should.length === 0) && Array.isArray(finalQuery.bool?.must)) {
-          const availableForMust = Math.max(1, MAX_OPENSEARCH_CLAUSES - requiredFilters.length);
-          finalQuery.bool.must = limitClausesToMax(finalQuery.bool.must, availableForMust, true);
-        }
-        
-        // Re-count after simplification
-        const newClauseCount = countClausesInQuery(finalQuery);
-        logger.warn(`⚠️ Simplified query to ${newClauseCount} clauses`);
-        
-        if (newClauseCount > MAX_OPENSEARCH_CLAUSES) {
-          logger.warn(`⚠️ Emergency reduction still above limit (${newClauseCount}). Applying minimal fallback aggregation...`);
+      // If no should clauses (must-only), try limiting must clauses directly
+      if ((!finalQuery.bool?.should || finalQuery.bool.should.length === 0) && Array.isArray(finalQuery.bool?.must)) {
+        const availableForMust = Math.max(1, MAX_OPENSEARCH_CLAUSES - requiredFilters.length);
+        finalQuery.bool.must = limitClausesToMax(finalQuery.bool.must, availableForMust, true);
+      }
 
-          // Gather values from current finalQuery to build a compact fallback
-          const partyValues: string[] = [];
-          const identifierValues: string[] = [];
+      // Re-count after simplification
+      const newClauseCount = countClausesInQuery(finalQuery);
+      logger.warn(`⚠️ Simplified query to ${newClauseCount} clauses`);
 
-          const gatherValues = (clause: any) => {
-            if (!clause || typeof clause !== 'object') return;
-            if (clause.match_phrase?.parties) {
-              const query = clause.match_phrase.parties;
-              const value = typeof query === 'string' ? query : query?.query || '';
-              if (value) partyValues.push(value);
-            } else if (clause.match_phrase?.text) {
-              const query = clause.match_phrase.text;
-              const value = typeof query === 'string' ? query : query?.query || '';
-              if (value) identifierValues.push(value);
-            } else if (clause.terms?.parties && Array.isArray(clause.terms.parties)) {
-              partyValues.push(...clause.terms.parties);
-            } else if (clause.multi_match?.query && Array.isArray(clause.multi_match?.fields)) {
-              // multi_match with text^2 is for identifiers; split words
-              const words = String(clause.multi_match.query).split(/\s+/).filter(Boolean);
-              identifierValues.push(...words);
-            } else if (clause.bool) {
-              const b = clause.bool;
-              ['must', 'should', 'filter', 'must_not'].forEach((key) => {
-                if (Array.isArray((b as any)[key])) {
-                  (b as any)[key].forEach((sub: any) => gatherValues(sub));
-                }
-              });
-            }
-          };
+      if (newClauseCount > MAX_OPENSEARCH_CLAUSES) {
+        logger.warn(`⚠️ Emergency reduction still above limit (${newClauseCount}). Applying minimal fallback aggregation...`);
 
-          if (Array.isArray(finalQuery.bool?.must)) {
-            finalQuery.bool.must.forEach((c: any) => gatherValues(c));
-          }
-          if (Array.isArray(finalQuery.bool?.should)) {
-            finalQuery.bool.should.forEach((c: any) => gatherValues(c));
-          }
+        // Gather values from current finalQuery to build a compact fallback
+        const partyValues: string[] = [];
+        const identifierValues: string[] = [];
 
-          // Deduplicate and cap
-          const uniq = <T,>(arr: T[]) => Array.from(new Set(arr));
-          const compactParties = uniq(partyValues).slice(0, 1000);
-          const compactIdentifiers = uniq(identifierValues).slice(0, 1000);
-
-          const fallbackShould: any[] = [];
-          if (compactParties.length > 0) {
-            fallbackShould.push({ terms: { parties: compactParties } });
-          }
-          if (compactIdentifiers.length > 0) {
-            fallbackShould.push({
-              multi_match: {
-                query: compactIdentifiers.join(' '),
-                fields: ['text^2'],
-                type: 'phrase',
-                operator: 'or'
+        const gatherValues = (clause: any) => {
+          if (!clause || typeof clause !== 'object') return;
+          if (clause.match_phrase?.parties) {
+            const query = clause.match_phrase.parties;
+            const value = typeof query === 'string' ? query : query?.query || '';
+            if (value) partyValues.push(value);
+          } else if (clause.match_phrase?.text) {
+            const query = clause.match_phrase.text;
+            const value = typeof query === 'string' ? query : query?.query || '';
+            if (value) identifierValues.push(value);
+          } else if (clause.terms?.parties && Array.isArray(clause.terms.parties)) {
+            partyValues.push(...clause.terms.parties);
+          } else if (clause.multi_match?.query && Array.isArray(clause.multi_match?.fields)) {
+            // multi_match with text^2 is for identifiers; split words
+            const words = String(clause.multi_match.query).split(/\s+/).filter(Boolean);
+            identifierValues.push(...words);
+          } else if (clause.bool) {
+            const b = clause.bool;
+            ['must', 'should', 'filter', 'must_not'].forEach((key) => {
+              if (Array.isArray((b as any)[key])) {
+                (b as any)[key].forEach((sub: any) => gatherValues(sub));
               }
             });
           }
+        };
 
-          finalQuery = {
-            bool: {
-              must: requiredFilters,
-              should: fallbackShould.length > 0 ? fallbackShould : undefined,
-              minimum_should_match: fallbackShould.length > 0 ? 1 : undefined
-            }
-          };
-
-          actualClauseCount = countClausesInQuery(finalQuery);
-
-          if (actualClauseCount > MAX_OPENSEARCH_CLAUSES) {
-            throw new Error(`Cannot reduce query below ${MAX_OPENSEARCH_CLAUSES} clauses. Current: ${actualClauseCount}. Please reduce parties/identifiers in query.`);
-          }
-        } else {
-          actualClauseCount = newClauseCount;
+        if (Array.isArray(finalQuery.bool?.must)) {
+          finalQuery.bool.must.forEach((c: any) => gatherValues(c));
         }
+        if (Array.isArray(finalQuery.bool?.should)) {
+          finalQuery.bool.should.forEach((c: any) => gatherValues(c));
+        }
+
+        // Deduplicate and cap
+        const uniq = <T,>(arr: T[]) => Array.from(new Set(arr));
+        const compactParties = uniq(partyValues).slice(0, 1000);
+        const compactIdentifiers = uniq(identifierValues).slice(0, 1000);
+
+        const fallbackShould: any[] = [];
+        if (compactParties.length > 0) {
+          fallbackShould.push({ terms: { parties: compactParties } });
+        }
+        if (compactIdentifiers.length > 0) {
+          fallbackShould.push({
+            multi_match: {
+              query: compactIdentifiers.join(' '),
+              fields: ['text^2'],
+              type: 'phrase',
+              operator: 'or'
+            }
+          });
+        }
+
+        finalQuery = {
+          bool: {
+            must: requiredFilters,
+            should: fallbackShould.length > 0 ? fallbackShould : undefined,
+            minimum_should_match: fallbackShould.length > 0 ? 1 : undefined
+          }
+        };
+
+        actualClauseCount = countClausesInQuery(finalQuery);
+
+        if (actualClauseCount > MAX_OPENSEARCH_CLAUSES) {
+          throw new Error(`Cannot reduce query below ${MAX_OPENSEARCH_CLAUSES} clauses. Current: ${actualClauseCount}. Please reduce parties/identifiers in query.`);
+        }
+      } else {
+        actualClauseCount = newClauseCount;
       }
-    
+    }
+
     const body = {
       size: 1000, // Scroll batch size
       query: finalQuery,
@@ -3350,7 +3358,7 @@ export async function searchChunksDeterministic(
         { _id: { order: 'asc' } }
       ]
     };
-    
+
     // Log detailed QuerySpec information
     logger.debug('📋 QuerySpec for deterministic search:', {
       queryText: querySpec.query_text?.substring(0, 200),
@@ -3389,7 +3397,7 @@ export async function searchChunksDeterministic(
       sort: body.sort
     };
 
-    
+
     logger.info('🔍 Deterministic search query summary:', {
       mustFilters: mustFilters.length,
       batchSize: body.size,
@@ -3402,16 +3410,16 @@ export async function searchChunksDeterministic(
         return 'unknown';
       }).join(', ')
     });
-    
+
     // Phase 0: Log final clause count before sending to OpenSearch
     // Phase 2: Emergency final check - force fallback if > 1000 clauses
     let finalClauseCount = countClausesInQuery(body.query);
     let emergencyFallbackApplied = false;
-    
+
     if (finalClauseCount > 1000) {
       logger.error(`🚨 Emergency: Final deterministic query has ${finalClauseCount} clauses (> 1000), forcing minimal fallback`);
       emergencyFallbackApplied = true;
-      
+
       // Emergency fallback: Minimal query with only required filters
       // Collect all identifiers and parties for single multi_match
       const allTerms: string[] = [];
@@ -3424,9 +3432,9 @@ export async function searchChunksDeterministic(
       if (querySpec.query_text) {
         allTerms.push(querySpec.query_text);
       }
-      
+
       const combinedQuery = allTerms.join(' ');
-      
+
       body.query = {
         bool: {
           must: requiredFilters.length > 0 ? requiredFilters : undefined,
@@ -3441,18 +3449,18 @@ export async function searchChunksDeterministic(
           minimum_should_match: requiredFilters.length > 0 ? 0 : 1
         }
       };
-      
+
       finalClauseCount = countClausesInQuery(body.query);
       logger.warn(`🔄 Emergency fallback applied: Reduced to ${finalClauseCount} clauses`);
     }
-    
+
     logger.info('📊 Final clause count before OpenSearch request (deterministic):', {
       requestType: 'deterministic',
       finalClauseCount,
       fallbackModeUsed: emergencyFallbackApplied,
       emergencyFallbackApplied
     });
-    
+
     // CRITICAL FIX: Catch too_many_nested_clauses error and retry with minimal query
     let initialResponse: any;
     try {
@@ -3464,21 +3472,21 @@ export async function searchChunksDeterministic(
       const errorMessage = error.message || String(error);
       if (errorMessage.includes('too_many_nested_clauses')) {
         logger.warn('🔄 too_many_nested_clauses detected in deterministic search, retrying with scoring query');
-        
+
         // Extract required filters
-        const requiredFilters = body.query.bool.must?.filter((f: any) => 
+        const requiredFilters = body.query.bool.must?.filter((f: any) =>
           f.term || f.terms || f.script
         ) || body.query.bool.filter || [];
-        
+
         // Try vector-only + filters first (preferred)
         let retryBody: any;
         try {
           // Generate embedding for vector search
           const embeddingResult = await embed(querySpec.query_text);
-          const queryVector = Array.isArray(embeddingResult) 
-            ? embeddingResult[0].vector 
+          const queryVector = Array.isArray(embeddingResult)
+            ? embeddingResult[0].vector
             : embeddingResult.vector;
-          
+
           retryBody = {
             size: body.size,
             query: {
@@ -3490,16 +3498,16 @@ export async function searchChunksDeterministic(
             },
             sort: body.sort
           };
-          
+
           logger.info('🔄 Retrying with vector-only + filters');
         } catch (embedError) {
           // If embedding fails, use multi_match fallback
           logger.warn('⚠️ Could not generate embedding, using multi_match fallback');
-          
+
           const queryText = querySpec.query_text || '';
           const tokenCount = queryText.trim().split(/\s+/).length;
           const isRewriteRisk = tokenCount > 20 || queryText.length > 120;
-          
+
           retryBody = {
             size: body.size,
             query: {
@@ -3520,7 +3528,7 @@ export async function searchChunksDeterministic(
             sort: body.sort
           };
         }
-        
+
         // Retry once with scoring query
         try {
           initialResponse = await request(`/${CHUNKS_INDEX}/_search?scroll=1m`, {
@@ -3536,7 +3544,7 @@ export async function searchChunksDeterministic(
         throw error; // Re-throw if not the specific error
       }
     }
-    
+
     // Log OpenSearch response details
     const totalHits = initialResponse.hits?.total?.value || initialResponse.hits?.total || 0;
     const hitsReturned = initialResponse.hits?.hits?.length || 0;
@@ -3554,10 +3562,10 @@ export async function searchChunksDeterministic(
       took: initialResponse.took,
       timedOut: initialResponse.timed_out || false
     });
-    
+
     const scrollId = initialResponse._scroll_id;
     const allResults: SearchResult[] = [];
-    
+
     // Helper to map hits to SearchResult
     const mapHitsToResults = (hits: any[]): SearchResult[] => {
       return hits.map((hit: any) => ({
@@ -3591,12 +3599,12 @@ export async function searchChunksDeterministic(
         ...(options.includeMetadata && { metadata: hit._source })
       }));
     };
-    
+
     // Process initial batch
     if (initialResponse.hits?.hits) {
       allResults.push(...mapHitsToResults(initialResponse.hits.hits));
     }
-    
+
     // Continue scrolling until we have all results
     let hasMore = initialResponse.hits?.hits?.length === body.size;
     while (hasMore && allResults.length < maxResults && scrollId) {
@@ -3607,7 +3615,7 @@ export async function searchChunksDeterministic(
           scroll_id: scrollId
         })
       });
-      
+
       if (scrollResponse.hits?.hits && scrollResponse.hits.hits.length > 0) {
         allResults.push(...mapHitsToResults(scrollResponse.hits.hits));
         hasMore = scrollResponse.hits.hits.length === body.size;
@@ -3615,7 +3623,7 @@ export async function searchChunksDeterministic(
         hasMore = false;
       }
     }
-    
+
     // Clear scroll context
     if (scrollId) {
       try {
@@ -3627,13 +3635,13 @@ export async function searchChunksDeterministic(
         logger.warn('Failed to clear scroll context:', error);
       }
     }
-    
+
     // Post-filter by document type (text matching on filename/content)
     let filteredResults = allResults;
     if (querySpec.filters?.doc_types && querySpec.filters.doc_types.length > 0) {
       filteredResults = filterByDocumentType(allResults, querySpec.filters.doc_types);
     }
-    
+
     // Apply file extension filter if specified
     if (querySpec.filters?.file_extensions && querySpec.filters.file_extensions.length > 0) {
       const allowedExtensions = querySpec.filters.file_extensions.map(ext => ext.toLowerCase());
@@ -3644,10 +3652,10 @@ export async function searchChunksDeterministic(
         return fileExtension && allowedExtensions.includes(fileExtension);
       });
     }
-    
+
     // Apply document date filtering
     filteredResults = filterByDocumentDates(filteredResults, querySpec.date_range);
-    
+
     logger.info('✅ Deterministic search complete:', {
       totalRetrieved: allResults.length,
       filteredResults: filteredResults.length,
@@ -3663,15 +3671,15 @@ export async function searchChunksDeterministic(
       filters: mustFilters.length,
       initialHits: initialResponse.hits?.total?.value || initialResponse.hits?.total || 0
     });
-    
+
     return filteredResults;
   } catch (error: any) {
     logger.error('❌ Deterministic search failed:', error);
     // Fallback: use exhaustive search
     logger.info('⚠️ Falling back to exhaustive search');
     const embeddingResult = await embed(querySpec.query_text);
-    const queryVector = Array.isArray(embeddingResult) 
-      ? embeddingResult[0].vector 
+    const queryVector = Array.isArray(embeddingResult)
+      ? embeddingResult[0].vector
       : embeddingResult.vector;
     return await searchChunksExhaustive(queryVector, querySpec.query_text, options);
   }
@@ -3682,11 +3690,11 @@ export async function searchChunksDeterministic(
  */
 function filterByDocumentType(results: SearchResult[], docTypes: string[]): SearchResult[] {
   const allowedDocTypes = docTypes.map(t => t.toLowerCase());
-  
+
   return results.filter((result: any) => {
     const fileName = (result.original_file_name || '').toLowerCase();
     const text = (result.text || '').toLowerCase();
-    
+
     const keywords: Record<string, string[]> = {
       'invoice': ['invoice', 'inv-', 'inv_', 'inv '],
       'shipping_document': ['shipping', 'shipment', 'delivery', 'packing list', 'bill of lading'],
@@ -3704,7 +3712,7 @@ function filterByDocumentType(results: SearchResult[], docTypes: string[]): Sear
       'judgment': ['judgment', 'judgement'],
       'case_law': ['case', 'law', 'legal'],
     };
-    
+
     return allowedDocTypes.some(docType => {
       const typeKeywords = keywords[docType] || [docType];
       return typeKeywords.some(keyword => fileName.includes(keyword) || text.includes(keyword));
@@ -3769,11 +3777,11 @@ export async function getDocumentChunks(
     tenantId: options.tenantId,
     index: CHUNKS_INDEX
   });
-  
+
   // Try without tenant_id filter first (chunks might not have tenant_id set)
   // Try searching by doc_id first
   const filters: any[] = [];  // Start with empty filters - don't filter by tenant_id initially
-  
+
   let body: any = {
     size: options.size || 1000,  // Increase default size to get all chunks
     query: {
@@ -3819,12 +3827,12 @@ export async function getDocumentChunks(
         { created_at: { order: 'asc' } }
       ]
     };
-    
+
     response = await request(`/${CHUNKS_INDEX}/_search`, {
       method: 'POST',
       body: JSON.stringify(body)
     });
-    
+
     logger.info(`📊 getDocumentChunks response (by s3_key):`, {
       totalHits: response.hits?.total?.value || response.hits?.total || 0,
       hitsLength: response.hits?.hits?.length || 0,
@@ -3867,7 +3875,7 @@ export async function getDocumentChunks(
   }));
 
   logger.info(`✅ getDocumentChunks returning ${results.length} chunks for docId ${docId}`);
-  
+
   return results;
 }
 
@@ -3953,7 +3961,7 @@ export async function updateChunkS3Url(chunkId: string, s3Url: string, s3Key: st
       s3_url: s3Url,
       s3_key: s3Key
     };
-    
+
     if (originalFileName) {
       updateDoc.original_file_name = originalFileName;
     }

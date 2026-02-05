@@ -13,7 +13,7 @@ import { getBullMQConnection } from './redisConnectionFactory';
 // Queue options - use connection factory for proper ioredis configuration
 const getQueueOptions = (): QueueOptions => {
   const connection = getBullMQConnection();
-  
+
   return {
     connection,
     defaultJobOptions: {
@@ -87,6 +87,7 @@ export interface ChatJobData {
   };
   searchMode?: 'all' | 'document' | 'web';
   conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
+  userRole?: string;
 }
 
 /**
@@ -135,15 +136,15 @@ export async function enqueueChatMessage(
   priority: boolean = false
 ): Promise<Job<ChatJobData, ChatJobResult>> {
   const queue = priority ? getPriorityChatQueue() : getChatQueue();
-  
+
   // Create unique job ID: sessionId-messageIndex
   // If messageIndex is a string with timestamp, use it as-is
   // If it's a number, convert to string
-  const messageIndexStr = typeof data.messageIndex === 'string' 
-    ? data.messageIndex 
+  const messageIndexStr = typeof data.messageIndex === 'string'
+    ? data.messageIndex
     : String(data.messageIndex);
   const jobId = `${data.sessionId}-${messageIndexStr}`;
-  
+
   try {
     const job = await queue.add(
       'process-chat',
@@ -158,7 +159,7 @@ export async function enqueueChatMessage(
         }
       }
     );
-    
+
     logger.info('📥 Chat message enqueued:', {
       jobId: job.id,
       sessionId: data.sessionId,
@@ -166,7 +167,7 @@ export async function enqueueChatMessage(
       priority,
       queue: priority ? 'priority' : 'standard'
     });
-    
+
     return job;
   } catch (error: any) {
     logger.error('Failed to enqueue chat message:', error);
@@ -201,16 +202,16 @@ export async function getJobStatus(jobId: string): Promise<{
       job = await getPriorityChatQueue().getJob(jobId);
       queue = getPriorityChatQueue();
     }
-    
+
     if (!job) {
       return null;
     }
-    
+
     const state = await job.getState();
     // Support both number (legacy) and ChainOfThoughtProgress (new) formats
     // BullMQ stores progress as JSON, so we need to handle both raw values and parsed objects
     let progress: number | ChainOfThoughtProgress | undefined = job.progress as any;
-    
+
     // If progress is a string (JSON), parse it
     if (progress && typeof progress === 'string') {
       const progressStr = progress; // Store string value for catch block
@@ -228,7 +229,7 @@ export async function getJobStatus(jobId: string): Promise<{
         }
       }
     }
-    
+
     // Log progress structure for debugging (only for structured progress to reduce log noise)
     if (isStructuredProgress(progress)) {
       logger.debug('📥 Retrieved structured progress from job:', {
@@ -240,10 +241,10 @@ export async function getJobStatus(jobId: string): Promise<{
         hasMasterAnalysis: !!progress.metadata?.masterAnalysis
       });
     }
-    
+
     let result = job.returnvalue as ChatJobResult | undefined;
     const failedReason = job.failedReason;
-    
+
     // CRITICAL FIX: If job is "active" but has a result, treat it as completed
     // This handles cases where Redis OOM prevents state update but job actually completed
     if (state === 'active' && result && result.success) {
@@ -255,7 +256,7 @@ export async function getJobStatus(jobId: string): Promise<{
       // Force state to "completed" for response
       const finalState = 'completed';
       // Return appropriate progress format - if it was structured, return 100% structured, otherwise return 100
-      const finalProgress = isStructuredProgress(progress) 
+      const finalProgress = isStructuredProgress(progress)
         ? { ...progress, percentage: 100, step: 'complete', message: 'Response ready!', details: 'Processing complete' }
         : 100;
       return {
@@ -273,28 +274,28 @@ export async function getJobStatus(jobId: string): Promise<{
         estimatedCompletion: undefined
       };
     }
-    
+
     // Check if job is stalled (active but hasn't updated in a while)
     let stalled: boolean | undefined = undefined;
     let waitTime: number | undefined;
     let estimatedCompletion: Date | undefined;
-    
+
     if (state === 'active' && job.processedOn) {
       // If job has a result, it's completed - not stalled
       if (result && result.success) {
         stalled = false;
       } else {
         // Validate progress - handle both number and ChainOfThoughtProgress
-        const progressValue = isStructuredProgress(progress) 
-          ? progress.percentage 
+        const progressValue = isStructuredProgress(progress)
+          ? progress.percentage
           : (typeof progress === 'number' && !isNaN(progress) ? progress : 0);
-        
+
         // Don't mark as stalled if progress is 100 - job is completed
         if (progressValue < 100) {
           const timeSinceProcessed = Date.now() - job.processedOn;
           const STALL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
           stalled = timeSinceProcessed > STALL_THRESHOLD_MS;
-          
+
           // CRITICAL FIX: If job has been active for a long time, check if result exists
           // This handles cases where job completed but Redis state wasn't updated
           if (stalled && timeSinceProcessed > 10 * 60 * 1000) { // 10 minutes
@@ -330,7 +331,7 @@ export async function getJobStatus(jobId: string): Promise<{
               logger.debug('Could not check stale result:', checkError);
             }
           }
-          
+
           if (stalled) {
             logger.warn('Job appears stalled:', {
               jobId,
@@ -344,19 +345,19 @@ export async function getJobStatus(jobId: string): Promise<{
         }
       }
     }
-    
+
     if (state === 'waiting' || state === 'delayed') {
       waitTime = Date.now() - job.timestamp;
-      
+
       // Estimate completion based on average processing time (if we have metrics)
       // Default estimate: 2 minutes for waiting jobs
       const estimatedProcessingTime = 2 * 60 * 1000;
       estimatedCompletion = new Date(Date.now() + estimatedProcessingTime);
     }
-    
+
     // Check if job is delayed (scheduled for future)
     const delayed: boolean = state === 'delayed' || (!!job.opts?.delay && job.opts.delay > 0);
-    
+
     return {
       id: job.id!,
       state,
@@ -392,16 +393,16 @@ export async function cleanupOldJobs(): Promise<{
     logger.debug('⚠️ Cleanup already in progress, skipping duplicate call');
     return { completedRemoved: 0, failedRemoved: 0, totalRemoved: 0 };
   }
-  
+
   cleanupLock.isRunning = true;
   let completedRemoved = 0;
   let failedRemoved = 0;
-  
+
   try {
     // CRITICAL: Check memory before attempting cleanup
     const { getRedisMemoryInfo } = await import('./redisMemoryMonitor');
     const memoryInfo = await getRedisMemoryInfo();
-    
+
     if (memoryInfo) {
       // Skip cleanup if memory is critical (>= 90%) - cleanup script will fail with OOM
       if (memoryInfo.status === 'critical' || memoryInfo.usagePercentRss >= 90) {
@@ -412,14 +413,14 @@ export async function cleanupOldJobs(): Promise<{
         });
         return { completedRemoved: 0, failedRemoved: 0, totalRemoved: 0 };
       }
-      
+
       // Use smaller batches if memory is high (>= 80%)
       const useSmallBatches = memoryInfo.status === 'warning' || memoryInfo.usagePercentRss >= 80;
       const completedBatchSize = useSmallBatches ? 100 : 500;
       const failedBatchSize = useSmallBatches ? 50 : 100;
       const completedAge = useSmallBatches ? 2 * 3600 * 1000 : 6 * 3600 * 1000; // 2 hours if high memory, 6 hours otherwise
       const failedAge = useSmallBatches ? 6 * 3600 * 1000 : 24 * 3600 * 1000; // 6 hours if high memory, 24 hours otherwise
-      
+
       if (useSmallBatches) {
         logger.info('⚠️ Using smaller cleanup batches due to high memory usage', {
           usagePercent: `${memoryInfo.usagePercentRss.toFixed(1)}%`,
@@ -427,21 +428,21 @@ export async function cleanupOldJobs(): Promise<{
           failedBatchSize
         });
       }
-      
+
       try {
         const completedCleanup1 = await getChatQueue().clean(completedAge, completedBatchSize, 'completed');
         const completedCleanup2 = await getPriorityChatQueue().clean(completedAge, completedBatchSize, 'completed');
         const failedCleanup1 = await getChatQueue().clean(failedAge, failedBatchSize, 'failed');
         const failedCleanup2 = await getPriorityChatQueue().clean(failedAge, failedBatchSize, 'failed');
-        
+
         completedRemoved = (completedCleanup1?.length || 0) + (completedCleanup2?.length || 0);
         failedRemoved = (failedCleanup1?.length || 0) + (failedCleanup2?.length || 0);
       } catch (cleanupError: any) {
         const errorMessage = cleanupError?.message || String(cleanupError) || '';
-        const isOOMError = errorMessage.includes('OOM') || 
-                          errorMessage.includes('bigredis-max-ram') ||
-                          errorMessage.includes('command not allowed when used RAM');
-        
+        const isOOMError = errorMessage.includes('OOM') ||
+          errorMessage.includes('bigredis-max-ram') ||
+          errorMessage.includes('command not allowed when used RAM');
+
         if (isOOMError) {
           logger.error('❌ Redis OOM during cleanup - memory too high to execute cleanup script', {
             error: errorMessage,
@@ -460,11 +461,11 @@ export async function cleanupOldJobs(): Promise<{
       const completedCleanup2 = await getPriorityChatQueue().clean(2 * 3600 * 1000, 100, 'completed');
       const failedCleanup1 = await getChatQueue().clean(6 * 3600 * 1000, 50, 'failed');
       const failedCleanup2 = await getPriorityChatQueue().clean(6 * 3600 * 1000, 50, 'failed');
-      
+
       completedRemoved = (completedCleanup1?.length || 0) + (completedCleanup2?.length || 0);
       failedRemoved = (failedCleanup1?.length || 0) + (failedCleanup2?.length || 0);
     }
-    
+
     if (completedRemoved + failedRemoved > 0) {
       logger.info('✅ Cleaned up old queue jobs:', {
         completedRemoved,
@@ -483,7 +484,7 @@ export async function cleanupOldJobs(): Promise<{
     // Always clear the lock, even if there's an error
     cleanupLock.isRunning = false;
   }
-  
+
   return {
     completedRemoved,
     failedRemoved,
@@ -509,7 +510,7 @@ export async function getQueueMetrics(): Promise<{
     await getChatQueue().getFailedCount(),
     await getChatQueue().getDelayedCount()
   ]);
-  
+
   const [priorityWaiting, priorityActive, priorityCompleted, priorityFailed, priorityDelayed] = await Promise.all([
     await getPriorityChatQueue().getWaitingCount(),
     await getPriorityChatQueue().getActiveCount(),
@@ -517,17 +518,17 @@ export async function getQueueMetrics(): Promise<{
     await getPriorityChatQueue().getFailedCount(),
     await getPriorityChatQueue().getDelayedCount()
   ]);
-  
+
   // Get stalled jobs count (jobs that are active but haven't updated in a while)
   let stalled = 0;
   try {
     const standardJobs = await getChatQueue().getJobs(['active'], 0, 100);
     const priorityJobs = await getPriorityChatQueue().getJobs(['active'], 0, 100);
     const allActiveJobs = [...standardJobs, ...priorityJobs];
-    
+
     const now = Date.now();
     const STALL_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
-    
+
     stalled = allActiveJobs.filter(job => {
       const processedOn = job.processedOn;
       if (!processedOn) return false;
@@ -537,7 +538,7 @@ export async function getQueueMetrics(): Promise<{
   } catch (error) {
     logger.warn('Failed to get stalled jobs count:', error);
   }
-  
+
   return {
     waiting: waiting + priorityWaiting,
     active: active + priorityActive,
@@ -570,26 +571,26 @@ export async function getQueueHealth(): Promise<{
 }> {
   const issues: string[] = [];
   let lastProcessed: Date | undefined;
-  
+
   try {
     const metrics = await getQueueMetrics();
-    
+
     // Check if workers are processing jobs
     // Workers are considered healthy if they've processed a job in the last 10 minutes
     try {
       const recentCompleted = await getChatQueue().getJobs(['completed'], 0, 1);
       const priorityCompleted = await getPriorityChatQueue().getJobs(['completed'], 0, 1);
       const allRecent = [...recentCompleted, ...priorityCompleted];
-      
+
       if (allRecent.length > 0) {
-        const mostRecent = allRecent.sort((a, b) => 
+        const mostRecent = allRecent.sort((a, b) =>
           (b.finishedOn || 0) - (a.finishedOn || 0)
         )[0];
         if (mostRecent.finishedOn) {
           lastProcessed = new Date(mostRecent.finishedOn);
           const timeSinceLastProcessed = Date.now() - mostRecent.finishedOn;
           const WORKER_IDLE_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes
-          
+
           if (timeSinceLastProcessed > WORKER_IDLE_THRESHOLD_MS && metrics.waiting > 0) {
             issues.push(`Workers appear idle - last job processed ${Math.round(timeSinceLastProcessed / 1000 / 60)} minutes ago`);
           }
@@ -600,22 +601,22 @@ export async function getQueueHealth(): Promise<{
     } catch (error) {
       logger.warn('Failed to check last processed time:', error);
     }
-    
+
     // Check for stalled jobs
     if (metrics.stalled && metrics.stalled > 0) {
       issues.push(`${metrics.stalled} job(s) appear stalled (active > 5 minutes)`);
     }
-    
+
     // Check for excessive failed jobs
     if (metrics.failed > 100) {
       issues.push(`High number of failed jobs: ${metrics.failed}`);
     }
-    
+
     // Check for excessive delayed jobs
     if (metrics.delayed > 50) {
       issues.push(`High number of delayed jobs: ${metrics.delayed}`);
     }
-    
+
     // Check queue connectivity
     let standardConnected = false;
     let priorityConnected = false;
@@ -625,17 +626,17 @@ export async function getQueueHealth(): Promise<{
     } catch (error) {
       issues.push('Standard queue connection issue');
     }
-    
+
     try {
       await getPriorityChatQueue().getWaitingCount();
       priorityConnected = true;
     } catch (error) {
       issues.push('Priority queue connection issue');
     }
-    
+
     // Workers are considered available if jobs are being processed or no jobs waiting
     const hasWorkers = lastProcessed !== undefined || metrics.waiting === 0;
-    
+
     return {
       healthy: issues.length === 0 && standardConnected && priorityConnected,
       queues: {

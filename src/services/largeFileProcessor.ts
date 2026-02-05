@@ -48,7 +48,7 @@ async function convertPdfPagesToImages(pdfPath: string, outputDir: string): Prom
     // Use ImageMagick to convert PDF pages to JPEG images
     // Format: page-001.jpg, page-002.jpg, etc.
     const outputPattern = path.join(outputDir, 'page-%03d.jpg');
-    
+
     await run('convert', [
       '-density', '150',      // 150 DPI for good quality without huge files
       '-quality', '85',       // Good JPEG quality
@@ -56,14 +56,14 @@ async function convertPdfPagesToImages(pdfPath: string, outputDir: string): Prom
       pdfPath,
       outputPattern
     ]);
-    
+
     // Find all generated image files
     const files = await fs.readdir(outputDir);
     const imageFiles = files
       .filter(f => f.startsWith('page-') && f.endsWith('.jpg'))
       .sort()
       .map(f => path.join(outputDir, f));
-    
+
     logger.info(`✅ Converted PDF to ${imageFiles.length} images`);
     return imageFiles;
   } catch (error: any) {
@@ -78,32 +78,32 @@ async function convertPdfPagesToImages(pdfPath: string, outputDir: string): Prom
 async function extractTextWithGPT4Vision(pdfBuffer: Buffer, chunkIndex: number): Promise<{ text: string; workdir: string | null }> {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), `gpt4-fallback-${uuidv4()}-`));
   const pdfPath = path.join(tmp, 'chunk.pdf');
-  
+
   try {
     // Write PDF to temp file
     await fs.writeFile(pdfPath, pdfBuffer);
-    
+
     // Convert PDF pages to images
     const imageFiles = await convertPdfPagesToImages(pdfPath, tmp);
-    
+
     if (imageFiles.length === 0) {
       throw new Error('No images generated from PDF');
     }
-    
+
     logger.info(`🤖 Using GPT-4 vision fallback for chunk ${chunkIndex} (${imageFiles.length} pages)`);
-    
+
     const pageTexts: string[] = [];
-    
+
     // Process each page image with GPT-4 vision
     for (let i = 0; i < imageFiles.length; i++) {
       const imagePath = imageFiles[i];
       const pageNum = i + 1;
-      
+
       try {
         // Read image as base64
         const imageBuffer = await fs.readFile(imagePath);
         const base64Image = imageBuffer.toString('base64');
-        
+
         // Analyze with GPT-4 vision
         const analysis = await aiService.analyzeImage({
           image: base64Image,
@@ -113,12 +113,12 @@ async function extractTextWithGPT4Vision(pdfBuffer: Buffer, chunkIndex: number):
           temperature: 0.1,
           maxTokens: 4000
         });
-        
+
         pageTexts.push(`--- Page ${pageNum} ---\n${analysis}`);
-        
+
         // Clean up image file immediately to save space
         await fs.unlink(imagePath);
-        
+
         // Small delay to avoid rate limits
         if (i < imageFiles.length - 1) {
           await new Promise(resolve => setTimeout(resolve, 500));
@@ -126,7 +126,7 @@ async function extractTextWithGPT4Vision(pdfBuffer: Buffer, chunkIndex: number):
       } catch (pageError: any) {
         logger.warn(`⚠️ GPT-4 vision failed for page ${pageNum} of chunk ${chunkIndex}:`, pageError.message);
         pageTexts.push(`[Page ${pageNum}: GPT-4 vision extraction failed - ${pageError.message}]`);
-        
+
         // Clean up image file even on error
         try {
           await fs.unlink(imagePath);
@@ -135,21 +135,21 @@ async function extractTextWithGPT4Vision(pdfBuffer: Buffer, chunkIndex: number):
         }
       }
     }
-    
+
     const combinedText = pageTexts.join('\n\n');
-    
+
     // Clean up PDF file
     try {
       await fs.unlink(pdfPath);
     } catch (cleanupError) {
       // Ignore cleanup errors
     }
-    
+
     return {
       text: combinedText,
       workdir: tmp
     };
-    
+
   } catch (error: any) {
     // Cleanup on error
     try {
@@ -167,22 +167,22 @@ async function extractTextWithGPT4Vision(pdfBuffer: Buffer, chunkIndex: number):
  */
 async function downloadFromS3ToFile(bucket: string, key: string, outputPath: string): Promise<void> {
   // logger.info(`⬇️ Downloading from S3: s3://${bucket}/${key}`);
-  
+
   const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
   const bodyStream: any = getRes.Body;
-  
+
   // Collect all chunks into a buffer, then write to file (cross-platform compatible)
   const chunks: Buffer[] = [];
-  
+
   return new Promise((resolve, reject) => {
     bodyStream.on('data', (chunk: Buffer) => {
       chunks.push(chunk);
     });
-    
+
     bodyStream.on('error', (error: any) => {
       reject(error);
     });
-    
+
     bodyStream.on('end', async () => {
       try {
         // Write all chunks to file as binary
@@ -211,27 +211,27 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
     pagesPerChunk = 20,
     ocrJobs = '1' // Single thread for low memory usage
   } = options;
-  
+
   logger.info('🚀 Processing large PDF:', key);
-  
+
   let workdir: string | null = null;
   let inputFilePath: string | null = null;
-  
+
   try {
     // Step 1: Download file from S3 to temp file (cross-platform)
     inputFilePath = path.join(os.tmpdir(), `pdf-${uuidv4()}.pdf`);
     await downloadFromS3ToFile(bucket, key, inputFilePath);
-    
+
     // Check file size
     const stats = await fs.stat(inputFilePath);
     const fileSizeMB = Math.round(stats.size / 1024 / 1024);
-    
+
     // Step 2: Split PDF into smaller chunks
     const pdfBuffer = await fs.readFile(inputFilePath);
-    
+
     let chunks: string[];
     let splitWorkdir: string;
-    
+
     try {
       const result = await splitPdfBufferIntoChunks(pdfBuffer, pagesPerChunk);
       chunks = result.chunks;
@@ -239,7 +239,7 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
       workdir = splitWorkdir;
     } catch (splitError: any) {
       logger.warn('⚠️ PDF splitting failed, trying with smaller chunks:', splitError.message);
-      
+
       // Try with smaller chunks (25 pages instead of 50)
       try {
         const result = await splitPdfBufferIntoChunks(pdfBuffer, 25);
@@ -249,7 +249,7 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
         logger.info('✅ PDF split with smaller chunks (25 pages)');
       } catch (smallerError: any) {
         logger.warn('⚠️ Even smaller chunks failed, trying with 10 pages:', smallerError.message);
-        
+
         // Try with even smaller chunks (10 pages)
         const result = await splitPdfBufferIntoChunks(pdfBuffer, 10);
         chunks = result.chunks;
@@ -258,23 +258,23 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
         logger.info('✅ PDF split with very small chunks (10 pages)');
       }
     }
-    
+
     // Free memory after splitting
     optimizeMemory();
-    
+
     logger.info(`📄 PDF: ${fileSizeMB}MB, ${chunks.length} chunks`);
     const chunkResults: Array<{ text: string; chunkIndex: number }> = [];
-    
+
     for (let i = 0; i < chunks.length; i++) {
       const chunkPath = chunks[i];
       const chunkIndex = i + 1;
-      
+
       logger.info(`📄 Chunk ${chunkIndex}/${chunks.length}`);
-      
+
       try {
         // Read chunk file
         const chunkBuffer = await fs.readFile(chunkPath);
-        
+
         // Perform OCR on this chunk (single-threaded, low RAM)
         // For image-based PDFs, skip OCR and use GPT-4 vision directly
         let ocrResult;
@@ -285,11 +285,11 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
           const errorMsg = String(ocrError.message || ocrError || '').toLowerCase();
           const errorStack = String(ocrError.stack || '').toLowerCase();
           const errorString = String(ocrError || '').toLowerCase();
-          
+
           // Check error object properties (e.g., bufferSize indicates image processing issue)
           const hasBufferSize = ocrError.bufferSize !== undefined;
           const errorJson = JSON.stringify(ocrError).toLowerCase();
-          
+
           // Check if this is an image-related OCR error
           const imageErrorIndicators = [
             'pixreadstreamjpeg',
@@ -307,21 +307,21 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
             'no pix returned',
             'pix not read'
           ];
-          
-          const isImageError = hasBufferSize || 
-            imageErrorIndicators.some(indicator => 
-              errorMsg.includes(indicator) || 
-              errorStack.includes(indicator) || 
+
+          const isImageError = hasBufferSize ||
+            imageErrorIndicators.some(indicator =>
+              errorMsg.includes(indicator) ||
+              errorStack.includes(indicator) ||
               errorString.includes(indicator) ||
               errorJson.includes(indicator)
             );
-          
+
           if (isImageError) {
             logger.info(`🖼️ Chunk ${chunkIndex} appears to be image-based (OCR error detected), skipping OCR and using GPT-4 vision directly`);
           } else {
             logger.warn(`⚠️ OCR failed for chunk ${chunkIndex}, trying GPT-4 vision fallback:`, ocrError.message);
           }
-          
+
           try {
             // Use GPT-4 vision for image-based PDFs or as fallback
             ocrResult = await extractTextWithGPT4Vision(chunkBuffer, chunkIndex);
@@ -335,12 +335,12 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
             };
           }
         }
-        
+
         chunkResults.push({
           text: ocrResult.text,
           chunkIndex
         });
-        
+
         // Clean up chunk OCR temp files
         if (ocrResult.workdir) {
           try {
@@ -349,13 +349,13 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
             logger.warn(`⚠️ Could not cleanup OCR temp directory for chunk ${chunkIndex}:`, cleanupError);
           }
         }
-        
+
         // Delete the chunk file to free disk space
         await fs.unlink(chunkPath);
-        
+
         // Force garbage collection after each chunk
         optimizeMemory();
-        
+
       } catch (chunkError) {
         logger.error(`❌ Failed to process chunk ${chunkIndex}:`, chunkError);
         // Continue with other chunks even if one fails
@@ -365,19 +365,19 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
         });
       }
     }
-    
+
     // Step 4: Combine all text
     const combinedText = chunkResults
       .sort((a, b) => a.chunkIndex - b.chunkIndex)
       .map(r => r.text)
       .join('\n\n');
-    
+
     logger.info(`📝 Combined: ${combinedText.length} chars`);
-    
+
     if (combinedText.length === 0) {
       throw new Error('No text extracted from any chunks');
     }
-    
+
     // Step 5: Extract entities from full text (enrichment before embedding)
     logger.info('🔍 Extracting entities from document...');
     const entities = await extractEntitiesFromText(combinedText);
@@ -391,35 +391,35 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
       case_numbers: entities.case_numbers?.length || 0,
       language: entities.language || []
     });
-    
+
     // Step 6: Chunk the text for indexing
     const textChunks = chunkWithLegalStructure(combinedText, { chunkSize: 2000, overlap: 200 });
     logger.info(`📦 Text chunks: ${textChunks.length}`);
-    
+
     // Step 7: Generate embeddings and index
-    
+
     // text-embedding-3-small has a max of 8192 tokens per request
     const MAX_TOKENS_PER_REQUEST = 8192;
     const ESTIMATED_CHARS_PER_TOKEN = 4;
     const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.6; // 60% safety
-    
+
     // Calculate adaptive batch size
-    const avgChunkSize = textChunks.length > 0 ? 
+    const avgChunkSize = textChunks.length > 0 ?
       textChunks.reduce((sum, c) => sum + c.text.length, 0) / textChunks.length : 2000;
     const maxBatchBySize = Math.max(1, Math.floor(MAX_CHARS_PER_BATCH / avgChunkSize));
     const EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize); // Conservative batch size
-    
+
     logger.info(`📊 Embedding config: batch=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}`);
     let indexedCount = 0;
-    
+
     for (let i = 0; i < textChunks.length; i += EMBEDDING_BATCH_SIZE) {
       const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textChunks.length);
       const batch = textChunks.slice(i, batchEnd);
-      
+
       try {
         // Generate embeddings for this batch
         const batchTexts = batch.map(c => c.text);
-        
+
         // Validate batch size before embedding
         const batchTokens = Math.ceil(batchTexts.reduce((sum, t) => sum + t.length, 0) / ESTIMATED_CHARS_PER_TOKEN);
         if (batchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
@@ -441,16 +441,16 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
               }
             }
           }
-          
+
           // Get S3 download URL
-          const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
-          
+          const s3Url = await getS3DownloadUrl(key, 86400, undefined, bucket); // 24 hour expiry
+
           // Index each chunk
           const now = new Date().toISOString();
           for (let j = 0; j < batch.length; j++) {
             const chunkData = batch[j];
             const chunk_id = uuidv4();
-            
+
             await indexChunk({
               chunk_id,
               doc_id: itemId || key,
@@ -469,25 +469,25 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
               model_version: String(modelVersion || ''),
               created_at: now,
             });
-            
+
             indexedCount++;
           }
           continue;
         }
-        
+
         const embedRes = await aiService.embed(batchTexts);
         const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
         const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-        
+
         // Get S3 download URL
-        const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
-        
+        const s3Url = await getS3DownloadUrl(key, 86400, undefined, bucket); // 24 hour expiry
+
         // Index each chunk
         const now = new Date().toISOString();
         for (let j = 0; j < batch.length; j++) {
           const chunkData = batch[j];
           const chunk_id = uuidv4();
-          
+
           await indexChunk({
             chunk_id,
             doc_id: itemId || key,
@@ -506,21 +506,21 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
             model_version: String(modelVersion || ''),
             created_at: now,
           });
-          
+
           indexedCount++;
         }
-        
+
         // Free memory after each batch
         optimizeMemory();
-        
+
       } catch (batchError) {
         logger.error(`❌ Failed to process batch ${Math.floor(i / EMBEDDING_BATCH_SIZE) + 1}:`, batchError);
         throw batchError;
       }
     }
-    
+
     logger.info(`✅ Indexed: ${indexedCount} chunks`);
-    
+
     // Step 7: Cleanup
     if (workdir) {
       await fs.rm(workdir, { recursive: true, force: true });
@@ -528,18 +528,18 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
     if (inputFilePath) {
       await fs.unlink(inputFilePath);
     }
-    
+
     logger.info('🎉 Processing completed!');
-    
+
     return {
       success: true,
       totalChunks: textChunks.length,
       totalText: combinedText
     };
-    
+
   } catch (error: any) {
     logger.error('❌ Large file processing failed:', error);
-    
+
     // Cleanup on error
     try {
       if (workdir) {
@@ -551,7 +551,7 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
     } catch (cleanupError) {
       logger.warn('⚠️ Could not cleanup temp files:', cleanupError);
     }
-    
+
     return {
       success: false,
       totalChunks: 0,

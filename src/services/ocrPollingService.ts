@@ -4,6 +4,7 @@ import { AppDataSource } from '../Database/config/database';
 import { UploadItem } from '../Database/models/UploadItem';
 import fs from 'node:fs/promises';
 import logger from '../utils/logger';
+import { jobStatusService, JobStage } from './jobStatusService';
 
 const POLL_INTERVAL_MS = parseInt(process.env.OCR_POLL_INTERVAL_MS || '10000');
 const MAX_POLL_ATTEMPTS = 60; // 10 minutes max (60 * 10s)
@@ -19,17 +20,58 @@ interface PollingResult {
 const pollingResults: Map<string, PollingResult> = new Map();
 
 /**
+ * Update our Redis job status based on AizenOCR status
+ */
+async function updateOurJobStatus(ourJobId: string, aizenStatus: string): Promise<void> {
+  try {
+    let percentage: number;
+
+    switch (aizenStatus) {
+      case 'queued':
+        percentage = 50; // Just started OCR
+        break;
+      case 'processing':
+      case 'started':
+        percentage = 60; // OCR in progress
+        break;
+      case 'completed':
+      case 'success':
+        percentage = 70; // OCR done, ready for indexing
+        break;
+      default:
+        return; // Don't update for unknown status
+    }
+
+    await jobStatusService.updateJobStatus(ourJobId, JobStage.OCR_PROCESSING, percentage);
+    logger.info(`📊 Updated job ${ourJobId} to ${percentage}% (AizenOCR status: ${aizenStatus})`);
+  } catch (error: any) {
+    logger.warn(`⚠️ Failed to update job status for ${ourJobId}:`, error.message);
+  }
+}
+
+/**
  * Poll a single job for result
  */
 async function pollSingleJob(job: JobInfo): Promise<PollingResult | null> {
-  const { jobId, type, startedAt } = job;
-  
+  const { jobId, type, startedAt, ourJobId } = job;
+
   // Check if job has been running too long
   const elapsed = Date.now() - startedAt.getTime();
   const maxElapsed = MAX_POLL_ATTEMPTS * POLL_INTERVAL_MS;
-  
+
   if (elapsed > maxElapsed) {
     logger.warn(`⏱️ Job ${jobId} has been running for ${Math.round(elapsed / 1000)}s, marking as timeout`);
+
+    // Update our job to failed if linked
+    if (ourJobId) {
+      await jobStatusService.updateJobStatus(
+        ourJobId,
+        JobStage.FAILED,
+        0,
+        `Job timeout after ${Math.round(maxElapsed / 1000)}s`
+      ).catch(err => logger.warn(`⚠️ Failed to update job status:`, err.message));
+    }
+
     return {
       jobId,
       success: false,
@@ -39,10 +81,15 @@ async function pollSingleJob(job: JobInfo): Promise<PollingResult | null> {
 
   try {
     const result = await getJobResult(jobId, type === 'image' ? 'ocr' : 'pdf');
-    
+
+    // Update our job status based on AizenOCR status
+    if (ourJobId && result.status) {
+      await updateOurJobStatus(ourJobId, result.status);
+    }
+
     if (result.status === 'completed') {
       let extractedText = '';
-      
+
       if (type === 'image' && 'text' in result) {
         extractedText = result.text;
       } else if (type === 'pdf' && 'pages' in result) {
@@ -51,7 +98,7 @@ async function pollSingleJob(job: JobInfo): Promise<PollingResult | null> {
           .sort((a, b) => a.page_number - b.page_number)
           .map(page => page.text)
           .join('\n\n');
-        
+
         // Fallback to full_text if pages are empty
         if (!extractedText && result.full_text) {
           extractedText = result.full_text;
@@ -69,6 +116,17 @@ async function pollSingleJob(job: JobInfo): Promise<PollingResult | null> {
     return null;
   } catch (error: any) {
     logger.error(`❌ Error polling job ${jobId}:`, error.message);
+
+    // Update our job to failed if linked
+    if (ourJobId) {
+      await jobStatusService.updateJobStatus(
+        ourJobId,
+        JobStage.FAILED,
+        0,
+        error.message || 'OCR processing failed'
+      ).catch(err => logger.warn(`⚠️ Failed to update job status:`, err.message));
+    }
+
     return {
       jobId,
       success: false,
@@ -82,7 +140,7 @@ async function pollSingleJob(job: JobInfo): Promise<PollingResult | null> {
  */
 async function pollAllJobs(): Promise<void> {
   const activeJobs = ocrJobTracker.getActiveJobs();
-  
+
   if (activeJobs.length === 0) {
     return;
   }
@@ -103,10 +161,10 @@ async function pollAllJobs(): Promise<void> {
 
     // Job completed or failed
     pollingResults.set(job.jobId, result);
-    
+
     // Clean up file
     await ocrJobTracker.cleanupJobFile(job.jobId);
-    
+
     // Remove from tracker
     ocrJobTracker.removeJob(job.jobId);
 
@@ -114,7 +172,7 @@ async function pollAllJobs(): Promise<void> {
       logger.info(`✅ Job ${job.jobId} completed successfully (${result.text?.length || 0} chars extracted)`);
     } else {
       logger.error(`❌ Job ${job.jobId} failed: ${result.error}`);
-      
+
       // Update UploadItem if itemId can be derived from s3Key
       // Note: This might need to be handled differently based on your data model
       // For now, we'll just log the error
@@ -141,7 +199,7 @@ export function removePollingResult(jobId: string): void {
  */
 export function startPollingService(): void {
   logger.info(`🚀 Starting OCR polling service (interval: ${POLL_INTERVAL_MS}ms)`);
-  
+
   const pollInterval = setInterval(async () => {
     try {
       await pollAllJobs();

@@ -6,7 +6,8 @@ export async function generateSourceS3Url(
   s3Key?: string,
   originalFileName?: string,
   chunkId?: string,
-  existingS3Url?: string
+  existingS3Url?: string,
+  bucket?: string
 ): Promise<{
   s3Url: string | undefined;
   s3Key: string;
@@ -23,7 +24,7 @@ export async function generateSourceS3Url(
     // Don't generate URLs for plain UUIDs
     if (docId.includes('/') || docId.includes('documents')) {
       try {
-        finalS3Url = await getS3DownloadUrl(docId, 3600); // 1 hour expiry
+        finalS3Url = await getS3DownloadUrl(docId, 3600, undefined, bucket); // 1 hour expiry
         finalS3Key = docId;
         if (chunkId) {
           logger.info(`🔧 Generated presigned S3 URL for chunk ${chunkId}:`, finalS3Url);
@@ -60,13 +61,13 @@ export async function generateSourceS3Url(
  */
 export function sanitizeSourceText(text: string | undefined | null): string {
   if (!text) return '';
-  
+
   // First, remove null bytes and control characters
   let sanitized = text
     .replace(/\u0000/g, '') // Remove null bytes (PostgreSQL JSONB cannot handle these)
     .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g, '') // Remove other control characters
     .trim();
-  
+
   // Remove any invalid UTF-8 sequences that might cause PostgreSQL issues
   // Replace any character that's not valid UTF-8 with a space
   try {
@@ -76,11 +77,11 @@ export function sanitizeSourceText(text: string | undefined | null): string {
     // If UTF-8 conversion fails, remove problematic characters
     sanitized = sanitized.replace(/[^\x20-\x7E\u00A0-\uFFFF]/g, '');
   }
-  
+
   // Remove any remaining problematic characters that PostgreSQL JSONB might reject
   // This includes certain Unicode control characters and private use area characters
   sanitized = sanitized.replace(/[\uFFFE\uFFFF]/g, ''); // Remove non-characters
-  
+
   return sanitized;
 }
 

@@ -15,62 +15,56 @@ import {
 } from '../../services/aiService';
 import logger from '../../utils/logger';
 import { countTokens } from '../../utils/contextWindowManager';
-import { createClaudeAdapter } from './claudeAdapter';
+import { createGeminiAdapter } from './geminiAdapter';
 
 /**
  * Maximum context tokens for different OpenAI models
+ * based on official docs and reasonable 2026 defaults.
  */
 const MAX_CONTEXT_TOKENS: Record<string, number> = {
-  'gpt-5.1': 400000,
-  'gpt-5-latest': 400000,
+  'gpt-5.1': 200000,
+  'gpt-5.2': 200000,
+  'gpt-5-latest': 200000,
+  'gpt-5-mini': 128000,
   'gpt-5-nano': 128000,
   'gpt-4o': 128000,
-  'gpt-4o-mini': 128000,
   'gpt-4-turbo': 128000,
   'gpt-4': 8192,
   'gpt-3.5-turbo': 16385,
 };
 
-/**
- * Calculate safe max_tokens based on prompt size and model context window
- * Applies 5-10% safety margin to prevent token limit errors
- */
+// --- Helpers ---
+
+function isReasoningModel(model: string): boolean {
+  return model.includes('gpt-5') || model.includes('o1') || model.includes('o3');
+}
+
 function calculateSafeMaxTokens(
   model: string,
   messages: ChatMessage[],
   requestedMaxTokens: number,
   tools?: any[]
 ): { safeMaxTokens: number; promptTokens: number; contextWindow: number; appliedMargin: number } {
-  // Get model context window (default to 128k if unknown)
   const contextWindow = MAX_CONTEXT_TOKENS[model] || MAX_CONTEXT_TOKENS['gpt-4o'] || 128000;
-  
-  // Estimate prompt tokens
+
   let promptTokens = 0;
   for (const msg of messages) {
-    if (msg.content) {
-      promptTokens += countTokens(msg.content);
-    }
+    if (msg.content) promptTokens += countTokens(msg.content);
   }
-  
-  // Add overhead for message structure, system prompts, etc. (roughly 10% overhead)
+
   const messageOverhead = Math.ceil(promptTokens * 0.1);
-  
-  // Estimate tool tokens if present
   let toolTokens = 0;
   if (tools && Array.isArray(tools)) {
-    const toolsJson = JSON.stringify(tools);
-    toolTokens = countTokens(toolsJson);
+    toolTokens = countTokens(JSON.stringify(tools));
   }
-  
+
   const totalPromptTokens = promptTokens + messageOverhead + toolTokens;
-  
-  // Apply 7.5% safety margin (middle of 5-10% range)
-  const safetyMargin = 0.075;
+  const safetyMargin = 0.075; // 7.5%
   const availableForCompletion = Math.floor(contextWindow * (1 - safetyMargin)) - totalPromptTokens;
-  
-  // Safe max is the minimum of requested and available
+
+  // Ensure we request at least 1 token, but cap at requestedMaxTokens
   const safeMaxTokens = Math.max(1, Math.min(requestedMaxTokens, availableForCompletion));
-  
+
   return {
     safeMaxTokens,
     promptTokens: totalPromptTokens,
@@ -79,94 +73,96 @@ function calculateSafeMaxTokens(
   };
 }
 
-/**
- * Sleep helper for retry backoff
- */
+function buildRequestBody(
+  model: string,
+  messages: ChatMessage[],
+  maxTokens: number,
+  options?: ChatRequestOptions,
+  stream: boolean = false
+): Record<string, any> {
+  const tools = (options as any)?.tools;
+  const reasoning = isReasoningModel(model);
+  // Reasoning models often reject temperature entirely, or require it to be 1. 
+  // Safest to strictly omit it if it's a reasoning model, unless explicitly needed.
+  const temperature = reasoning ? undefined : options?.temperature ?? 0.2;
+
+  const body: Record<string, any> = {
+    model,
+    messages,
+    max_completion_tokens: maxTokens, // Modern standard replacing max_tokens
+    stream
+  };
+
+  if (temperature !== undefined) {
+    body.temperature = temperature;
+  }
+
+  // Reasoning Effort (e.g. 'low', 'medium', 'high')
+  if (options?.reasoning?.effort) {
+    body.reasoning_effort = options.reasoning.effort;
+  }
+
+  // Tools
+  if (tools && Array.isArray(tools)) {
+    body.tools = tools;
+    body.tool_choice = (options as any).functionCall === 'auto' ? 'auto' : undefined;
+  }
+
+  return body;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-/**
- * Create GPT/OpenAI Adapter
- * Compatible with OpenAI API and Azure OpenAI via environment configuration
- */
+// --- Adapter Implementation ---
+
 export function createGPTAdapter(): AIProviderAdapter {
   const apiKey = process.env.OPENAI_API_KEY || '';
   const baseUrl = process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1';
-  const defaultModel = process.env.OPENAI_MODEL || 'gpt-5.1';
-  
-  // Lazy load Claude adapter for fallback (only if needed)
-  let claudeAdapter: AIProviderAdapter | null = null;
-  const getClaudeAdapter = (): AIProviderAdapter => {
-    if (!claudeAdapter) {
-      claudeAdapter = createClaudeAdapter();
-    }
-    return claudeAdapter;
+  // Default to gpt-5-mini if not set, as it is the most balanced current model
+  const defaultModel = process.env.OPENAI_MODEL || 'gpt-5-mini';
+
+  let geminiAdapter: AIProviderAdapter | null = null;
+  const getGeminiAdapter = (): AIProviderAdapter => {
+    if (!geminiAdapter) geminiAdapter = createGeminiAdapter();
+    return geminiAdapter;
   };
 
   return {
     async chat(messages: ChatMessage[], options?: ChatRequestOptions): Promise<ChatResponse> {
       const model = options?.model || defaultModel;
-      const temperature = model === 'gpt-5-nano' ? undefined : options?.temperature ?? 0.2;
-      const requestedMaxTokens = options?.maxTokens ?? 2000;
-      const useCompletionTokens = model.startsWith('gpt-5');
-      const supportsAdvancedControls = model.includes('gpt-5-nano');
+      const requestedMaxTokens = options?.maxTokens ?? 4000;
       const tools = (options as any)?.tools;
 
-      // Calculate safe max tokens with safety margin
+      // 1. Calculate Tokens
       const tokenCalc = calculateSafeMaxTokens(model, messages, requestedMaxTokens, tools);
       const safeMaxTokens = tokenCalc.safeMaxTokens;
 
-      // Check if we have enough headroom
       if (safeMaxTokens <= 0) {
-        logger.error('❌ No headroom for completion tokens:', {
-          model,
-          promptTokens: tokenCalc.promptTokens,
-          contextWindow: tokenCalc.contextWindow,
-          availableForCompletion: tokenCalc.contextWindow * (1 - tokenCalc.appliedMargin / 100) - tokenCalc.promptTokens
-        });
-        throw new Error(`Prompt tokens (${tokenCalc.promptTokens}) exceed available context window (${tokenCalc.contextWindow}) with safety margin. Please reduce prompt size.`);
+        logger.error('❌ No headroom for completion tokens:', { model, ...tokenCalc });
+        throw new Error(`Prompt tokens (${tokenCalc.promptTokens}) exceed available context window.`);
       }
 
-      // Retry configuration
+      // 2. Retry Loop
       const MAX_RETRIES = 3;
-      const INITIAL_BACKOFF_MS = 1000; // 1 second
+      const INITIAL_BACKOFF_MS = 1000;
       let lastError: Error | null = null;
       let lastResponse: ChatResponse | null = null;
 
-      // Retry loop with exponential backoff
       for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
         try {
-          // Adjust max tokens on retry if previous attempt was truncated
+          // Adjust max tokens for retry if needed
           let currentMaxTokens = safeMaxTokens;
           if (attempt > 0 && lastResponse) {
-            // If previous attempt was truncated, reduce max tokens by 20% for retry
             currentMaxTokens = Math.max(100, Math.floor(safeMaxTokens * 0.8));
           }
 
-          const requestBody: Record<string, any> = {
-            model,
-            messages,
-            ...(temperature !== undefined ? { temperature } : {}),
-            ...(useCompletionTokens
-              ? { max_completion_tokens: currentMaxTokens }
-              : { max_tokens: currentMaxTokens }
-            ),
-          };
+          const requestBody = buildRequestBody(model, messages, currentMaxTokens, options, false);
 
-          if (supportsAdvancedControls && options?.reasoning) {
-            requestBody.reasoning = options.reasoning;
-          }
-          if (supportsAdvancedControls && options?.text) {
-            requestBody.text = options.text;
-          }
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 30000); // 30s fail-fast
 
-          // Add function calling support (tools)
-          if (tools && Array.isArray(tools)) {
-            requestBody.tools = tools;
-            requestBody.tool_choice = (options as any).functionCall === 'auto' ? 'auto' : undefined;
-          }
-          
           const res = await fetch(`${baseUrl}/chat/completions`, {
             method: 'POST',
             headers: {
@@ -174,101 +170,52 @@ export function createGPTAdapter(): AIProviderAdapter {
               Authorization: `Bearer ${apiKey}`,
             },
             body: JSON.stringify(requestBody),
-          });
-          
+            signal: controller.signal as any
+          }).finally(() => clearTimeout(timeoutId));
+
           if (!res.ok) {
             const errorText = await res.text();
             const error = new Error(`OpenAI chat failed: ${res.status} ${errorText}`);
             lastError = error;
-            
-            // Don't retry on 4xx errors (client errors)
+
+            // Fail fast on client errors (4xx), except 429
             if (res.status >= 400 && res.status < 500 && res.status !== 429) {
-              logger.error('❌ Client error, not retrying:', {
-                status: res.status,
-                errorText: errorText.substring(0, 200)
-              });
+              logger.error('❌ Client error, not retrying:', { status: res.status, errorText });
               throw error;
             }
-            
-            // Retry on 5xx errors and 429 (rate limit)
+
             if (attempt < MAX_RETRIES) {
-              const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt) + Math.random() * 1000; // Exponential backoff with jitter
-              logger.warn(`⚠️ Request failed (attempt ${attempt + 1}/${MAX_RETRIES + 1}), retrying after ${Math.round(backoffMs)}ms:`, {
-                status: res.status,
-                errorText: errorText.substring(0, 200)
-              });
+              const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt) + Math.random() * 500;
+              logger.warn(`⚠️ Request failed (attempt ${attempt + 1}), retrying in ${Math.round(backoffMs)}ms...`);
               await sleep(backoffMs);
               continue;
             }
-            
             throw error;
           }
-          
+
           const json: any = await res.json();
           const choice = json.choices?.[0];
           let responseText = choice?.message?.content ?? '';
           const finishReason = choice?.finish_reason;
           const isTruncated = finishReason === 'length';
           const isEmpty = !responseText || responseText.trim().length === 0;
-          const isFiltered = finishReason === 'content_filter';
 
-          // Handle truncation - retry with smaller max_tokens if we have retries left
-          if (isTruncated && attempt < MAX_RETRIES) {
-            lastResponse = {
-              text: responseText,
-              model: json.model ?? model,
-              usage: {
-                inputTokens: json.usage?.prompt_tokens,
-                outputTokens: json.usage?.completion_tokens,
-                totalTokens: json.usage?.total_tokens,
-              },
-              raw: json,
-            };
-            // Continue to retry with smaller max_tokens
-            continue;
-          }
-
-          // Handle empty or filtered responses - retry if we have attempts left
-          if ((isEmpty || isFiltered) && attempt < MAX_RETRIES) {
-            const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt) + Math.random() * 1000;
+          // Retry on Truncation or Empty - if we still have retries
+          if ((isTruncated || isEmpty) && attempt < MAX_RETRIES) {
+            const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt);
             await sleep(backoffMs);
             continue;
           }
 
-          // If we get here, either we have content or we've exhausted retries
+          // Fallback to Gemini if totally empty after retries
           if (isEmpty) {
-            logger.error('❌ Empty response after all retries:', {
-              attempts: attempt + 1,
-              finishReason,
-              usage: json.usage,
-              model: json.model
-            });
-            
-            // Fallback to Claude adapter
+            logger.error('❌ Empty response from OpenAI, failing over to Gemini...');
             try {
-              const claudeAdapter = getClaudeAdapter();
-              const fallbackResponse = await claudeAdapter.chat(messages, {
-                ...options,
-                maxTokens: Math.min(options?.maxTokens || 4096, 4096) // Claude's default max
-              });
-              
-              return fallbackResponse;
+              return await getGeminiAdapter().chat(messages, { ...options, model: 'gemini-2.0-flash' });
             } catch (fallbackError: any) {
-              logger.error('❌ Claude fallback also failed:', {
-                error: fallbackError.message
-              });
-              // Return the empty response with metadata
-              responseText = '[Empty response from API after retries and fallback]';
+              logger.error(`❌ Gemini fallback failed: ${fallbackError.message}`);
+              responseText = '[Failed to generate response]';
             }
-          }
-
-          // Log metrics for successful or final response
-          if (isTruncated) {
-            logger.warn('⚠️ Response truncated (final attempt):', {
-              maxTokens: currentMaxTokens,
-              outputTokens: json.usage?.completion_tokens,
-              contentLength: responseText.length
-            });
           }
 
           return {
@@ -283,84 +230,36 @@ export function createGPTAdapter(): AIProviderAdapter {
           };
         } catch (error: any) {
           lastError = error;
-          
-          // If this is the last attempt, try Claude fallback
+          // If we exhausted retries (or had a fatal error on the last retry), fallback
           if (attempt === MAX_RETRIES) {
-            logger.error('❌ All OpenAI retries exhausted, falling back to Claude:', {
-              attempts: attempt + 1,
-              error: error.message
-            });
-            
+            logger.error(`❌ OpenAI exhausted. Switching to Gemini Fallback.`);
             try {
-              const claudeAdapter = getClaudeAdapter();
-              const fallbackResponse = await claudeAdapter.chat(messages, {
-                ...options,
-                maxTokens: Math.min(options?.maxTokens || 4096, 4096)
-              });
-              
-              return fallbackResponse;
-            } catch (fallbackError: any) {
-              logger.error('❌ Claude fallback also failed:', {
-                error: fallbackError.message
-              });
-              throw new Error(`OpenAI chat failed after ${MAX_RETRIES + 1} attempts and Claude fallback failed: ${error.message}`);
+              return await getGeminiAdapter().chat(messages, { ...options, model: 'gemini-2.0-flash' });
+            } catch (fbError: any) {
+              throw new Error(`OpenAI and Gemini Fallback both failed. Last error: ${fbError.message}`);
             }
           }
-          
-          // Exponential backoff before retry
           if (attempt < MAX_RETRIES) {
-            const backoffMs = INITIAL_BACKOFF_MS * Math.pow(2, attempt) + Math.random() * 1000;
-            logger.warn(`⚠️ Request error (attempt ${attempt + 1}/${MAX_RETRIES + 1}), retrying after ${Math.round(backoffMs)}ms:`, {
-              error: error.message
-            });
-            await sleep(backoffMs);
+            await sleep(INITIAL_BACKOFF_MS * Math.pow(2, attempt));
           }
         }
       }
-
-      // Should never reach here, but TypeScript needs it
       throw lastError || new Error('Unexpected error in chat retry loop');
     },
 
     async chatStream(messages: ChatMessage[], options?: ChatRequestOptions): Promise<Readable> {
       const model = options?.model || defaultModel;
-      const temperature = model === 'gpt-5-nano' ? undefined : options?.temperature ?? 0.2;
-      const requestedMaxTokens = options?.maxTokens ?? 2000;
-      const useCompletionTokens = model.startsWith('gpt-5');
-      const supportsAdvancedControls = model.includes('gpt-5-nano');
+      const requestedMaxTokens = options?.maxTokens ?? 4000;
       const tools = (options as any)?.tools;
 
-      // Calculate safe max tokens with safety margin
       const tokenCalc = calculateSafeMaxTokens(model, messages, requestedMaxTokens, tools);
       const safeMaxTokens = tokenCalc.safeMaxTokens;
-      
-      // Check if we have enough headroom
+
       if (safeMaxTokens <= 0) {
-        logger.error('❌ No headroom for completion tokens in stream:', {
-          model,
-          promptTokens: tokenCalc.promptTokens,
-          contextWindow: tokenCalc.contextWindow
-        });
-        throw new Error(`Prompt tokens (${tokenCalc.promptTokens}) exceed available context window (${tokenCalc.contextWindow}) with safety margin. Please reduce prompt size.`);
+        throw new Error(`Prompt tokens exceed available context window.`);
       }
 
-      const requestBody: Record<string, any> = {
-        model,
-        messages,
-        ...(temperature !== undefined ? { temperature } : {}),
-        ...(useCompletionTokens
-          ? { max_completion_tokens: safeMaxTokens }
-          : { max_tokens: safeMaxTokens }
-        ),
-        stream: true,
-      };
-
-      if (supportsAdvancedControls && options?.reasoning) {
-        requestBody.reasoning = options.reasoning;
-      }
-      if (supportsAdvancedControls && options?.text) {
-        requestBody.text = options.text;
-      }
+      const requestBody = buildRequestBody(model, messages, safeMaxTokens, options, true);
 
       const res = await fetch(`${baseUrl}/chat/completions`, {
         method: 'POST',
@@ -370,59 +269,34 @@ export function createGPTAdapter(): AIProviderAdapter {
         },
         body: JSON.stringify(requestBody),
       });
-      
+
       if (!res.ok || !res.body) {
-        const errorText = await res.text();
-        logger.error('❌ OpenAI stream failed:', {
-          status: res.status,
-          errorText: errorText.substring(0, 200)
-        });
-        throw new Error(`OpenAI stream failed: ${res.status} ${errorText}`);
+        throw new Error(`OpenAI stream failed: ${res.status} ${await res.text()}`);
       }
-      
-      // Node 18+ fetch returns a web ReadableStream; convert to Node Readable
+
       const reader = res.body.getReader();
-      const nodeStream = new Readable({
-        read() {},
-      });
-      
+      const nodeStream = new Readable({ read() { } });
+
       (async () => {
         try {
-          let done = false;
-          let buffer = '';
-          let isTruncated = false;
-          
-          while (!done) {
-            const result = await reader.read();
-            done = result.done ?? false;
-            
-            if (result.value) {
-              buffer += Buffer.from(result.value).toString('utf-8');
-              nodeStream.push(Buffer.from(result.value));
-              
-              // Check for truncation in stream (look for "finish_reason":"length" in SSE data)
-              if (buffer.includes('"finish_reason":"length"')) {
-                isTruncated = true;
-              }
-            }
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            nodeStream.push(Buffer.from(value));
           }
-          
           nodeStream.push(null);
         } catch (err) {
-          logger.error('❌ Stream error:', {
-            error: err instanceof Error ? err.message : String(err)
-          });
           nodeStream.destroy(err as Error);
         }
       })();
-      
+
       return nodeStream;
     },
 
     async embed(input: string | string[], options?: EmbeddingOptions): Promise<EmbeddingResult | EmbeddingResult[]> {
       const model = options?.model || process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small';
       const inputs = Array.isArray(input) ? input : [input];
-      
+
       const res = await fetch(`${baseUrl}/embeddings`, {
         method: 'POST',
         headers: {
@@ -434,26 +308,18 @@ export function createGPTAdapter(): AIProviderAdapter {
           input: inputs,
         }),
       });
-      
+
       if (!res.ok) {
-        const errorText = await res.text();
-        logger.error('❌ OpenAI Embeddings Error:', {
-          status: res.status,
-          statusText: res.statusText,
-          errorText,
-          model,
-          inputCount: inputs.length
-        });
-        throw new Error(`OpenAI embeddings failed: ${res.status} ${errorText}`);
+        throw new Error(`OpenAI embeddings failed: ${res.status} ${await res.text()}`);
       }
-      
+
       const json: any = await res.json();
       const results: EmbeddingResult[] = json.data.map((d: any) => ({
         vector: d.embedding,
         model: json.model ?? model,
         dimensions: d.embedding?.length ?? (options?.dimensions ?? 0),
       }));
-      
+
       return Array.isArray(input) ? results : results[0];
     }
   };

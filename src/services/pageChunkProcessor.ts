@@ -49,12 +49,12 @@ export interface ChunkResult {
  */
 async function downloadFromS3ToFile(bucket: string, key: string, outputPath: string): Promise<void> {
   logger.info(`⬇️ Downloading from S3: s3://${bucket}/${key}`);
-  
+
   const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
   const bodyStream: any = getRes.Body;
-  
+
   const writeStream = await fs.open(outputPath, 'w');
-  
+
   return new Promise((resolve, reject) => {
     bodyStream.on('data', async (chunk: Buffer) => {
       try {
@@ -63,12 +63,12 @@ async function downloadFromS3ToFile(bucket: string, key: string, outputPath: str
         reject(error);
       }
     });
-    
+
     bodyStream.on('error', (error: any) => {
       writeStream.close();
       reject(error);
     });
-    
+
     bodyStream.on('end', async () => {
       await writeStream.close();
       logger.info(`✅ Downloaded to: ${outputPath}`);
@@ -96,18 +96,18 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     ocrJobs = '1',
     contentType = 'application/pdf'
   } = options;
-  
+
   logger.info(`🔧 Processing page chunk ${chunkIndex}: pages ${startPage}-${endPage}`, {
     jobId,
     key,
     requiresOCR
   });
-  
+
   // Check memory before starting to prevent OOM
   logMemoryUsage(`before chunk ${chunkIndex}`);
   const memUsage = process.memoryUsage();
   const rssMB = Math.round(memUsage.rss / 1024 / 1024);
-  
+
   if (rssMB > 800) { // 80% of 1GB dyno limit
     logger.warn(`⚠️ Memory too high (${rssMB}MB), deferring chunk ${chunkIndex} to prevent OOM`);
     await updateChunkProgress(jobId, chunkIndex, 'failed', 0, 'Memory threshold exceeded');
@@ -119,67 +119,67 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       error: 'Memory threshold exceeded - chunk deferred'
     };
   }
-  
+
   // Update chunk status to processing
   await updateChunkProgress(jobId, chunkIndex, 'processing');
-  
+
   let tempDir: string | null = null;
   let fullPdfPath: string | null = null;
-  
+
   try {
     // Step 1: Download full PDF to temp directory (cross-platform)
     tempDir = path.join(os.tmpdir(), `chunk-${jobId}-${chunkIndex}`);
     await fs.mkdir(tempDir, { recursive: true });
-    
+
     fullPdfPath = path.join(tempDir, 'full.pdf');
     await downloadFromS3ToFile(bucket, key, fullPdfPath);
-    
+
     // Check file size
     const stats = await fs.stat(fullPdfPath);
     const fileSizeMB = Math.round(stats.size / 1024 / 1024);
     logger.info(`📄 Downloaded PDF: ${fileSizeMB}MB for chunk ${chunkIndex}`);
-    
+
     if (fileSizeMB > 50) {
       logger.warn(`⚠️ Large PDF (${fileSizeMB}MB) - using aggressive memory management`);
     }
-    
+
     logMemoryUsage(`after downloading PDF for chunk ${chunkIndex}`);
-    
+
     // Step 2: Extract only the pages we need
     logger.info(`✂️ Extracting pages ${startPage}-${endPage} from PDF...`);
     const chunkOutputDir = path.join(tempDir, 'chunks');
     await fs.mkdir(chunkOutputDir, { recursive: true });
-    
+
     const chunkPdfPath = path.join(tempDir, `chunk-${chunkIndex}.pdf`);
     const isSinglePage = startPage === endPage;
-    
+
     try {
       // Try using qpdf first (fastest, most reliable)
-    const run = promisify(execFile);
-    
-    await run('qpdf', [
-      fullPdfPath,
-      chunkPdfPath,
-      '--pages',
-      fullPdfPath,
-      `${startPage}-${endPage}`,
-      '--'
-    ]);
-    
+      const run = promisify(execFile);
+
+      await run('qpdf', [
+        fullPdfPath,
+        chunkPdfPath,
+        '--pages',
+        fullPdfPath,
+        `${startPage}-${endPage}`,
+        '--'
+      ]);
+
       logger.info(`✅ Extracted pages ${startPage}-${endPage} to chunk PDF using qpdf`);
-      
+
       // Delete full PDF immediately to free up space
       await fs.unlink(fullPdfPath);
       fullPdfPath = null;
-      
+
       // Force garbage collection after deleting large file
       optimizeMemory();
-      
+
     } catch (qpdfError: any) {
       // qpdf not available or failed - use fallback
       const qpdfErrorMsg = qpdfError?.message || String(qpdfError);
       logger.warn(`⚠️ qpdf not available (${qpdfErrorMsg.substring(0, 200)}), using fallback method...`);
-      
+
       if (isSinglePage) {
         // For single-page chunks, just use the full PDF directly
         logger.info(`📄 Single page chunk, using full PDF directly`);
@@ -196,62 +196,62 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         try {
           // eslint-disable-next-line @typescript-eslint/no-var-requires
           const { PDFDocument } = require('pdf-lib');
-          
+
           const fullPdfBytes = await fs.readFile(fullPdfPath);
           const fullPdfDoc = await PDFDocument.load(fullPdfBytes);
           const chunkPdfDoc = await PDFDocument.create();
-          
+
           // Copy pages (qpdf uses 1-based indexing, pdf-lib uses 0-based)
           const pagesToCopy = [];
           for (let pageNum = startPage; pageNum <= endPage; pageNum++) {
             pagesToCopy.push(pageNum - 1); // Convert to 0-based
           }
-          
+
           const copiedPages = await chunkPdfDoc.copyPages(fullPdfDoc, pagesToCopy);
           copiedPages.forEach((page: any) => chunkPdfDoc.addPage(page));
-          
+
           const chunkPdfBytes = await chunkPdfDoc.save();
           await fs.writeFile(chunkPdfPath, chunkPdfBytes);
-          
+
           logger.info(`✅ Extracted pages ${startPage}-${endPage} using pdf-lib fallback`);
-    
-    // Delete full PDF to free up space
-    await fs.unlink(fullPdfPath);
-    fullPdfPath = null;
-          
+
+          // Delete full PDF to free up space
+          await fs.unlink(fullPdfPath);
+          fullPdfPath = null;
+
         } catch (pdfLibError: any) {
           // pdf-lib also failed - last resort: use full PDF and extract text from relevant pages
           const pdfLibErrorMsg = pdfLibError?.message || String(pdfLibError);
           const isCorrupted = pdfLibErrorMsg.includes('Trying to parse invalid object') ||
-                             pdfLibErrorMsg.includes('Invalid object ref') ||
-                             pdfLibErrorMsg.includes('Failed to parse PDF document');
-          
+            pdfLibErrorMsg.includes('Invalid object ref') ||
+            pdfLibErrorMsg.includes('Failed to parse PDF document');
+
           if (isCorrupted) {
             logger.warn(`⚠️ pdf-lib fallback failed due to corrupted PDF (${pdfLibErrorMsg.substring(0, 200)}), using full PDF with page-range text extraction`);
           } else {
             logger.warn(`⚠️ pdf-lib fallback also failed (${pdfLibErrorMsg.substring(0, 200)}), using full PDF with page-range text extraction`);
           }
-          
+
           // Use full PDF but we'll extract text only from the relevant pages
           if (fullPdfPath) {
             await fs.copyFile(fullPdfPath, chunkPdfPath);
             await fs.unlink(fullPdfPath);
             fullPdfPath = null;
           }
-          
+
           // Note: We'll process the full PDF but extract text from the relevant page range
           // This is less efficient but works without any external dependencies
         }
       }
     }
-    
+
     // Step 3: Smart OCR fallback - try text extraction first, then OCR if needed
     let chunkBuffer = await fs.readFile(chunkPdfPath);
     let processedPdfBuffer: Buffer = chunkBuffer;
     let text = '';
-    
+
     logMemoryUsage(`after loading chunk PDF ${chunkIndex}`);
-    
+
     // Step 3a: Try normal text extraction first (fast, no OCR) using pdf-parse
     logger.info(`📝 Extracting text from chunk ${chunkIndex} using pdf-parse (without OCR first)...`);
     try {
@@ -259,34 +259,34 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       if (!chunkBuffer || chunkBuffer.length === 0) {
         throw new Error('PDF buffer is empty or null');
       }
-      
+
       // Check if buffer starts with PDF header
       const pdfHeader = chunkBuffer.subarray(0, 4).toString();
       if (pdfHeader !== '%PDF') {
         throw new Error('Invalid PDF header - buffer may be corrupted');
       }
-      
+
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const pdfParse = require('pdf-parse');
       // Suppress pdf-parse warnings (it uses console.log and console.warn for font/format warnings)
       const originalWarn = console.warn;
       const originalLog = console.log;
       const originalError = console.error;
-      console.warn = () => {};
-      console.log = () => {};
+      console.warn = () => { };
+      console.log = () => { };
       // Suppress pdf-parse internal errors that might be logged
       console.error = (message?: any, ...optionalParams: any[]) => {
         // Suppress pdf-parse worker errors and FormatError messages
         const msgStr = String(message || '');
-        if (msgStr.includes('pdf.worker.js') || 
-            msgStr.includes('FormatError') || 
-            msgStr.includes('Bad encoding') ||
-            msgStr.includes('flate stream')) {
+        if (msgStr.includes('pdf.worker.js') ||
+          msgStr.includes('FormatError') ||
+          msgStr.includes('Bad encoding') ||
+          msgStr.includes('flate stream')) {
           return;
         }
         originalError(message, ...optionalParams);
       };
-      
+
       // Wrap in timeout to prevent hanging on corrupted PDFs
       // Note: Promise.race doesn't cancel pdf-parse, but it will timeout the operation
       let parseResolved = false;
@@ -298,15 +298,15 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         // Ensure all errors are properly caught, including FormatError
         throw err;
       });
-      
-      const timeoutPromise = new Promise((_, reject) => 
+
+      const timeoutPromise = new Promise((_, reject) =>
         setTimeout(() => {
           if (!parseResolved) {
             reject(new Error('pdf-parse timeout after 30 seconds'));
           }
         }, 30000)
       );
-      
+
       // Wrap Promise.race in additional try/catch to catch any errors that might escape
       let res: any;
       try {
@@ -320,13 +320,13 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       console.error = originalError;
       text = String(res?.text || '');
       logger.info(`✅ pdf-parse extraction completed: ${text.length} characters`);
-      
+
       // Free memory after extraction
       chunkBuffer = Buffer.alloc(0); // Clear buffer
-      
+
     } catch (pdfParseError: any) {
       const errorMsg = pdfParseError?.message || String(pdfParseError);
-      
+
       // Use general corrupted PDF detection
       if (isCorruptedPdfError(pdfParseError)) {
         logger.warn(`⚠️ pdf-parse encountered corrupted PDF for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
@@ -335,22 +335,22 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       }
       text = ''; // Will trigger OCR fallback
     }
-    
+
     // Step 3b: Check text quality (characters per page threshold)
     const pagesInChunk = endPage - startPage + 1;
     const charsPerPage = text.length / pagesInChunk;
     const MIN_CHARS_PER_PAGE = parseInt(process.env.MIN_CHARS_PER_PAGE || '50', 10);
-    
+
     // Step 3c: Fall back to OCR only if needed
     if (requiresOCR && (text.trim().length === 0 || charsPerPage < MIN_CHARS_PER_PAGE)) {
       logger.info(`⚠️ Low text quality (${charsPerPage.toFixed(1)} chars/page), falling back to OCR for chunk ${chunkIndex}...`);
       try {
         const ocrResult = await ocrPdfBuffer(chunkBuffer, ocrJobs);
         // ocrPdfBuffer returns { text, outPdfPath, workdir }
-        
+
         // Free chunk buffer immediately after OCR
         chunkBuffer = Buffer.alloc(0);
-        
+
         // Read the OCR'd PDF file
         processedPdfBuffer = await fs.readFile(ocrResult.outPdfPath);
         // Use the text from OCR sidecar, or re-extract
@@ -358,40 +358,40 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           text = ocrResult.text;
           logger.info(`✅ OCR completed for chunk ${chunkIndex}, using OCR sidecar text: ${text.length} characters`);
         } else {
-        // Re-extract text after OCR using pdf-parse
+          // Re-extract text after OCR using pdf-parse
           try {
             // Validate PDF buffer before parsing
             if (!processedPdfBuffer || processedPdfBuffer.length === 0) {
               throw new Error('PDF buffer is empty or null');
             }
-            
+
             // Check if buffer starts with PDF header
             const pdfHeader = processedPdfBuffer.subarray(0, 4).toString();
             if (pdfHeader !== '%PDF') {
               throw new Error('Invalid PDF header - buffer may be corrupted');
             }
-            
+
             // eslint-disable-next-line @typescript-eslint/no-var-requires
             const pdfParse = require('pdf-parse');
             // Suppress pdf-parse warnings (it uses console.log and console.warn for font/format warnings)
             const originalWarn = console.warn;
             const originalLog = console.log;
             const originalError = console.error;
-            console.warn = () => {};
-            console.log = () => {};
+            console.warn = () => { };
+            console.log = () => { };
             // Suppress pdf-parse internal errors that might be logged
             console.error = (message?: any, ...optionalParams: any[]) => {
               // Suppress pdf-parse worker errors and FormatError messages
               const msgStr = String(message || '');
-              if (msgStr.includes('pdf.worker.js') || 
-                  msgStr.includes('FormatError') || 
-                  msgStr.includes('Bad encoding') ||
-                  msgStr.includes('flate stream')) {
+              if (msgStr.includes('pdf.worker.js') ||
+                msgStr.includes('FormatError') ||
+                msgStr.includes('Bad encoding') ||
+                msgStr.includes('flate stream')) {
                 return;
               }
               originalError(message, ...optionalParams);
             };
-            
+
             // Wrap in timeout to prevent hanging on corrupted PDFs
             let parseResolved2 = false;
             const parsePromise = pdfParse(processedPdfBuffer).then((res: any) => {
@@ -402,15 +402,15 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
               // Ensure all errors are properly caught, including FormatError
               throw err;
             });
-            
-            const timeoutPromise = new Promise((_, reject) => 
+
+            const timeoutPromise = new Promise((_, reject) =>
               setTimeout(() => {
                 if (!parseResolved2) {
                   reject(new Error('pdf-parse timeout after 30 seconds'));
                 }
               }, 30000)
             );
-            
+
             // Wrap Promise.race in additional try/catch to catch any errors that might escape
             let res: any;
             try {
@@ -426,7 +426,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             logger.info(`✅ pdf-parse extraction after OCR completed: ${text.length} characters`);
           } catch (pdfParseError2: any) {
             const errorMsg = pdfParseError2?.message || String(pdfParseError2);
-            
+
             // Use general corrupted PDF detection
             if (isCorruptedPdfError(pdfParseError2)) {
               logger.warn(`⚠️ pdf-parse encountered corrupted PDF after OCR for chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
@@ -437,20 +437,20 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           }
         }
         logger.info(`✅ OCR completed for chunk ${chunkIndex}, extracted ${text.length} characters`);
-        
+
         // Cleanup OCR temp directory immediately
         try {
           await fs.rm(ocrResult.workdir, { recursive: true, force: true });
         } catch (cleanupError) {
           logger.warn(`⚠️ Could not cleanup OCR temp directory: ${cleanupError}`);
         }
-        
+
         // Free processed buffer after use
         processedPdfBuffer = Buffer.alloc(0);
-        
+
         // Force GC after OCR
         optimizeMemory();
-        
+
       } catch (ocrError: any) {
         logger.warn(`⚠️ OCR failed for chunk ${chunkIndex}, using original PDF:`, ocrError.message);
         processedPdfBuffer = chunkBuffer;
@@ -459,9 +459,9 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     } else {
       logger.info(`✅ Sufficient text found (${charsPerPage.toFixed(1)} chars/page), skipping OCR for chunk ${chunkIndex}`);
     }
-    
+
     // Step 4: Use extracted text (already extracted above)
-    
+
     if (!text || text.trim().length === 0) {
       logger.warn(`⚠️ No text extracted from chunk ${chunkIndex}`);
       await updateChunkProgress(jobId, chunkIndex, 'completed', 0);
@@ -472,13 +472,13 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         chunksIndexed: 0
       };
     }
-    
+
     logger.info(`📄 Extracted ${text.length} characters from chunk ${chunkIndex}`);
-    
+
     // Step 5: Chunk text with legal structure
     logger.info(`✂️ Chunking text for chunk ${chunkIndex}...`);
     const textChunks = chunkWithLegalStructure(text, { chunkSize: 2000, overlap: 200 });
-    
+
     if (textChunks.length === 0) {
       logger.warn(`⚠️ No text chunks created for chunk ${chunkIndex}`);
       await updateChunkProgress(jobId, chunkIndex, 'completed', text.length);
@@ -489,9 +489,9 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         chunksIndexed: 0
       };
     }
-    
+
     logger.info(`📦 Created ${textChunks.length} text chunks for page chunk ${chunkIndex}`);
-    
+
     // Step 6: Extract entities from the full text (enrich before embedding)
     // Use non-blocking approach - continue even if entity extraction fails
     logger.info(`🔍 Extracting entities for chunk ${chunkIndex}...`);
@@ -512,10 +512,10 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       logger.warn(`⚠️ Entity extraction failed for chunk ${chunkIndex}, continuing without entities:`, entityError?.message || entityError);
       entities = {}; // Continue with empty entities
     }
-    
+
     // Step 7: Generate embeddings in batches to avoid token limit
     logger.info(`🧠 Generating embeddings for chunk ${chunkIndex} (${textChunks.length} chunks)...`);
-    
+
     // text-embedding-3-small has a max of 8192 tokens per request
     // Some text can tokenize very densely (1-2 chars per token with numbers/special chars)
     // Example: 9290 chars = 9118 tokens (1.02 chars/token) - way denser than expected!
@@ -523,16 +523,16 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     const ESTIMATED_CHARS_PER_TOKEN = 2; // Very conservative: 2 chars per token (worst case)
     const MAX_CHARS_PER_CHUNK = 5000; // Hard limit: ~2500 tokens max per chunk (safety margin)
     const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.4; // 40% safety margin
-    
+
     // Adaptive batch size based on memory usage and chunk sizes
     const currentMemMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
     let EMBEDDING_BATCH_SIZE;
-    
+
     // Calculate max safe batch size based on chunk sizes
-    const avgChunkSize = textChunks.length > 0 ? 
+    const avgChunkSize = textChunks.length > 0 ?
       textChunks.reduce((sum, c) => sum + c.text.length, 0) / textChunks.length : 2000;
     const maxBatchBySize = Math.max(1, Math.floor(MAX_CHARS_PER_BATCH / avgChunkSize));
-    
+
     if (currentMemMB > 700) {
       EMBEDDING_BATCH_SIZE = Math.min(3, maxBatchBySize); // Very small batches if memory high
       logger.warn(`⚠️ High memory (${currentMemMB}MB), using small batch size: ${EMBEDDING_BATCH_SIZE}`);
@@ -545,15 +545,15 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       // Start with batch size of 5 to be conservative (reduced from 50)
       EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize);
     }
-    
+
     logger.info(`📊 Embedding batch configuration: max=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}, maxBatchChars=${Math.round(MAX_CHARS_PER_BATCH)}`);
     let allVectors: number[][] = [];
     let modelVersion: string | undefined;
     let indexedCount = 0;
-    
+
     // Get S3 URL once (reused for all batches)
-    const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
-    
+    const s3Url = await getS3DownloadUrl(key, 86400, undefined, bucket); // 24 hour expiry
+
     // Process embeddings in batches
     for (let i = 0; i < textChunks.length; i += EMBEDDING_BATCH_SIZE) {
       // Check memory before each batch
@@ -562,12 +562,12 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         logger.warn(`⚠️ Memory critical (${batchMemMB}MB), stopping embedding at batch ${i}/${textChunks.length} for chunk ${chunkIndex}`);
         break; // Stop processing to prevent OOM
       }
-      
+
       const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textChunks.length);
       const batch = textChunks.slice(i, batchEnd);
-      
+
       logger.info(`📦 Processing embedding batch ${i}-${batchEnd} (Memory: ${batchMemMB}MB)`);
-      
+
       // First check: ensure no individual chunk exceeds character limit
       const oversizedChunks = batch.filter(c => c.text.length > MAX_CHARS_PER_CHUNK);
       if (oversizedChunks.length > 0) {
@@ -602,11 +602,11 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         }
         continue;
       }
-      
+
       // Check if batch exceeds token limit by character count
       const batchChars = batch.reduce((sum, c) => sum + c.text.length, 0);
       const batchTokens = Math.ceil(batchChars / ESTIMATED_CHARS_PER_TOKEN);
-      
+
       // Validate batch doesn't exceed token limit
       if (batchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
         logger.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST} tokens, ${batchChars} chars), processing ${batch.length} chunks individually...`);
@@ -650,16 +650,16 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
               indexedCount++;
               continue;
             }
-            
+
             const embedRes = await aiService.embed([singleChunk.text]);
             const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
             if (!modelVersion) {
               modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
             }
-            
+
             // Index immediately
             const chunk_id = uuidv4();
-    const now = new Date().toISOString();
+            const now = new Date().toISOString();
             await indexChunk({
               chunk_id,
               doc_id: itemId || jobId,
@@ -697,11 +697,11 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         }
         continue;
       }
-      
+
       try {
         // Generate embeddings for this batch
         const batchTexts = batch.map(c => c.text);
-        
+
         // Double-check batch size before embedding
         const finalBatchTokens = Math.ceil(batchTexts.reduce((sum, t) => sum + t.length, 0) / ESTIMATED_CHARS_PER_TOKEN);
         if (finalBatchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
@@ -738,26 +738,26 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           }
           continue;
         }
-        
+
         const embedRes = await aiService.embed(batchTexts);
         const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
         if (!modelVersion) {
           modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
         }
         allVectors.push(...vectors);
-        
+
         // Index each chunk in this batch
         const now = new Date().toISOString();
         for (let j = 0; j < batch.length; j++) {
           const chunkData = batch[j];
-      const chunk_id = uuidv4();
-      
-      await indexChunk({
-        chunk_id,
-        doc_id: itemId || jobId,
-        original_file_name: key.split('/').pop(),
-        s3_url: s3Url,
-        s3_key: key,
+          const chunk_id = uuidv4();
+
+          await indexChunk({
+            chunk_id,
+            doc_id: itemId || jobId,
+            original_file_name: key.split('/').pop(),
+            s3_url: s3Url,
+            s3_key: key,
             text: chunkData.text,
             page_start: startPage,
             page_end: endPage,
@@ -768,8 +768,8 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
             start_index: chunkData.startIndex,
             end_index: chunkData.endIndex,
             embedding: vectors[j],
-        model_version: String(modelVersion || ''),
-        created_at: now,
+            model_version: String(modelVersion || ''),
+            created_at: now,
             tenant_id: tenantId,
             judiciary: entities.judiciary || [],
             parties: entities.parties || [],
@@ -782,23 +782,23 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
           });
           indexedCount++;
         }
-        
+
         // Clear batch data to help GC
         batch.length = 0;
-        
+
         // Free memory after each batch
         optimizeMemory();
-        
+
         // Small delay to allow GC to run
         await new Promise(resolve => setTimeout(resolve, 100));
-        
+
       } catch (batchError: any) {
         const errorMsg = batchError?.message || String(batchError);
-        const isTokenLimit = errorMsg.includes('max_tokens') || 
-                            errorMsg.includes('token length') ||
-                            errorMsg.includes('requested') ||
-                            errorMsg.includes('context length');
-        
+        const isTokenLimit = errorMsg.includes('max_tokens') ||
+          errorMsg.includes('token length') ||
+          errorMsg.includes('requested') ||
+          errorMsg.includes('context length');
+
         if (isTokenLimit) {
           logger.warn(`⚠️ Batch ${i}-${batchEnd} exceeded token limit, processing chunks individually...`);
           // Retry each chunk individually
@@ -841,13 +841,13 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
                 indexedCount++;
                 continue;
               }
-              
+
               const embedRes = await aiService.embed([singleChunk.text]);
               const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
               if (!modelVersion) {
                 modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
               }
-              
+
               // Index immediately
               const chunk_id = uuidv4();
               const now = new Date().toISOString();
@@ -898,41 +898,41 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
         }
       }
     }
-    
+
     logger.info(`✅ Generated and indexed ${indexedCount} embeddings for chunk ${chunkIndex} (out of ${textChunks.length} chunks)`);
-    
+
     // Clear text chunks to free memory
     textChunks.length = 0;
     text = '';
-    
+
     // Step 8: Update chunk progress
     await updateChunkProgress(jobId, chunkIndex, 'completed', 0);
-    
+
     // Step 10: Cleanup temp files immediately
     if (tempDir) {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
-    
+
     // Aggressive memory cleanup
     optimizeMemory();
-    
+
     logMemoryUsage(`after completing chunk ${chunkIndex}`);
-    
+
     logger.info(`🎉 Page chunk ${chunkIndex} processing completed successfully`);
-    
+
     return {
       success: true,
       chunkIndex,
       textLength: text.length,
       chunksIndexed: textChunks.length
     };
-    
+
   } catch (error: any) {
     logger.error(`❌ Failed to process page chunk ${chunkIndex}:`, error);
-    
+
     // Update chunk progress to failed
     await updateChunkProgress(jobId, chunkIndex, 'failed', 0, error.message);
-    
+
     // Cleanup
     try {
       if (tempDir) {
@@ -941,7 +941,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     } catch (cleanupError) {
       logger.warn('⚠️ Could not cleanup temp directory:', cleanupError);
     }
-    
+
     return {
       success: false,
       chunkIndex,

@@ -11,7 +11,7 @@ import { TaskPlan } from './taskPlanning';
 /**
  * Retrieval strategy types
  */
-export type RetrievalStrategy = 
+export type RetrievalStrategy =
   | 'contextual'        // Contextual retrieval (Anthropic's approach)
   | 'multi-query'       // Multi-query RAG
   | 'recursive'         // Recursive RAG
@@ -33,6 +33,7 @@ export interface ContextualRetrievalOptions {
   tenantId?: string;
   docId?: string;
   minScore?: number;
+  chunksIndex?: string;
 }
 
 /**
@@ -60,6 +61,7 @@ export interface RetrievalResult {
     exactMatchDetected?: boolean;
     exhaustiveRetrieval?: boolean;
     structuredEntities?: any[];
+    chunksIndex?: string;
   };
   // Optional merge metadata when results have been merged/deduplicated
   mergeMetadata?: {
@@ -99,6 +101,7 @@ export interface MultiQueryOptions {
   docId?: string;
   maxResults?: number;
   minScore?: number;
+  chunksIndex?: string;
 }
 
 /**
@@ -111,6 +114,7 @@ export interface RecursiveRetrievalOptions {
   docId?: string;
   maxResults?: number;
   minScore?: number;
+  chunksIndex?: string;
 }
 
 /**
@@ -123,12 +127,13 @@ export interface RetrievalOptions {
   minScore?: number;
   searchType?: 'vector' | 'text' | 'hybrid';
   querySpec?: QuerySpec;
+  chunksIndex?: string;
 }
 
 /**
  * Answer type categories for multi-document analysis
  */
-export type AnswerTypeCategory = 
+export type AnswerTypeCategory =
   | 'examination_date'
   | 'court_appearance_date'
   | 'reporting_date'

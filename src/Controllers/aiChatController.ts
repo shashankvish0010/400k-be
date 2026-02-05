@@ -7,7 +7,7 @@
 
 import { Request, Response } from 'express';
 import { analyzeQuery } from './helpers/queryAnalysisHelper';
-import { 
+import {
   handleWebSearch,
   handleMemoryResponse,
   handleRAGResponse,
@@ -27,6 +27,7 @@ import { AppDataSource } from '../Database/config/database';
 import { QueryProcessingState } from '../Database/models/QueryProcessingState';
 import { validateAndFixIndexMapping } from '../services/searchService';
 import { ChainOfThoughtProgress, isStructuredProgress, ProgressStep } from '../types/progressTypes';
+import { getChunksIndexForRole } from '../utils/roleBasedConfig';
 
 const processingRepo = AppDataSource.getRepository(QueryProcessingState);
 // Extend Request type to include user
@@ -54,12 +55,12 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
     });
 
     const { message, searchOptions = {}, sessionId, searchMode = 'all', priority = false } = req.body;
-    
+
     if (!message) {
       logger.warn('Missing message in request');
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Message is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Message is required'
       });
     }
 
@@ -86,7 +87,7 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
 
     // Step 2: Get conversation context
     const { conversationHistory } = await getConversationContext(sessionId, session);
-    
+
     // Step 3: Calculate reliable message index
     // Use session.messageCount (atomic, accurate) instead of conversationHistory.length
     // Each exchange = 2 messages (user + assistant), so next message index = (count / 2) + 1
@@ -96,15 +97,19 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
     const messageIndex = `${baseMessageIndex}-${timestamp}`;
 
     // Step 4: Enqueue the chat message for processing
+    const userRole = (req as any).user?.role;
+    const chunksIndex = getChunksIndexForRole(userRole);
+
     const job = await enqueueChatMessage({
       sessionId: session.id,
       messageIndex,
       message,
       userId,
       tenantId: req.user?.tenantId,
-      searchOptions,
+      searchOptions: { ...searchOptions, chunksIndex },
       searchMode,
-      conversationHistory
+      conversationHistory,
+      userRole
     }, priority);
 
     logger.info('📥 Chat message enqueued:', {
@@ -114,7 +119,7 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
       baseIndex: baseMessageIndex,
       sessionMessageCount: session.messageCount
     });
-    
+
     // Return job ID immediately for polling
     return res.json({
       success: true,
@@ -129,10 +134,10 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
 
   } catch (error: any) {
     logger.error('AI chat error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Chat failed', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Chat failed',
+      error: error?.message
     });
   }
 };
@@ -144,11 +149,11 @@ export const sendMessage = async (req: AuthenticatedRequest, res: Response): Pro
 export const streamMessage = async (req: AuthenticatedRequest, res: Response): Promise<Response | void> => {
   try {
     const { message, searchOptions = {} } = req.body;
-    
+
     if (!message) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Message is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Message is required'
       });
     }
 
@@ -158,12 +163,17 @@ export const streamMessage = async (req: AuthenticatedRequest, res: Response): P
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
 
+    // Get user role for index selection
+    const userRole = (req as any).user?.role;
+    const chunksIndex = getChunksIndexForRole(userRole);
+
     // Use RAG with search for context
     const stream = await aiService.streamWithSearch(message, {
       tenantId: req.user?.tenantId,
       maxResults: searchOptions.maxResults || 5,
       minScore: searchOptions.minScore || 0.7,
       searchType: searchOptions.searchType || 'hybrid',
+      chunksIndex,
       ...searchOptions
     });
 
@@ -183,10 +193,10 @@ export const streamMessage = async (req: AuthenticatedRequest, res: Response): P
 
   } catch (error: any) {
     logger.error('AI chat stream error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Chat stream failed', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Chat stream failed',
+      error: error?.message
     });
   }
 };
@@ -206,11 +216,11 @@ export const sendAsyncMessage = async (req: AuthenticatedRequest, res: Response)
     });
 
     const { message, searchOptions = {}, sessionId, searchMode = 'all' } = req.body;
-    
+
     if (!message) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Message is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Message is required'
       });
     }
 
@@ -234,6 +244,10 @@ export const sendAsyncMessage = async (req: AuthenticatedRequest, res: Response)
       docIdFilter = session.attachedDocuments[0].docId;
     }
 
+    // Get user role for index selection
+    const userRole = (req as any).user?.role;
+    const chunksIndex = getChunksIndexForRole(userRole);
+
     const processing = await createAndProcessQuery(
       userId,
       message,
@@ -244,6 +258,7 @@ export const sendAsyncMessage = async (req: AuthenticatedRequest, res: Response)
         docId: docIdFilter,
         minScore: searchOptions.minScore ?? 0.7,
         searchType: searchMode === 'document' ? 'text' : (searchOptions.searchType || 'hybrid'),
+        chunksIndex
       },
       session.id
     );
@@ -260,10 +275,10 @@ export const sendAsyncMessage = async (req: AuthenticatedRequest, res: Response)
     });
   } catch (error: any) {
     logger.error('Async chat error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to start async processing', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to start async processing',
+      error: error?.message
     });
   }
 };
@@ -274,11 +289,11 @@ export const sendAsyncMessage = async (req: AuthenticatedRequest, res: Response)
 export const simpleChat = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { message } = req.body;
-    
+
     if (!message) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Message is required' 
+      return res.status(400).json({
+        success: false,
+        message: 'Message is required'
       });
     }
 
@@ -296,10 +311,10 @@ export const simpleChat = async (req: AuthenticatedRequest, res: Response): Prom
     });
   } catch (error: any) {
     logger.error('Simple AI chat error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Simple chat failed', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Simple chat failed',
+      error: error?.message
     });
   }
 };
@@ -310,16 +325,21 @@ export const simpleChat = async (req: AuthenticatedRequest, res: Response): Prom
 export const testAiService = async (req: AuthenticatedRequest, res: Response): Promise<Response> => {
   try {
     const { message = "Chung" } = req.body;
-    
+
     logger.debug('Testing AI service directly with message:', message);
-    
+
+    // Get user role for index selection
+    const userRole = (req as any).user?.role;
+    const chunksIndex = getChunksIndexForRole(userRole);
+
     const response = await aiService.chatWithSearch(message, {
       tenantId: req.user?.tenantId,
       maxResults: 3,
       minScore: 0.7,
-      searchType: 'hybrid'
+      searchType: 'hybrid',
+      chunksIndex
     });
-    
+
     return res.json({
       success: true,
       data: {
@@ -330,10 +350,10 @@ export const testAiService = async (req: AuthenticatedRequest, res: Response): P
     });
   } catch (error: any) {
     logger.error('Test AI service error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Test AI service failed', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Test AI service failed',
+      error: error?.message
     });
   }
 };
@@ -351,17 +371,17 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
     res.setHeader('Expires', '0');
     // Disable ETag to prevent 304 responses
     res.removeHeader('ETag');
-    
+
     const { processingId } = req.params;
     const userId = req.user?.userId || req.user?.id;
-    
+
     if (!userId) {
       return res.status(401).json({ success: false, message: 'User not authenticated' });
     }
 
     // Try queue-based job first
     const jobStatus = await getJobStatus(processingId);
-    
+
     if (jobStatus) {
       // Queue-based job
       // Log progress format for debugging
@@ -375,7 +395,7 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
           hasMasterAnalysis: !!jobStatus.progress.metadata?.masterAnalysis
         });
       }
-      
+
       const response: any = {
         success: true,
         data: {
@@ -391,7 +411,7 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
           estimatedCompletion: jobStatus.estimatedCompletion
         }
       };
-      
+
       // If job is stalled or delayed, check queue health
       if (jobStatus.stalled || (jobStatus.delayed && jobStatus.waitTime && jobStatus.waitTime > 60000)) {
         try {
@@ -407,7 +427,7 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
           logger.warn('Failed to get queue health for status check:', error);
         }
       }
-      
+
       // CRITICAL FIX: Check for result even if state is "active" (handles Redis OOM cases)
       if (jobStatus.result && (jobStatus.state === 'completed' || jobStatus.result.success)) {
         // Job has a result - treat as completed even if state says "active"
@@ -444,17 +464,17 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
         response.data.error = jobStatus.error;
       } else if (jobStatus.state === 'waiting' || jobStatus.state === 'delayed') {
         // Provide helpful message for waiting jobs
-        response.data.message = jobStatus.stalled 
+        response.data.message = jobStatus.stalled
           ? 'Job appears to be stalled. Workers may not be processing jobs.'
           : 'Job is queued and waiting for processing.';
       } else if (jobStatus.state === 'active' && jobStatus.stalled) {
         // Active but stalled - provide helpful message
         response.data.message = 'Job is processing but appears to be taking longer than expected. Please wait...';
       }
-      
+
       return res.json(response);
     }
-    
+
     // If job not found, check if it's a worker/queue issue
     try {
       const health = await getQueueHealth();
@@ -474,10 +494,10 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
     } catch (error) {
       logger.warn('Failed to check queue health:', error);
     }
-    
+
     // Fallback to legacy QueryProcessingState
     const processing = await processingRepo.findOne({
-      where: { 
+      where: {
         id: processingId,
         user: { id: userId }
       },
@@ -485,9 +505,9 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
     });
 
     if (!processing) {
-      return res.status(404).json({ 
-        success: false, 
-        message: 'Processing state not found' 
+      return res.status(404).json({
+        success: false,
+        message: 'Processing state not found'
       });
     }
 
@@ -511,10 +531,10 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
     });
   } catch (error: any) {
     logger.error('Get processing status error:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to get processing status', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to get processing status',
+      error: error?.message
     });
   }
 };
@@ -526,17 +546,17 @@ export const fixIndexMapping = async (req: AuthenticatedRequest, res: Response):
   try {
     logger.info('Admin request to validate and fix index mapping...');
     await validateAndFixIndexMapping();
-    
+
     return res.json({
       success: true,
       message: 'Index mapping validation completed. Check logs for details.'
     });
   } catch (error: any) {
     logger.error('Failed to fix index mapping:', error);
-    return res.status(500).json({ 
-      success: false, 
-      message: 'Failed to fix index mapping', 
-      error: error?.message 
+    return res.status(500).json({
+      success: false,
+      message: 'Failed to fix index mapping',
+      error: error?.message
     });
   }
 };

@@ -40,22 +40,22 @@ interface ProcessingResult {
  */
 async function downloadFromS3ToFile(bucket: string, key: string, outputPath: string): Promise<void> {
   // logger.info(`⬇️ Downloading from S3: s3://${bucket}/${key}`);
-  
+
   const getRes = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
   const bodyStream: any = getRes.Body;
-  
+
   // Collect all chunks into a buffer, then write to file (cross-platform compatible)
   const chunks: Buffer[] = [];
-  
+
   return new Promise((resolve, reject) => {
     bodyStream.on('data', (chunk: Buffer) => {
       chunks.push(chunk);
     });
-    
+
     bodyStream.on('error', (error: any) => {
       reject(error);
     });
-    
+
     bodyStream.on('end', async () => {
       try {
         // Write all chunks to file as binary
@@ -80,40 +80,40 @@ async function getPdfPageCount(buffer: Buffer): Promise<number> {
   if (pdfHeader !== '%PDF') {
     return 0; // Not a PDF
   }
-  
+
   try {
     // Suppress pdf-parse warnings
     const originalWarn = console.warn;
-    console.warn = () => {}; // Suppress warnings
-    
+    console.warn = () => { }; // Suppress warnings
+
     try {
       // Validate PDF buffer before parsing
       if (!buffer || buffer.length === 0) {
         throw new Error('PDF buffer is empty or null');
       }
-      
+
       // Check if buffer starts with PDF header
       const pdfHeader = buffer.subarray(0, 4).toString();
       if (pdfHeader !== '%PDF') {
         throw new Error('Invalid PDF header - buffer may be corrupted');
       }
-      
+
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const pdfParse = require('pdf-parse');
-      
+
       // Suppress pdf-parse errors during execution
       const originalError = console.error;
       console.error = (message?: any, ...optionalParams: any[]) => {
         const msgStr = String(message || '');
-        if (msgStr.includes('pdf.worker.js') || 
-            msgStr.includes('FormatError') || 
-            msgStr.includes('Bad encoding') ||
-            msgStr.includes('flate stream')) {
+        if (msgStr.includes('pdf.worker.js') ||
+          msgStr.includes('FormatError') ||
+          msgStr.includes('Bad encoding') ||
+          msgStr.includes('flate stream')) {
           return;
         }
         originalError(message, ...optionalParams);
       };
-      
+
       // Wrap in timeout to prevent hanging on corrupted PDFs
       let parseResolved = false;
       const parsePromise = pdfParse(buffer).then((res: any) => {
@@ -123,15 +123,15 @@ async function getPdfPageCount(buffer: Buffer): Promise<number> {
         parseResolved = true;
         throw err;
       });
-      
-      const timeoutPromise = new Promise((_, reject) => 
+
+      const timeoutPromise = new Promise((_, reject) =>
         setTimeout(() => {
           if (!parseResolved) {
             reject(new Error('pdf-parse timeout after 30 seconds'));
           }
         }, 30000)
       );
-      
+
       let res: any;
       try {
         res = await Promise.race([parsePromise, timeoutPromise]);
@@ -139,10 +139,10 @@ async function getPdfPageCount(buffer: Buffer): Promise<number> {
         console.error = originalError; // Restore before throwing
         throw raceError;
       }
-      
+
       // Restore console.error
       console.error = originalError;
-      
+
       return res?.numpages || 0;
     } finally {
       // Restore console.warn
@@ -168,37 +168,37 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
     pagesPerChunk = 20,
     ocrJobs = '1' // Single thread for low memory usage
   } = options;
-  
+
   logger.info('🚀 Processing PDF with many pages:', key);
-  
+
   let workdir: string | null = null;
   let inputFilePath: string | null = null;
-  
+
   try {
     // Step 1: Download file from S3 to temp file (cross-platform)
     inputFilePath = path.join(os.tmpdir(), `pdf-${uuidv4()}.pdf`);
     await downloadFromS3ToFile(bucket, key, inputFilePath);
-    
+
     // Check file size
     const stats = await fs.stat(inputFilePath);
     const fileSizeMB = Math.round(stats.size / 1024 / 1024);
-    
+
     // Step 2: Get page count to determine if chunking is needed
     const pdfBuffer = await fs.readFile(inputFilePath);
     const pageCount = await getPdfPageCount(pdfBuffer);
     logger.info(`📄 PDF: ${pageCount} pages, ${fileSizeMB}MB`);
-    
+
     // If page count is <= 50, use regular processing
     if (pageCount <= 50) {
       logger.info('📄 Page count <= 50, using regular processing');
       // This would fall back to regular processing
       // For now, we'll still use chunked processing but with smaller chunks
     }
-    
+
     // Step 3: Split PDF into smaller chunks
     let chunks: string[];
     let splitWorkdir: string;
-    
+
     try {
       const result = await splitPdfBufferIntoChunks(pdfBuffer, pagesPerChunk);
       chunks = result.chunks;
@@ -206,7 +206,7 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
       workdir = splitWorkdir;
     } catch (splitError: any) {
       logger.warn('⚠️ PDF splitting failed, trying with smaller chunks:', splitError.message);
-      
+
       // Try with smaller chunks (25 pages instead of 50)
       try {
         const result = await splitPdfBufferIntoChunks(pdfBuffer, 25);
@@ -216,7 +216,7 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
         logger.info('✅ PDF split with smaller chunks (25 pages)');
       } catch (smallerError: any) {
         logger.warn('⚠️ Even smaller chunks failed, trying with 10 pages:', smallerError.message);
-        
+
         // Try with even smaller chunks (10 pages)
         const result = await splitPdfBufferIntoChunks(pdfBuffer, 10);
         chunks = result.chunks;
@@ -225,25 +225,25 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
         logger.info('✅ PDF split with very small chunks (10 pages)');
       }
     }
-    
+
     // Free memory after splitting
     optimizeMemory();
-    
+
     logger.info(`✂️ Split into ${chunks.length} chunks`);
-    
+
     // Step 4: Process each chunk sequentially with OCR
     const chunkResults: Array<{ text: string; chunkIndex: number }> = [];
-    
+
     for (let i = 0; i < chunks.length; i++) {
       const chunkPath = chunks[i];
       const chunkIndex = i + 1;
-      
+
       logger.info(`📄 Chunk ${chunkIndex}/${chunks.length}`);
-      
+
       try {
         // Read chunk file
         const chunkBuffer = await fs.readFile(chunkPath);
-        
+
         // Perform OCR on this chunk (single-threaded, low RAM)
         let ocrResult;
         try {
@@ -257,12 +257,12 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
             workdir: null
           };
         }
-        
+
         chunkResults.push({
           text: ocrResult.text,
           chunkIndex
         });
-        
+
         // Clean up chunk OCR temp files
         if (ocrResult.workdir) {
           try {
@@ -271,13 +271,13 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
             logger.warn(`⚠️ Could not cleanup OCR temp directory for chunk ${chunkIndex}:`, cleanupError);
           }
         }
-        
+
         // Delete the chunk file to free disk space
         await fs.unlink(chunkPath);
-        
+
         // Force garbage collection after each chunk
         optimizeMemory();
-        
+
       } catch (chunkError) {
         logger.error(`❌ Failed to process chunk ${chunkIndex}:`, chunkError);
         // Continue with other chunks even if one fails
@@ -287,19 +287,19 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
         });
       }
     }
-    
+
     // Step 5: Combine all text
     const combinedText = chunkResults
       .sort((a, b) => a.chunkIndex - b.chunkIndex)
       .map(r => r.text)
       .join('\n\n');
-    
+
     logger.info(`📝 Combined: ${combinedText.length} chars`);
-    
+
     if (combinedText.length === 0) {
       throw new Error('No text extracted from any chunks');
     }
-    
+
     // Step 6: Extract entities from full text (enrichment before embedding)
     logger.info('🔍 Extracting entities from document...');
     const entities = await extractEntitiesFromText(combinedText);
@@ -313,35 +313,35 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
       case_numbers: entities.case_numbers?.length || 0,
       language: entities.language || []
     });
-    
+
     // Step 7: Chunk the text for indexing
     const textChunks = chunkWithLegalStructure(combinedText, { chunkSize: 2000, overlap: 200 });
     logger.info(`📦 Text chunks: ${textChunks.length}`);
-    
+
     // Step 8: Generate embeddings and index
-    
+
     // text-embedding-3-small has a max of 8192 tokens per request
     const MAX_TOKENS_PER_REQUEST = 8192;
     const ESTIMATED_CHARS_PER_TOKEN = 4;
     const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.6; // 60% safety
-    
+
     // Calculate adaptive batch size
-    const avgChunkSize = textChunks.length > 0 ? 
+    const avgChunkSize = textChunks.length > 0 ?
       textChunks.reduce((sum, c) => sum + c.text.length, 0) / textChunks.length : 2000;
     const maxBatchBySize = Math.max(1, Math.floor(MAX_CHARS_PER_BATCH / avgChunkSize));
     const EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize); // Conservative batch size
-    
+
     logger.info(`📊 Embedding config: batch=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}`);
     let indexedCount = 0;
-    
+
     for (let i = 0; i < textChunks.length; i += EMBEDDING_BATCH_SIZE) {
       const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textChunks.length);
       const batch = textChunks.slice(i, batchEnd);
-      
+
       try {
         // Generate embeddings for this batch
         const batchTexts = batch.map(c => c.text);
-        
+
         // Validate batch size before embedding
         const batchTokens = Math.ceil(batchTexts.reduce((sum, t) => sum + t.length, 0) / ESTIMATED_CHARS_PER_TOKEN);
         if (batchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
@@ -362,16 +362,16 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
               }
             }
           }
-          
+
           // Get S3 download URL
-          const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
-          
+          const s3Url = await getS3DownloadUrl(key, 86400, undefined, bucket); // 24 hour expiry
+
           // Index each chunk
           const now = new Date().toISOString();
           for (let j = 0; j < batch.length; j++) {
             const chunkData = batch[j];
             const chunk_id = uuidv4();
-            
+
             await indexChunk({
               chunk_id,
               doc_id: itemId || key,
@@ -390,25 +390,25 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
               model_version: String(modelVersion || ''),
               created_at: now,
             });
-            
+
             indexedCount++;
           }
           continue;
         }
-        
+
         const embedRes = await aiService.embed(batchTexts);
         const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
         const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-        
+
         // Get S3 download URL
-        const s3Url = await getS3DownloadUrl(key, 86400); // 24 hour expiry
-        
+        const s3Url = await getS3DownloadUrl(key, 86400, undefined, bucket); // 24 hour expiry
+
         // Index each chunk
         const now = new Date().toISOString();
         for (let j = 0; j < batch.length; j++) {
           const chunkData = batch[j];
           const chunk_id = uuidv4();
-          
+
           await indexChunk({
             chunk_id,
             doc_id: itemId || key,
@@ -427,21 +427,21 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
             model_version: String(modelVersion || ''),
             created_at: now,
           });
-          
+
           indexedCount++;
         }
-        
+
         // Free memory after each batch
         optimizeMemory();
-        
+
       } catch (batchError) {
         logger.error(`❌ Failed to process batch ${Math.floor(i / EMBEDDING_BATCH_SIZE) + 1}:`, batchError);
         throw batchError;
       }
     }
-    
+
     logger.info(`✅ Indexed: ${indexedCount} chunks`);
-    
+
     // Step 8: Cleanup
     if (workdir) {
       await fs.rm(workdir, { recursive: true, force: true });
@@ -449,18 +449,18 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
     if (inputFilePath) {
       await fs.unlink(inputFilePath);
     }
-    
+
     logger.info('🎉 Processing completed!');
-    
+
     return {
       success: true,
       totalChunks: textChunks.length,
       totalText: combinedText
     };
-    
+
   } catch (error: any) {
     logger.error('❌ Page-based PDF processing failed:', error);
-    
+
     // Cleanup on error
     try {
       if (workdir) {
@@ -472,7 +472,7 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
     } catch (cleanupError) {
       logger.warn('⚠️ Could not cleanup temp files:', cleanupError);
     }
-    
+
     return {
       success: false,
       totalChunks: 0,

@@ -28,7 +28,7 @@ export async function multiQueryRetrieve(
   options: MultiQueryOptions
 ): Promise<RetrievalResult> {
   const startTime = Date.now();
-  
+
   // ✅ FIX: Reduced default from 3 to 2 to avoid OpenSearch "too_many_nested_clauses" error
   // When ACE strategy generates multiple sub-questions, each goes through multi-query retrieval
   // 3 sub-questions × 2 variations × 2 languages = 12 queries (safe)
@@ -54,10 +54,10 @@ export async function multiQueryRetrieve(
     // Generate query variations (skip if expansion is disabled)
     const queryVariations = shouldExpand
       ? await generateQueryVariations(
-          query,
-          options.taskPlan,
-          options.numVariations || 2  // ✅ FIX: Reduced from 3 to 2 to avoid OpenSearch nested clause limit
-        )
+        query,
+        options.taskPlan,
+        options.numVariations || 2  // ✅ FIX: Reduced from 3 to 2 to avoid OpenSearch nested clause limit
+      )
       : [query]; // Use original query only if expansion is disabled
 
     logger.info('✅ Generated query variations:', {
@@ -67,12 +67,12 @@ export async function multiQueryRetrieve(
       exhaustiveRetrieval: requiresExhaustive,
       maxRetrievalSize
     });
-    
+
 
     // Search with each variation in parallel
     const searchPromises = queryVariations.map(async (variation) => {
       const embedding = await getEmbedding(variation);
-      
+
       // Use exhaustive search if required, otherwise use hybrid
       if (requiresExhaustive) {
         return searchChunksExhaustive(embedding, variation, {
@@ -80,7 +80,8 @@ export async function multiQueryRetrieve(
           tenantId: options.tenantId,
           docId: options.docId,
           minScore: options.minScore,
-          querySpec: options.querySpec
+          querySpec: options.querySpec,
+          chunksIndex: options.chunksIndex
         });
       } else {
         return searchChunksHybrid(embedding, variation, {
@@ -88,7 +89,8 @@ export async function multiQueryRetrieve(
           tenantId: options.tenantId,
           docId: options.docId,
           minScore: options.minScore,
-          querySpec: options.querySpec
+          querySpec: options.querySpec,
+          chunksIndex: options.chunksIndex
         });
       }
     });
@@ -115,14 +117,14 @@ export async function multiQueryRetrieve(
 
     // Limit results (only if not exhaustive)
     // For exhaustive retrieval, use maxRetrievalSize from characteristics if available
-    const effectiveMaxSize = requiresExhaustive 
+    const effectiveMaxSize = requiresExhaustive
       ? (options.querySpec?.retrievalCharacteristics?.maxRetrievalSize || 5000)  // High limit for exhaustive
       : maxRetrievalSize;
-    
+
     const limitedResults = requiresExhaustive
       ? fusedResults.slice(0, effectiveMaxSize) // Still respect maxRetrievalSize but use higher limit
       : fusedResults.slice(0, maxRetrievalSize);
-    
+
     if (requiresExhaustive) {
       logger.info('✅ Exhaustive retrieval enabled for multi-query - using high limit:', {
         totalChunks: limitedResults.length,
@@ -170,7 +172,7 @@ async function generateMultilingualQueryVariations(
 ): Promise<string[]> {
   try {
     const service = await getAIService();
-    
+
     // First, detect the language
     let detectedLang = { language: 'en', confidence: 0.5 };
     try {
@@ -182,10 +184,10 @@ async function generateMultilingualQueryVariations(
     } catch (error) {
       logger.warn('Language detection failed, defaulting to English:', error);
     }
-    
+
     const isEnglish = detectedLang.language === 'en' || detectedLang.language === 'en-US';
     const isKorean = detectedLang.language === 'ko' || detectedLang.language === 'ko-KR';
-    
+
     // Determine target languages for translation
     const targetLanguages: string[] = [];
     if (isEnglish) {
@@ -196,7 +198,7 @@ async function generateMultilingualQueryVariations(
       // If neither English nor Korean, still try both
       targetLanguages.push('English', 'Korean (한국어)');
     }
-    
+
     const prompt = `You are a multilingual query expansion assistant for a legal document system that handles both English and Korean documents.
 
 Original query: "${query}"
@@ -239,14 +241,14 @@ Only return the JSON array, no other text.`;
       if (Array.isArray(variations) && variations.length > 0) {
         // Include original query as first variation, then add translations and variations
         const allVariations = [query];
-        
+
         // Add translations and variations, avoiding duplicates
         for (const variation of variations) {
           if (variation && variation.trim() && variation !== query) {
             allVariations.push(variation.trim());
           }
         }
-        
+
         // Return unique variations up to numVariations
         const uniqueVariations = Array.from(new Set(allVariations));
         logger.info('✅ Generated multilingual query variations:', {
@@ -254,7 +256,7 @@ Only return the JSON array, no other text.`;
           totalVariations: uniqueVariations.length,
           variations: uniqueVariations
         });
-        
+
         return uniqueVariations.slice(0, numVariations);
       }
     }
@@ -277,7 +279,7 @@ async function generateQueryVariations(
 ): Promise<string[]> {
   // Check if multilingual expansion is enabled
   const useMultilingual = process.env.ENABLE_MULTILINGUAL_QUERY_EXPANSION === 'true';
-  
+
   if (useMultilingual) {
     try {
       logger.info('🌐 Using multilingual query expansion');
@@ -287,11 +289,11 @@ async function generateQueryVariations(
       // Continue to standard variations below
     }
   }
-  
+
   // Standard query variation generation
   try {
     const service = await getAIService();
-    
+
     const prompt = `Generate ${numVariations} different query variations for the following search query. Each variation should:
 1. Use different wording but maintain the same intent
 2. Include relevant synonyms or related terms
@@ -337,25 +339,25 @@ function generateQueryVariationsHeuristic(
   numVariations: number
 ): string[] {
   const variations: string[] = [query];
-  
+
   // Add variations with common synonyms
   const lowerQuery = query.toLowerCase();
-  
+
   // Variation 1: Add "all" or "every"
   if (!lowerQuery.includes('all') && !lowerQuery.includes('every')) {
     variations.push(`all ${query}`);
   }
-  
+
   // Variation 2: Add "related to" or "about"
   if (!lowerQuery.includes('related') && !lowerQuery.includes('about')) {
     variations.push(`related to ${query}`);
   }
-  
+
   // Variation 3: Expand with "information" or "details"
   if (!lowerQuery.includes('information') && !lowerQuery.includes('details')) {
     variations.push(`${query} information`);
   }
-  
+
   // Return unique variations up to numVariations
   return Array.from(new Set(variations)).slice(0, numVariations);
 }
@@ -374,13 +376,13 @@ async function getEmbedding(query: string): Promise<number[]> {
  */
 export function fuseWithRRF(resultSets: SearchResult[][]): SearchResult[] {
   const resultMap = new Map<string, SearchResult & { rrfScore: number }>();
-  
+
   // Process each result set
   resultSets.forEach((results, setIndex) => {
     results.forEach((result, rank) => {
       const key = result.chunk_id || result.doc_id || `${setIndex}_${rank}`;
       const rrfScore = calculateRRFScore(rank + 1);
-      
+
       if (resultMap.has(key)) {
         // Add to existing RRF score
         resultMap.get(key)!.rrfScore += rrfScore;
@@ -390,12 +392,12 @@ export function fuseWithRRF(resultSets: SearchResult[][]): SearchResult[] {
       }
     });
   });
-  
+
   // Sort by RRF score (descending) and remove RRF score from result
   const fused = Array.from(resultMap.values())
     .sort((a, b) => b.rrfScore - a.rrfScore)
     .map(({ rrfScore, ...result }) => result);
-  
+
   return fused;
 }
 
@@ -421,12 +423,12 @@ function buildDocumentSummary(results: SearchResult[]): Array<{
     chunk_count: number;
     best_score: number;
   }>();
-  
+
   for (const result of results) {
     const docId = result.doc_id || 'unknown';
     const docName = result.original_file_name || docId;
     const score = result.score || 0;
-    
+
     if (docMap.has(docId)) {
       const existing = docMap.get(docId)!;
       existing.chunk_count += 1;
@@ -440,7 +442,7 @@ function buildDocumentSummary(results: SearchResult[]): Array<{
       });
     }
   }
-  
+
   return Array.from(docMap.values())
     .sort((a, b) => b.best_score - a.best_score);
 }

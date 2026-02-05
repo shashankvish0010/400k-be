@@ -645,7 +645,8 @@ export async function aceRetrieve(
           tenantId: options.tenantId,
           docId: options.docId,
           minScore: options.minScore || 0.5, // Lower threshold for ACE
-          querySpec: mergedQuerySpec // Use merged QuerySpec with characteristics
+          querySpec: mergedQuerySpec, // Use merged QuerySpec with characteristics
+          chunksIndex: options.chunksIndex
         }
       );
 

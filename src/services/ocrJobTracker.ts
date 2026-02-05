@@ -4,6 +4,7 @@ import logger from '../utils/logger';
 
 export interface JobInfo {
   jobId: string;
+  ourJobId?: string; // Our Redis job ID for status tracking
   filePath: string;
   type: 'image' | 'pdf';
   startedAt: Date;
@@ -17,16 +18,17 @@ class OCRJobTracker {
   /**
    * Add a new OCR job to tracking
    */
-  addJob(jobId: string, filePath: string, type: 'image' | 'pdf', s3Key: string, fileSizeBytes: number): void {
+  addJob(jobId: string, filePath: string, type: 'image' | 'pdf', s3Key: string, fileSizeBytes: number, ourJobId?: string): void {
     this.jobs.set(jobId, {
       jobId,
+      ourJobId,
       filePath,
       type,
       startedAt: new Date(),
       s3Key,
       fileSizeBytes,
     });
-    logger.info(`📝 Added OCR job to tracker: ${jobId} (${type}, ${Math.round(fileSizeBytes / 1024 / 1024)}MB)`);
+    logger.info(`📝 Added OCR job to tracker: ${jobId} (${type}, ${Math.round(fileSizeBytes / 1024 / 1024)}MB)${ourJobId ? ` linked to job ${ourJobId}` : ''}`);
   }
 
   /**

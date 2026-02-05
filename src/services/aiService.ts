@@ -59,6 +59,8 @@ export interface ChatRequestOptions {
   budgetTracker?: import('../utils/budgetManager').RequestBudgetTracker;
   // ✅ Gemini-specific: Force JSON output
   response_mime_type?: 'application/json' | 'text/plain';
+  // ✅ Gemini-specific: Thinking Level ('minimal', 'low', 'high')
+  thinkingLevel?: 'minimal' | 'low' | 'high';
 }
 
 export interface EmbeddingOptions {
@@ -544,18 +546,33 @@ export async function chat(messages: ChatMessage[], options?: ChatRequestOptions
   } catch (error: any) {
     logger.error('❌ Adapter.chat failed:', error);
 
-    // Check if it's a Gemini quota/rate limit error and fallback to GPT
     const errorMessage = error?.message || String(error);
-    const isGeminiQuotaError = errorMessage.includes('429') ||
+    const isQuotaOrTimeout = errorMessage.includes('429') ||
       errorMessage.includes('quota') ||
       errorMessage.includes('rate limit') ||
-      errorMessage.includes('Too Many Requests');
+      errorMessage.includes('Too Many Requests') ||
+      errorMessage.includes('timeout') ||
+      errorMessage.includes('abort') ||
+      errorMessage.includes('503') ||
+      errorMessage.includes('overloaded');
 
-    const currentClientType = getCurrentClientType();
-    if (isGeminiQuotaError && currentClientType === 'gemini') {
-      logger.warn('⚠️ Gemini quota exceeded, falling back to GPT');
-      const gptClient = getAiClient('gpt');
-      return await gptClient.chat(messages, options);
+    const currentModel = finalOptions.model || '';
+    const isGemini = currentModel.toLowerCase().includes('gemini');
+    const isOpenAI = currentModel.toLowerCase().includes('gpt');
+
+    // ✅ BIDIRECTIONAL FALLBACK: Switch between Gemini and OpenAI
+    if (isQuotaOrTimeout) {
+      if (isGemini) {
+        logger.warn('⚠️ Gemini error/timeout, falling back to OpenAI');
+        const gptModel = process.env.OPENAI_RLM_ROOT_MODEL || process.env.OPENAI_MODEL || 'gpt-5.1';
+        const gptClient = getAiClient('gpt');
+        return await gptClient.chat(messages, { ...options, model: gptModel });
+      } else if (isOpenAI) {
+        logger.warn('⚠️ OpenAI error/timeout, falling back to Gemini');
+        const geminiModel = process.env.GEMINI_RLM_ROOT_MODEL || process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
+        const geminiClient = getAiClient('gemini');
+        return await geminiClient.chat(messages, { ...options, model: geminiModel });
+      }
     }
 
     throw error;
@@ -1017,6 +1034,7 @@ export async function chatWithSearch(
     conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>;
     attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
     multiLoopResults?: any; // Multi-loop RAG results if available
+    chunksIndex?: string; // Optional: override default chunks index for role-based routing
   } = {},
   chatOptions?: ChatRequestOptions,
   querySpec?: import('../types/queryTransformation').QuerySpec
@@ -1602,6 +1620,7 @@ export async function chatWithMemory(
       chunks: any[];
       documents: any[];
     };
+    bucket?: string;
   }
 ): Promise<ChatResponse> {
   logger.info('🧠 Chatting with memory context:', {
@@ -1687,7 +1706,8 @@ ${options.filterInstructions}\n` : ''}
           chunk.s3_key || chunk.doc_id,
           chunk.original_file_name,
           chunk.chunk_id,
-          chunk.s3_url // Pass existing s3_url to preserve it
+          chunk.s3_url, // Pass existing s3_url to preserve it
+          options?.bucket
         );
 
         const sanitizedText = sanitizeSourceText(chunk.text);
@@ -1724,7 +1744,10 @@ ${options.filterInstructions}\n` : ''}
         const { s3Url: generatedS3Url, s3Key: finalS3Key } = await generateSourceS3Url(
           docId,
           docChunks[0]?.s3_key || docId,
-          memDoc?.docName || docChunks[0]?.original_file_name
+          memDoc?.docName || docChunks[0]?.original_file_name,
+          undefined,
+          undefined,
+          options?.bucket
         );
         const s3Url = generatedS3Url || docChunks[0]?.s3_url;
         const s3Key = finalS3Key;
@@ -1781,7 +1804,10 @@ ${options.filterInstructions}\n` : ''}
             const { s3Url: generatedS3Url, s3Key: finalS3Key } = await generateSourceS3Url(
               memDoc.docId,
               docChunks[0]?.s3_key || memDoc.docId,
-              memDoc.docName
+              memDoc.docName,
+              undefined,
+              undefined,
+              options?.bucket
             );
             const s3Url = generatedS3Url || docChunks[0]?.s3_url;
             const s3Key = finalS3Key;
@@ -1816,7 +1842,8 @@ ${options.filterInstructions}\n` : ''}
           chunk.s3_key || chunk.doc_id,
           chunk.original_file_name,
           chunk.chunk_id,
-          chunk.s3_url // Pass existing s3_url to preserve it
+          chunk.s3_url, // Pass existing s3_url to preserve it
+          options?.bucket
         );
 
         const sanitizedText = sanitizeSourceText(chunk.text);

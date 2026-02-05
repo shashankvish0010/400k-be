@@ -28,6 +28,7 @@ export interface ParallelRetrievalOptions {
   docId?: string;
   maxResults?: number;
   minScore?: number;
+  chunksIndex?: string;
   skipACE?: boolean; // Skip ACE for exact match queries
 }
 
@@ -76,11 +77,11 @@ export async function executeParallelRetrieval(
               extractDirectQuestion(query),
               generateSubQuestions(query, query) // Use query directly, refine later if needed
             ]);
-            
+
             if (directResult.status === 'fulfilled') {
               aceDirectQuestion = directResult.value;
             }
-            
+
             if (subQuestionsResult.status === 'fulfilled') {
               aceSubQuestions = subQuestionsResult.value;
             } else if (aceDirectQuestion) {
@@ -103,11 +104,11 @@ export async function executeParallelRetrieval(
             extractDirectQuestion(query),
             generateSubQuestions(query, query) // Use query directly for parallel execution
           ]);
-          
+
           if (directResult.status === 'fulfilled') {
             aceDirectQuestion = directResult.value;
           }
-          
+
           if (subQuestionsResult.status === 'fulfilled') {
             aceSubQuestions = subQuestionsResult.value;
           } else if (aceDirectQuestion) {
@@ -132,7 +133,7 @@ export async function executeParallelRetrieval(
   const [primaryResult, aceResult] = await Promise.allSettled([
     // Primary strategy execution
     executePrimaryStrategy(options),
-    
+
     // ACE strategy execution (only if not skipped and preparation succeeded)
     (!skipACE && aceDirectQuestion && aceSubQuestions)
       ? executeACEStrategy(query, aceDirectQuestion.directQuestion, aceSubQuestions.subQuestions, options)
@@ -207,26 +208,27 @@ export async function executeParallelRetrieval(
 async function executePrimaryStrategy(
   options: ParallelRetrievalOptions
 ): Promise<RetrievalResult> {
-  const { query, primaryStrategy, querySpec, taskPlan, tenantId, docId, maxResults, minScore } = options;
+  const { query, primaryStrategy, querySpec, taskPlan, tenantId, docId, maxResults, minScore, chunksIndex } = options;
 
   switch (primaryStrategy) {
     case 'contextual': {
       const isRelationship = querySpec ? isRelationshipQuery(query, querySpec) : false;
-      
+
       return await contextualRetrieve({
         query,
         querySpec,
         taskPlan,
         strategy: 'contextual',
-        maxResults: isRelationship 
+        maxResults: isRelationship
           ? Math.max(maxResults || 100, 100)
           : (maxResults || 50),
         rerank: true,
         tenantId,
         docId,
-        minScore: isRelationship 
+        minScore: isRelationship
           ? (minScore || 0.3)
-          : minScore
+          : minScore,
+        chunksIndex
       });
     }
 
@@ -247,7 +249,7 @@ async function executePrimaryStrategy(
           filterCount: [hasParties, hasDateRange, hasDocTypes].filter(Boolean).length
         });
         logger.info('🔄 Falling back to contextual retrieval for complex query');
-        
+
         // Fallback to contextual retrieval (simpler, no query variations)
         return await contextualRetrieve({
           query,
@@ -258,7 +260,8 @@ async function executePrimaryStrategy(
           rerank: true,
           tenantId,
           docId,
-          minScore
+          minScore,
+          chunksIndex
         });
       }
 
@@ -270,7 +273,8 @@ async function executePrimaryStrategy(
         tenantId,
         docId,
         minScore,
-        querySpec  // Pass querySpec for additional context
+        querySpec,  // Pass querySpec for additional context
+        chunksIndex
       });
     }
 
@@ -282,7 +286,8 @@ async function executePrimaryStrategy(
           tenantId,
           docId,
           maxResults: Math.max(maxResults || 50, 100),
-          minScore
+          minScore,
+          chunksIndex
         });
       } else {
         // Fallback to contextual
@@ -293,7 +298,8 @@ async function executePrimaryStrategy(
           maxResults: Math.max(maxResults || 50, 100),
           tenantId,
           docId,
-          minScore
+          minScore,
+          chunksIndex
         });
       }
     }
@@ -309,7 +315,8 @@ async function executePrimaryStrategy(
         maxResults: Math.max(maxResults || 50, 100),
         tenantId,
         docId,
-        minScore
+        minScore,
+        chunksIndex
       });
     }
   }
@@ -334,7 +341,8 @@ async function executeACEStrategy(
       maxResults: Math.max(options.maxResults || 50, 50),
       minScore: options.minScore || 0.5,
       searchType: 'hybrid',
-      querySpec: options.querySpec
+      querySpec: options.querySpec,
+      chunksIndex: options.chunksIndex
     }
   );
 

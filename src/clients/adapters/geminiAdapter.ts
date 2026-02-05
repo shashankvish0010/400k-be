@@ -131,6 +131,8 @@ export function createGeminiAdapter(): AIProviderAdapter {
 
         const model = currentModel;
         let lastWasTimeout = false;
+        let useMinimalThinking = false; // "Fail-Better" flag
+        const isGemini3 = model.includes('gemini-3');
 
         // Inner loop: Retry with exponential backoff for current model
         for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -162,7 +164,6 @@ export function createGeminiAdapter(): AIProviderAdapter {
             const generationConfig: any = {};
 
             // ✅ Gemini 3 Recommendation: Default temperature to 1.0 for optimal reasoning
-            const isGemini3 = model.includes('gemini-3');
             if (options?.temperature !== undefined) {
               generationConfig.temperature = options.temperature;
             } else if (isGemini3) {
@@ -175,10 +176,20 @@ export function createGeminiAdapter(): AIProviderAdapter {
 
             // ✅ Gemini 3 Feature: Thinking Level
             if (isGemini3) {
+              const supportsThinking = model.includes('flash') || model.includes('pro');
+              const level = options?.thinkingLevel || (useMinimalThinking ? 'minimal' : 'low');
+
               generationConfig.thinkingConfig = {
-                thinkingLevel: 'low'
+                thinkingLevel: level as any
               };
+
+              if (useMinimalThinking) {
+                logger.info(`⚡ Gemini: Using "minimal" thinking level for ${model}`);
+              } else {
+                logger.info(`⚡ Gemini: Using "${level}" thinking level for ${model}`);
+              }
             }
+
 
             // ✅ Force JSON output if requested (Gemini-specific)
             if (options?.response_mime_type) {
@@ -298,6 +309,15 @@ export function createGeminiAdapter(): AIProviderAdapter {
             const MAX_TRANSIENT_RETRIES = 2;
 
             if (is429Error || is503Error || isTimeout || (isOther5xx && attempt >= MAX_TRANSIENT_RETRIES)) {
+              // ✅ SPECIAL CASE for Gemini 3 Flash: If it timed out on 'low', try 'high' once before switching models
+              const supportsMinimal = isGemini3 && model.includes('flash');
+              if (isTimeout && supportsMinimal && !useMinimalThinking) {
+                logger.warn(`⚠️ Gemini Timeout detected on ${model} (low thinking). Retrying with "minimal" thinking level before fallback...`);
+                useMinimalThinking = true;
+                lastWasTimeout = true;
+                continue; // Retry inner loop with same model but minimal thinking
+              }
+
               const errorType = is429Error ? '429 Rate Limit' : (is503Error ? '503 Overloaded' : (isTimeout ? 'Timeout' : 'Max 5xx Retries'));
 
               if (isOther5xx && attempt >= MAX_TRANSIENT_RETRIES) {
@@ -418,6 +438,8 @@ export function createGeminiAdapter(): AIProviderAdapter {
 
         const model = currentModel;
         let lastWasTimeout = false;
+        let useMinimalThinking = false; // "Fail-Better" flag
+        const isGemini3 = model.includes('gemini-3');
 
         // Inner loop: Retry with exponential backoff for current model
         for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -446,7 +468,6 @@ export function createGeminiAdapter(): AIProviderAdapter {
             const generationConfig: any = {};
 
             // ✅ Gemini 3 Recommendation: Default temperature to 1.0 for optimal reasoning
-            const isGemini3 = model.includes('gemini-3');
             if (options?.temperature !== undefined) {
               generationConfig.temperature = options.temperature;
             } else if (isGemini3) {
@@ -459,9 +480,17 @@ export function createGeminiAdapter(): AIProviderAdapter {
 
             // ✅ Gemini 3 Feature: Thinking Level
             if (isGemini3) {
+              const level = options?.thinkingLevel || (useMinimalThinking ? 'minimal' : 'low');
+
               generationConfig.thinkingConfig = {
-                thinkingLevel: 'low'
+                thinkingLevel: level as any
               };
+
+              if (useMinimalThinking) {
+                logger.info(`⚡ Gemini: Using "minimal" thinking level for ${model} stream`);
+              } else {
+                logger.info(`⚡ Gemini: Using "${level}" thinking level for ${model} stream`);
+              }
             }
 
             // ✅ Force JSON output if requested (Gemini-specific)
@@ -556,6 +585,15 @@ export function createGeminiAdapter(): AIProviderAdapter {
             const MAX_TRANSIENT_RETRIES = 2;
 
             if (is429Error || is503Error || isTimeout || (isOther5xx && attempt >= MAX_TRANSIENT_RETRIES)) {
+              // ✅ SPECIAL CASE for Gemini 3 Flash: If it timed out on 'low', try 'high' once before switching models
+              const supportsMinimal = isGemini3 && model.includes('flash');
+              if (isTimeout && supportsMinimal && !useMinimalThinking) {
+                logger.warn(`⚠️ Gemini Timeout detected on ${model} stream (low thinking). Retrying with "minimal" thinking level before fallback...`);
+                useMinimalThinking = true;
+                lastWasTimeout = true;
+                continue; // Retry inner loop with same model but minimal thinking
+              }
+
               const errorType = is429Error ? '429 Rate Limit' : (is503Error ? '503 Overloaded' : (isTimeout ? 'Timeout' : 'Max 5xx Retries'));
 
               if (isOther5xx && attempt >= MAX_TRANSIENT_RETRIES) {

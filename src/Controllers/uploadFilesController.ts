@@ -7,6 +7,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { enqueueIngest } from '../services/sqsService';
 import { HeadObjectCommand } from '@aws-sdk/client-s3';
 import logger from '../utils/logger';
+import { getS3BucketForRole } from '../utils/roleBasedConfig';
 
 const MAX_ITEMS_PER_BATCH = 50;
 const ALLOWED_CONTENT_TYPES = new Set([
@@ -33,7 +34,8 @@ export const initBatch = async (req: Request, res: Response) => {
     }
 
     const { items, createdByUserId } = req.body as {
-      items: Array<{ fileName: string; contentType: string; contentLength?: number | string; folderPath?: string }>; createdByUserId?: string };
+      items: Array<{ fileName: string; contentType: string; contentLength?: number | string; folderPath?: string }>; createdByUserId?: string
+    };
 
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ success: false, message: 'items must be a non-empty array' });
@@ -72,14 +74,14 @@ export const initBatch = async (req: Request, res: Response) => {
       const folderPath = it.folderPath || '';
       const normalizedFolderPath = folderPath && !folderPath.endsWith('/') ? folderPath + '/' : folderPath;
       const fileName = sanitizeFileName(it.fileName);
-      
+
       // Create object key with folder structure
       const objectKey = `uploads/${normalizedFolderPath}${datePrefix}/${uuidv4()}-${fileName}`;
-      
+
       // Extract parent path for quick queries
-      const parentPath = normalizedFolderPath ? 
+      const parentPath = normalizedFolderPath ?
         (normalizedFolderPath.split('/').slice(0, -1).join('/') + '/') : null;
-      
+
       const item = itemRepo.create({
         batch,
         originalFileName: it.fileName,
@@ -93,12 +95,17 @@ export const initBatch = async (req: Request, res: Response) => {
         isFolder: false,
       });
       await itemRepo.save(item);
-      const presignedUrl = await getPresignedPutUrl(objectKey, it.contentType, 15 * 60);
+      // Get user role for bucket selection
+      const userRole = (req as any).user?.role;
+      const bucket = getS3BucketForRole(userRole);
+
+      const presignedUrl = await getPresignedPutUrl(objectKey, it.contentType, 15 * 60, bucket);
       item.presignedUrl = presignedUrl;
       await itemRepo.save(item);
       presignResults.push({ itemId: item.id, objectKey, presignedUrl, expiresIn: 15 * 60 });
+
       // Enqueue ingestion so the worker will process when the object is present in S3
-      await enqueueIngest({ type: 'INGEST_OBJECT', bucket: process.env.AWS_S3_BUCKET as string, key: objectKey, itemId: item.id, contentType: it.contentType, createdByUserId });
+      await enqueueIngest({ type: 'INGEST_OBJECT', bucket, key: objectKey, itemId: item.id, contentType: it.contentType, createdByUserId, userRole });
     }
 
     return res.status(201).json({
@@ -159,9 +166,12 @@ export const requeueFailedItems = async (req: Request, res: Response) => {
       return res.status(400).json({ success: false, message: 'No failed items to requeue' });
     }
 
+    const userRole = (req as any).user?.role;
+    const bucket = getS3BucketForRole(userRole);
+
     const results: Array<{ itemId: string; objectKey: string; presignedUrl: string; expiresIn: number }> = [];
     for (const item of toRequeue) {
-      const presignedUrl = await getPresignedPutUrl(item.objectKey, item.contentType, 15 * 60);
+      const presignedUrl = await getPresignedPutUrl(item.objectKey, item.contentType, 15 * 60, bucket);
       item.status = 'queued';
       item.errorMessage = null;
       item.presignedUrl = presignedUrl;
@@ -184,7 +194,10 @@ export const presignSingleItem = async (req: Request, res: Response) => {
     if (!item) {
       return res.status(404).json({ success: false, message: 'Item not found' });
     }
-    const presignedUrl = await getPresignedPutUrl(item.objectKey, item.contentType, 15 * 60);
+    const userRole = (req as any).user?.role;
+    const bucket = getS3BucketForRole(userRole);
+
+    const presignedUrl = await getPresignedPutUrl(item.objectKey, item.contentType, 15 * 60, bucket);
     item.presignedUrl = presignedUrl;
     item.status = 'queued';
     item.errorMessage = null;
@@ -204,7 +217,11 @@ export const verifyItem = async (req: Request, res: Response) => {
     if (!item) {
       return res.status(404).json({ success: false, message: 'Item not found' });
     }
-    const BUCKET = process.env.AWS_S3_BUCKET as string;
+
+    // Get user role for bucket selection
+    const userRole = (req as any).user?.role;
+    const BUCKET = getS3BucketForRole(userRole);
+
     try {
       const head = new HeadObjectCommand({ Bucket: BUCKET, Key: item.objectKey });
       await s3Client.send(head);

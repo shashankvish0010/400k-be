@@ -19,13 +19,13 @@ import { QuerySpec } from '../../types/queryTransformation';
  * @returns Array of ChatMessage objects ready for LLM
  */
 export function buildRagMessages(
-  userInput: string, 
+  userInput: string,
   ctx?: RagContext,
   conversationHistory?: Array<{ type: 'user' | 'assistant'; content: string }>,
   querySpec?: QuerySpec
 ): ChatMessage[] {
   let system = ctx?.systemPrompt || RAG_SYSTEM_PROMPT;
-  
+
   // Adapt system prompt based on retrieval characteristics
   const characteristics = querySpec?.retrievalCharacteristics;
   if (characteristics) {
@@ -38,7 +38,7 @@ CRITICAL FOR STRUCTURED OUTPUT:
 - Do not drop any rows, even if the list is long
 - For "for each X, provide Y" queries, ensure every X is listed`;
     }
-    
+
     if (characteristics.requiresExhaustiveRetrieval) {
       system += `
 
@@ -48,11 +48,11 @@ CRITICAL FOR EXHAUSTIVE RETRIEVAL:
 - Do not say "here are some" - say "here are all"`;
     }
   }
-  
+
   // Use fullContext from hybrid approach if available (includes summaries)
   // Otherwise, build context from retrievedContexts
   let contextBlock = '';
-  
+
   if (ctx?.fullContext) {
     // Use the full context from hybrid approach (already formatted with summaries)
     contextBlock = ctx.fullContext;
@@ -60,31 +60,32 @@ CRITICAL FOR EXHAUSTIVE RETRIEVAL:
     // Build context from individual retrieved contexts
     contextBlock = ctx.retrievedContexts
       .map((c, i) => {
-        // Build enhanced context with document metadata (no internal citation numbers)
+        // Build enhanced context with document metadata
         const docInfo = [];
-        if (c.original_file_name) docInfo.push(`Document: ${c.original_file_name}`);
+        const docLabel = c.original_file_name || c.doc_id || 'unknown';
+        docInfo.push(`Source: ${docLabel}`);
         if (c.page_number) docInfo.push(`Page: ${c.page_number}`);
         if (c.section_title) docInfo.push(`Section: ${c.section_title}`);
         // clause_number is in metadata
         if (c.metadata?.clause_number) docInfo.push(`Clause: ${c.metadata.clause_number}`);
-        
+
         const docInfoStr = docInfo.length > 0 ? `${docInfo.join('\n')}\n` : '';
         const s3Info = c.s3_url ? `\n📄 Full Document: ${c.s3_url}` : '';
-        
+
         return `${docInfoStr}${c.text}${s3Info}`;
       })
       .join('\n\n');
   }
-    
+
   const userWithContext = contextBlock
     ? `Context:\n${contextBlock}\n\nUser Question:\n${userInput}`
     : userInput;
-  
+
   // Build messages array with conversation history
   const messages: ChatMessage[] = [
     { role: 'system', content: system },
   ];
-  
+
   // Add conversation history as separate messages if available
   // Limit to last 20 messages (10 user + 10 assistant pairs) to avoid token limits
   if (conversationHistory && conversationHistory.length > 0) {
@@ -96,10 +97,10 @@ CRITICAL FOR EXHAUSTIVE RETRIEVAL:
       });
     }
   }
-  
+
   // Add the current user message with RAG context
   messages.push({ role: 'user', content: userWithContext });
-    
+
   return messages;
 }
 

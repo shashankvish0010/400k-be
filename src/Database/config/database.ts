@@ -11,27 +11,35 @@ export const AppDataSource = new DataSource({
   type: 'postgres',
   ...(isProduction
     ? {
-        url: process.env.DB_URI,
-        ssl: {
-          rejectUnauthorized: false 
-        }
+      url: process.env.DB_URI,
+      ssl: {
+        rejectUnauthorized: false
       }
+    }
     : {
-        host: process.env.DB_HOST as string,
-        port: parseInt(process.env.DB_PORT as string),
-        username: process.env.DB_USERNAME as string,
-        password: process.env.DB_PASSWORD as string,
-        database: process.env.DB_NAME as string,
-      }),
+      host: process.env.DB_HOST as string,
+      port: parseInt(process.env.DB_PORT as string),
+      username: process.env.DB_USERNAME as string,
+      password: process.env.DB_PASSWORD as string,
+      database: process.env.DB_NAME as string,
+    }),
   synchronize: process.env.DB_SYNCHRONIZE === 'true' ? true : false,
   logging: false,
   entities: [
-    process.env.NODE_ENV === 'production'
+    __filename.endsWith('.js')
       ? path.join(__dirname, '../models/**/*.js')
       : 'src/Database/models/**/*.ts'
   ],
-  migrations: ['src/Database/migrations/**/*.ts'],
-  subscribers: ['src/Database/subscribers/**/*.ts'],
+  migrations: [
+    __filename.endsWith('.js')
+      ? path.join(__dirname, '../migrations/**/*.js')
+      : 'src/Database/migrations/**/*.ts'
+  ],
+  subscribers: [
+    __filename.endsWith('.js')
+      ? path.join(__dirname, '../subscribers/**/*.js')
+      : 'src/Database/subscribers/**/*.ts'
+  ],
   // Connection pool settings optimized for memory constraints and remote connections
   extra: {
     max: 5, // Reduced from 20 to save memory

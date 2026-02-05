@@ -15,6 +15,7 @@ import logger from '../utils/logger';
 import { routeToResponseWorkflowCached } from './intelligentResponseRouter';
 import { processTemporalQuery } from './temporalReasoningService';
 import { processWithMasterSlave } from './masterSlaveRagService';
+import { processWithRLM } from './rlmResponseService';
 import crypto from 'crypto';
 import { extractStructuredDataFromChunks } from './structuredExtractionService';
 import aiService from './aiService';
@@ -29,6 +30,7 @@ export interface ResponseOptions {
   attachedDocuments?: Array<{ docId: string; docName: string; s3Key: string; uploadedAt: string }>;
   model?: string;
   progressCallback?: ProgressCallback; // Optional progress callback for chain of thoughts
+  bucket?: string;
 }
 
 /**
@@ -106,7 +108,7 @@ export async function generateResponse(
           querySpec
         );
 
-        const sources = await buildSources(ragContext.chunks);
+        const sources = await buildSources(ragContext.chunks, options.bucket);
         const llmContextChunkIds = temporalResult.events.map(e => e.sourceChunkId).filter(Boolean) as string[];
         const documentMatches = aggregateDocumentMatches(ragContext.chunks, {
           llmContextChunkIds,
@@ -146,6 +148,26 @@ export async function generateResponse(
       case 'MASTER_SLAVE':
         logger.info('🎯 Routing to master-slave architecture');
         response = await generateMasterSlaveResponse(
+          userQuery,
+          ragContext,
+          querySpec,
+          options
+        );
+        break;
+
+      case 'RECURSIVE_LLM':
+        logger.info('🔄 Routing to Recursive Language Model (RLM) architecture');
+        response = await generateRLMResponse(
+          userQuery,
+          ragContext,
+          querySpec,
+          options
+        );
+        break;
+
+      case 'REPL_RLM':
+        logger.info('🐍 Routing to REPL-based RLM architecture');
+        response = await generateReplRLMResponse(
           userQuery,
           ragContext,
           querySpec,
@@ -333,6 +355,75 @@ async function generateMasterSlaveResponse(
 }
 
 /**
+ * Generate response using Recursive Language Model (RLM) architecture
+ * RLM scales to 10M+ tokens and uses recursive sub-calls for task decomposition
+ */
+async function generateRLMResponse(
+  userQuery: string,
+  ragContext: CleanRAGContext,
+  querySpec: QuerySpec,
+  options: ResponseOptions
+): Promise<ChatResponse> {
+  logger.info('🔄 Starting RLM response generation:', {
+    chunkCount: ragContext.chunks.length,
+    documentCount: ragContext.documents.length,
+    estimatedTokens: ragContext.metadata.estimatedTokens
+  });
+
+  const rlmResult = await processWithRLM(
+    userQuery,
+    ragContext.chunks,
+    querySpec,
+    {
+      tenantId: options.tenantId,
+      maxIterations: parseInt(process.env.RLM_MAX_ITERATIONS || '30', 10),
+      maxSubCalls: parseInt(process.env.RLM_MAX_SUB_CALLS || '100', 10),
+      progressCallback: options.progressCallback
+    }
+  );
+
+  // Build sources from chunks used in RLM execution
+  // Falling back to top 50 chunks if none recorded to prevent massive payloads
+  const usedChunks = rlmResult.usedChunkIds.length > 0
+    ? ragContext.chunks.filter(chunk => rlmResult.usedChunkIds.includes(chunk.chunk_id || ''))
+    : ragContext.chunks.slice(0, 50);
+
+  const sources = await buildSources(usedChunks, options.bucket);
+
+  // Use RLM's used chunk IDs or the fallback IDs
+  const llmContextChunkIds = usedChunks.map(chunk => chunk.chunk_id).filter(Boolean) as string[];
+
+  // Build document matches
+  const documentMatches = aggregateDocumentMatches(ragContext.chunks, {
+    llmContextChunkIds,
+    responseText: rlmResult.finalAnswer,
+    useEnhancedRanking: true
+  });
+
+  logger.info('✅ RLM response generation complete:', {
+    iterations: rlmResult.totalIterations,
+    subCalls: rlmResult.totalSubCalls,
+    cost: `$${rlmResult.cost.totalCost.toFixed(4)}`,
+    processingTime: `${rlmResult.processingTime}ms`,
+    rootModel: rlmResult.rootModel,
+    subModel: rlmResult.subModel
+  });
+
+  return {
+    text: rlmResult.finalAnswer,
+    model: rlmResult.rootModel,
+    sources,
+    documentMatches,
+    llmContextChunkIds,
+    usage: {
+      inputTokens: rlmResult.tokens.rootLLMTokens.input + rlmResult.tokens.subLLMTokens.input,
+      outputTokens: rlmResult.tokens.rootLLMTokens.output + rlmResult.tokens.subLLMTokens.output,
+      totalTokens: rlmResult.tokens.totalTokens
+    }
+  };
+}
+
+/**
  * Generate response using direct LLM call
  * Uses caching for LLM responses
  * Note: Structured extraction is now handled at the top level in generateResponse()
@@ -360,7 +451,7 @@ async function generateDirectResponse(
   if (cachedResponse) {
     logger.info('✅ LLM response from cache');
     // Build sources and document matches (not cached, always fresh)
-    const sources = await buildSources(ragContext.chunks);
+    const sources = await buildSources(ragContext.chunks, options.bucket);
 
     const llmContextChunkIds = ragContext.chunks
       .map(chunk => chunk.chunk_id)
@@ -483,7 +574,7 @@ async function generateDirectResponse(
 
   // Build sources and document matches (use selected chunks, not all chunks)
   // Note: We use selectedChunks for sources to match what was sent to LLM
-  const sources = await buildSources(chunkSelection.selectedChunks);
+  const sources = await buildSources(chunkSelection.selectedChunks, options.bucket);
 
   // Extract LLM context chunk IDs (from selected chunks that were actually sent)
   const llmContextChunkIds = chunkSelection.selectedChunks
@@ -654,7 +745,7 @@ async function generateStructuredResponse(
     }
 
     // Build sources and document matches
-    const sources = await buildSources(ragContext.chunks);
+    const sources = await buildSources(ragContext.chunks, options.bucket);
 
     const llmContextChunkIds = ragContext.chunks
       .map(chunk => chunk.chunk_id)
@@ -920,3 +1011,72 @@ function isFactualQueryType(query: string, querySpec: QuerySpec): boolean {
   return hasFactualPattern || isFactualTaskType || isFactualFromCharacteristics;
 }
 
+
+/**
+ * Generate response using REPL-based RLM architecture
+ * Uses Python subprocess for code execution, better for analytical queries
+ */
+async function generateReplRLMResponse(
+  userQuery: string,
+  ragContext: CleanRAGContext,
+  querySpec: QuerySpec,
+  options: ResponseOptions
+): Promise<ChatResponse> {
+  logger.info('🐍 Starting REPL-based RLM response generation:', {
+    chunkCount: ragContext.chunks.length,
+    documentCount: ragContext.documents.length,
+    estimatedTokens: ragContext.metadata.estimatedTokens
+  });
+
+  // Import REPL service dynamically to avoid circular dependencies
+  const { processWithReplRLM } = await import('./rlmReplService');
+
+  const replResult = await processWithReplRLM(
+    userQuery,
+    ragContext.chunks,
+    querySpec,
+    {
+      rootModel: process.env.RLM_ROOT_MODEL || 'gemini-3-flash-preview',
+      subModel: process.env.RLM_SUB_MODEL || 'gpt-5-nano',
+      maxIterations: parseInt(process.env.RLM_MAX_ITERATIONS || '20', 10),
+      maxSubCalls: parseInt(process.env.RLM_MAX_SUB_CALLS || '100', 10),
+      pythonTimeout: 300000 // 5 minutes
+    }
+  );
+
+  // Build sources from all chunks (REPL may have filtered internally)
+  const sources = await buildSources(ragContext.chunks, options.bucket);
+
+  // Use all chunk IDs as context (REPL determines which to use internally)
+  const llmContextChunkIds = ragContext.chunks
+    .map(chunk => chunk.chunk_id)
+    .filter(Boolean) as string[];
+
+  // Build document matches
+  const documentMatches = aggregateDocumentMatches(ragContext.chunks, {
+    llmContextChunkIds,
+    responseText: replResult.finalAnswer,
+    useEnhancedRanking: true
+  });
+
+  logger.info('✅ REPL-based RLM response generation complete:', {
+    iterations: replResult.iterations,
+    subCalls: replResult.subLLMCalls,
+    pythonExecutions: replResult.pythonExecutions,
+    cost: `$${replResult.cost.totalCost.toFixed(4)}`,
+    processingTime: `${replResult.processingTime}ms`
+  });
+
+  return {
+    text: replResult.finalAnswer,
+    model: replResult.metadata.strategy,
+    sources,
+    documentMatches,
+    llmContextChunkIds,
+    usage: {
+      inputTokens: undefined, // TODO: Track from REPL service
+      outputTokens: undefined,
+      totalTokens: undefined
+    }
+  };
+}

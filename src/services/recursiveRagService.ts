@@ -32,7 +32,7 @@ export async function recursiveRetrieve(
   options: RecursiveRetrievalOptions
 ): Promise<RetrievalResult> {
   const startTime = Date.now();
-  
+
   logger.info('🔄 Starting recursive retrieval:', {
     taskType: taskPlan.taskType,
     subTasks: taskPlan.subTasks.length,
@@ -42,7 +42,7 @@ export async function recursiveRetrieve(
   try {
     // Resolve dependencies and get execution order
     const executionOrder = resolveDependencies(taskPlan.subTasks);
-    
+
     logger.info('📋 Execution order:', {
       steps: executionOrder.map(st => st.step)
     });
@@ -58,11 +58,11 @@ export async function recursiveRetrieve(
 
     for (const subTask of executionOrder) {
       logger.info(`🔄 Executing sub-task ${subTask.step}: ${subTask.description}`);
-      
+
       // Get previous results for dependent tasks
       const previousResults = getPreviousResults(subTask, allResults, executionOrder);
       const previousEntities = getPreviousEntities(subTask, structuredEntities, executionOrder);
-      
+
       // Execute sub-task based on type
       if (subTask.structuredExtractionNeeded) {
         // Structured extraction sub-task
@@ -132,9 +132,9 @@ export async function recursiveRetrieve(
 
     // Aggregate results from all sub-tasks
     const aggregatedResults = aggregateSubTaskResults(allResults);
-    
+
     // Get final structured entities (from last extraction/filtering step)
-    const finalEntities = structuredEntities.length > 0 
+    const finalEntities = structuredEntities.length > 0
       ? structuredEntities[structuredEntities.length - 1]
       : [];
 
@@ -148,16 +148,16 @@ export async function recursiveRetrieve(
     // Limit results (only if not exhaustive)
     const characteristics = options.querySpec?.retrievalCharacteristics;
     const requiresExhaustive = characteristics?.requiresExhaustiveRetrieval === true;
-    
+
     // For exhaustive retrieval, use maxRetrievalSize from characteristics if available
-    const effectiveMaxSize = requiresExhaustive 
+    const effectiveMaxSize = requiresExhaustive
       ? (characteristics?.maxRetrievalSize || 5000)  // High limit for exhaustive
       : (options.maxResults || 100);  // Increased default from 50 to 100
-    
+
     const limitedResults = requiresExhaustive
       ? finalChunks.slice(0, effectiveMaxSize) // Still respect maxRetrievalSize but use higher limit
       : finalChunks.slice(0, effectiveMaxSize);
-    
+
     if (requiresExhaustive) {
       logger.info('✅ Exhaustive retrieval enabled for recursive - using high limit:', {
         totalChunks: limitedResults.length,
@@ -212,7 +212,7 @@ export async function executeSubTask(
 
     // Build query with context from previous results
     const contextualQuery = buildContextualQuery(subTask, previousResults);
-    
+
     // Log the query being used for OpenSearch
 
     // Execute search based on strategy
@@ -220,11 +220,11 @@ export async function executeSubTask(
       case 'ace':
         // ACE Strategy: Extract direct question, generate sub-questions, and perform parallel retrieval
         logger.info(`🎯 Executing ACE strategy for sub-task ${subTask.step}`);
-        
+
         // Use combined extraction if feature flag enabled
         let directQuestion: string;
         let subQuestions: string[];
-        
+
         if (FEATURE_FLAGS.ENABLE_COMBINED_ACE_EXTRACTION) {
           try {
             const combined = await extractDirectQuestionAndSubQuestions(contextualQuery);
@@ -245,11 +245,11 @@ export async function executeSubTask(
           const subQuestionsResult = await generateSubQuestions(contextualQuery, directQuestion);
           subQuestions = subQuestionsResult.subQuestions;
         }
-        
+
         // Check for exhaustive retrieval
         const characteristics = options.querySpec?.retrievalCharacteristics;
         const maxRetrievalSize = characteristics?.maxRetrievalSize || options.maxResults || 50;
-        
+
         const aceResult = await aceRetrieve(
           contextualQuery,
           directQuestion,
@@ -260,7 +260,8 @@ export async function executeSubTask(
             maxResults: maxRetrievalSize,
             minScore: options.minScore || 0.5,
             searchType: 'hybrid',
-            querySpec: options.querySpec
+            querySpec: options.querySpec,
+            chunksIndex: options.chunksIndex
           }
         );
         return aceResult.chunks;
@@ -273,7 +274,8 @@ export async function executeSubTask(
           tenantId: options.tenantId,
           docId: options.docId,
           minScore: options.minScore,
-          querySpec: options.querySpec
+          querySpec: options.querySpec,
+          chunksIndex: options.chunksIndex
         });
         return contextualResult.chunks;
 
@@ -285,7 +287,8 @@ export async function executeSubTask(
           tenantId: options.tenantId,
           docId: options.docId,
           minScore: options.minScore,
-          querySpec: options.querySpec
+          querySpec: options.querySpec,
+          chunksIndex: options.chunksIndex
         });
         return multiQueryResult.chunks;
 
@@ -297,7 +300,8 @@ export async function executeSubTask(
           maxResults: options.maxResults || 50,
           tenantId: options.tenantId,
           docId: options.docId,
-          minScore: options.minScore
+          minScore: options.minScore,
+          chunksIndex: options.chunksIndex
         });
         return recursiveResult.chunks;
 
@@ -308,19 +312,20 @@ export async function executeSubTask(
         const service = await getAIService();
         const embedding = await service.embed(contextualQuery);
         const vector = Array.isArray(embedding) ? embedding[0].vector : embedding.vector;
-        
+
         // Check for exhaustive retrieval
         const char = options.querySpec?.retrievalCharacteristics;
         const maxSize = char?.maxRetrievalSize || options.maxResults || 50;
         const requiresExhaustive = char?.requiresExhaustiveRetrieval === true;
-        
+
         if (requiresExhaustive) {
           return await searchChunksExhaustive(vector, contextualQuery, {
             size: maxSize,
             tenantId: options.tenantId,
             docId: options.docId,
             minScore: options.minScore,
-            querySpec: options.querySpec
+            querySpec: options.querySpec,
+            chunksIndex: options.chunksIndex
           });
         } else {
           return await searchChunksHybrid(vector, contextualQuery, {
@@ -328,7 +333,8 @@ export async function executeSubTask(
             tenantId: options.tenantId,
             docId: options.docId,
             minScore: options.minScore,
-            querySpec: options.querySpec
+            querySpec: options.querySpec,
+            chunksIndex: options.chunksIndex
           });
         }
     }
@@ -346,7 +352,7 @@ function buildContextualQuery(
   previousResults: SearchResult[]
 ): string {
   let query = subTask.searchQuery;
-  
+
   // If we have previous results, add context
   if (previousResults.length > 0) {
     // Extract key terms from previous results
@@ -355,7 +361,7 @@ function buildContextualQuery(
       query = `${query} ${keyTerms.join(' ')}`;
     }
   }
-  
+
   return query;
 }
 
@@ -364,7 +370,7 @@ function buildContextualQuery(
  */
 function extractKeyTerms(results: SearchResult[]): string[] {
   const terms = new Set<string>();
-  
+
   // Extract from top results
   const topResults = results.slice(0, 5);
   for (const result of topResults) {
@@ -373,7 +379,7 @@ function extractKeyTerms(results: SearchResult[]): string[] {
     const words = text.split(/\s+/).filter(w => w.length > 4);
     words.slice(0, 3).forEach(w => terms.add(w));
   }
-  
+
   return Array.from(terms).slice(0, 5);
 }
 
@@ -388,7 +394,7 @@ function getPreviousResults(
   if (!subTask.dependsOn || subTask.dependsOn.length === 0) {
     return [];
   }
-  
+
   // Collect results from all dependent steps
   const previousResults: SearchResult[] = [];
   for (const depStep of subTask.dependsOn) {
@@ -397,7 +403,7 @@ function getPreviousResults(
       previousResults.push(...allResults[depIndex]);
     }
   }
-  
+
   return previousResults;
 }
 
@@ -410,11 +416,11 @@ export function aggregateSubTaskResults(allResults: SearchResult[][]): SearchRes
   for (const resultSet of allResults) {
     combined.push(...resultSet);
   }
-  
+
   // Deduplicate by chunk_id or doc_id
   const seen = new Set<string>();
   const unique: SearchResult[] = [];
-  
+
   for (const result of combined) {
     const key = result.chunk_id || result.doc_id || '';
     if (key && !seen.has(key)) {
@@ -425,10 +431,10 @@ export function aggregateSubTaskResults(allResults: SearchResult[][]): SearchRes
       unique.push(result);
     }
   }
-  
+
   // Sort by score (descending)
   unique.sort((a, b) => (b.score || 0) - (a.score || 0));
-  
+
   return unique;
 }
 
@@ -442,16 +448,16 @@ export function resolveDependencies(subTasks: SubTask[]): SubTask[] {
   for (const task of subTasks) {
     taskMap.set(task.step, task);
   }
-  
+
   // Build dependency graph
   const inDegree = new Map<number, number>();
   const graph = new Map<number, number[]>();
-  
+
   for (const task of subTasks) {
     inDegree.set(task.step, task.dependsOn?.length || 0);
     graph.set(task.step, []);
   }
-  
+
   // Build reverse graph (dependencies)
   for (const task of subTasks) {
     if (task.dependsOn) {
@@ -462,25 +468,25 @@ export function resolveDependencies(subTasks: SubTask[]): SubTask[] {
       }
     }
   }
-  
+
   // Topological sort
   const queue: number[] = [];
   const result: SubTask[] = [];
-  
+
   // Add tasks with no dependencies
   for (const [step, degree] of inDegree) {
     if (degree === 0) {
       queue.push(step);
     }
   }
-  
+
   while (queue.length > 0) {
     const step = queue.shift()!;
     const task = taskMap.get(step);
     if (task) {
       result.push(task);
     }
-    
+
     // Process dependents
     const dependents = graph.get(step) || [];
     for (const dependent of dependents) {
@@ -491,14 +497,14 @@ export function resolveDependencies(subTasks: SubTask[]): SubTask[] {
       }
     }
   }
-  
+
   // If we didn't process all tasks, there's a cycle (shouldn't happen with valid plans)
   if (result.length !== subTasks.length) {
     logger.warn('⚠️ Dependency resolution incomplete, possible cycle detected');
     // Return original order as fallback
     return subTasks.sort((a, b) => a.step - b.step);
   }
-  
+
   return result;
 }
 
@@ -512,7 +518,7 @@ async function executeStructuredExtraction(
 ): Promise<{ entities: StructuredEntity[] }> {
   const entityType = subTask.metadata?.entityType || 'document';
   const extractionFields = subTask.metadata?.extractionFields || ['all_fields'];
-  
+
   if (previousResults.length === 0) {
     logger.warn('⚠️ No previous results for extraction');
     return { entities: [] };
@@ -567,7 +573,7 @@ function getPreviousEntities(
   if (!subTask.dependsOn || subTask.dependsOn.length === 0) {
     return [];
   }
-  
+
   // Collect entities from all dependent steps
   const previousEntities: StructuredEntity[] = [];
   for (const depStep of subTask.dependsOn) {
@@ -576,7 +582,7 @@ function getPreviousEntities(
       previousEntities.push(...allEntities[depIndex]);
     }
   }
-  
+
   return previousEntities;
 }
 
@@ -589,13 +595,13 @@ function convertEntitiesToChunks(
 ): SearchResult[] {
   // Create chunks from entities for LLM formatting
   const entityChunks: SearchResult[] = [];
-  
+
   for (const entity of entities) {
     // Build text representation of entity
     const entityText = buildEntityText(entity);
-    
+
     // Find original chunk for metadata
-    const originalChunk = originalChunks.find(c => 
+    const originalChunk = originalChunks.find(c =>
       c.chunk_id === entity.sourceChunkId || c.doc_id === entity.sourceDocId
     ) || originalChunks[0];
 
@@ -616,13 +622,13 @@ function convertEntitiesToChunks(
 function buildEntityText(entity: StructuredEntity): string {
   const parts: string[] = [];
   parts.push(`${entity.entityType.toUpperCase()}: ${entity.identifier}`);
-  
+
   for (const [field, value] of Object.entries(entity.fields)) {
     if (value !== undefined && value !== null) {
       parts.push(`${field}: ${value}`);
     }
   }
-  
+
   return parts.join('\n');
 }
 
@@ -641,12 +647,12 @@ function buildDocumentSummary(results: SearchResult[]): Array<{
     chunk_count: number;
     best_score: number;
   }>();
-  
+
   for (const result of results) {
     const docId = result.doc_id || 'unknown';
     const docName = result.original_file_name || docId;
     const score = result.score || 0;
-    
+
     if (docMap.has(docId)) {
       const existing = docMap.get(docId)!;
       existing.chunk_count += 1;
@@ -660,7 +666,7 @@ function buildDocumentSummary(results: SearchResult[]): Array<{
       });
     }
   }
-  
+
   return Array.from(docMap.values())
     .sort((a, b) => b.best_score - a.best_score);
 }
