@@ -357,6 +357,72 @@ check_health() {
     return 1
 }
 
+setup_log_rotation() {
+    log_step "Setting up PM2 log rotation..."
+    
+    if [ -f "$SCRIPT_DIR/setup-pm2-logrotate.sh" ]; then
+        # Ensure executable
+        chmod +x "$SCRIPT_DIR/setup-pm2-logrotate.sh"
+        
+        # Run the setup script
+        if "$SCRIPT_DIR/setup-pm2-logrotate.sh"; then
+            log_success "Log rotation configured"
+        else
+            log_warning "Log rotation setup returned error (possibly already configured)"
+        fi
+    else
+        log_warning "Log rotation script not found at $SCRIPT_DIR/setup-pm2-logrotate.sh"
+    fi
+}
+
+cleanup_logs() {
+    log_step "Cleaning up logs..."
+    
+    cd "$PROJECT_DIR"
+    
+    # Create logs directory if it doesn't exist
+    mkdir -p logs
+    
+    # Truncate huge error log if it exists
+    if [ -f "logs/error.log" ]; then
+        > logs/error.log
+        log_info "Truncated logs/error.log"
+    else
+        touch logs/error.log
+    fi
+    
+    # Remove old all.log (fresh start for new deployment)
+    if [ -f "logs/all.log" ]; then
+        rm -f logs/all.log
+        log_info "Removed old logs/all.log"
+    fi
+    touch logs/all.log
+    
+    log_success "Log cleanup completed"
+}
+
+check_redis() {
+    log_step "Checking Redis status..."
+    
+    if command -v redis-cli &> /dev/null; then
+        if redis-cli ping &> /dev/null; then
+            log_success "Redis is running"
+            
+            # Check memory usage
+            local mem=$(redis-cli INFO memory | grep used_memory_human | cut -d: -f2 | tr -d '\r')
+            log_info "Redis Memory usage:$mem"
+            
+            # Check key count (indication of job queue size)
+            local keys=$(redis-cli DBSIZE | tr -d '\r')
+            log_info "Total Redis keys: $keys"
+        else
+            log_warning "Redis PING failed - is Redis running?"
+        fi
+    else
+        log_warning "redis-cli not found - skipping Redis check"
+    fi
+}
+
 deploy_with_pm2() {
     log_step "Deploying with PM2..."
     
@@ -496,6 +562,12 @@ main() {
     pull_latest_code
     install_dependencies
     build_project
+    
+    # Maintenance and Checks
+    setup_log_rotation
+    cleanup_logs
+    check_redis
+    
     deploy_with_pm2
     
     # Health check with rollback on failure
