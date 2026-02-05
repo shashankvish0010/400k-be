@@ -96,7 +96,7 @@ module.exports = {
       // Auto-restart configuration
       autorestart: true,
       watch: false,
-      max_memory_restart: '1.5G',
+      max_memory_restart: '1536M',
       min_uptime: '30s',
       max_restarts: 15,
       restart_delay: 5000,
