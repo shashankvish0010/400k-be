@@ -1,15 +1,40 @@
 import { FEATURE_FLAGS } from '../config/featureFlags';
 import { isCircuitOpen, recordSuccess, recordFailure } from '../utils/circuitBreaker';
 import logger from '../utils/logger';
+import { createMinimaxAdapter } from '../clients/adapters/minimaxAdapter';
+import { createGPTAdapter } from '../clients/adapters/gptAdapter';
+import { ChatMessage } from './aiService';
 
-// Lazy import to avoid circular dependencies
-let aiService: any = null;
-async function getAIService() {
-  if (!aiService) {
-    aiService = (await import('./aiService')).default;
-  }
-  return aiService;
+// ---------------------------------------------------------------------------
+// Provider routing
+//   • MiniMax  → heavy-token tasks (full-document contextualization)
+//   • OpenAI   → lightweight / fallback calls
+// Override model names via env vars:
+//   MINIMAX_CONTEXTUALIZATION_MODEL  (default: abab6.5s-chat)
+//   OPENAI_CONTEXTUALIZATION_MODEL   (default: gpt-4o-mini)
+// ---------------------------------------------------------------------------
+
+let _minimaxAdapter: ReturnType<typeof createMinimaxAdapter> | null = null;
+let _gptAdapter: ReturnType<typeof createGPTAdapter> | null = null;
+
+function getMinimaxAdapter() {
+  if (!_minimaxAdapter) _minimaxAdapter = createMinimaxAdapter();
+  return _minimaxAdapter;
 }
+
+function getGPTAdapter() {
+  if (!_gptAdapter) _gptAdapter = createGPTAdapter();
+  return _gptAdapter;
+}
+
+const MINIMAX_MODEL =
+  process.env.MINIMAX_CONTEXTUALIZATION_MODEL ||
+  process.env.MINIMAX_MODEL ||
+  'abab6.5s-chat';
+
+const OPENAI_MODEL =
+  process.env.OPENAI_CONTEXTUALIZATION_MODEL ||
+  'gpt-4o-mini';
 
 /**
  * Chunk with metadata
@@ -64,7 +89,7 @@ export async function contextualizeChunk(
   documentMetadata: DocumentMetadata
 ): Promise<ContextualizedChunk> {
   const featureName = 'chunk_contextualization';
-  
+
   // Check feature flag
   if (!FEATURE_FLAGS.ENABLE_CHUNK_CONTEXTUALIZATION) {
     logger.debug('Chunk contextualization disabled, returning original chunk');
@@ -74,7 +99,7 @@ export async function contextualizeChunk(
       confidence: 1.0
     };
   }
-  
+
   // Check circuit breaker
   if (isCircuitOpen(featureName)) {
     logger.warn('Circuit breaker open for chunk contextualization, returning original chunk');
@@ -84,39 +109,75 @@ export async function contextualizeChunk(
       confidence: 1.0
     };
   }
-  
+
   try {
-    const service = await getAIService();
-    
-    // Build contextualization prompt (based on Anthropic's approach)
+    // Build contextualization prompt (full document is in the prompt → heavy token usage)
     const prompt = buildContextualizationPrompt(chunk, fullDocument, documentMetadata);
-    
-    // Use prompt caching if available (Anthropic models support this)
-    const usePromptCaching = process.env.ENABLE_PROMPT_CACHING === 'true';
-    
-    const response = await service.chat([
-      { role: 'user', content: prompt }
-    ], {
-      model: 'claude-3-5-sonnet', // Use Claude for best contextualization
-      temperature: 0.1, // Low temperature for consistent contextualization
-      maxTokens: Math.min(2000, chunk.text.length * 2), // Allow expansion but limit
-      ...(usePromptCaching ? { cache_control: { type: 'ephemeral' } } : {})
-    });
-    
-    const contextualizedText = response.text.trim();
-    
+    const maxTokens = Math.min(2000, chunk.text.length * 2);
+    const messages: ChatMessage[] = [{ role: 'user', content: prompt }];
+
+    let contextualizedText: string;
+
+    try {
+      // ── Heavy call → MiniMax ──────────────────────────────────────────────
+      // The full document is embedded in the prompt, making this token-intensive.
+      // MiniMax handles large context more cost-effectively than OpenAI here.
+      logger.debug('🟣 Using MiniMax for chunk contextualization (heavy token usage)', {
+        chunkId: chunk.chunk_id,
+        model: MINIMAX_MODEL,
+        estimatedInputTokens: Math.ceil(prompt.length / 4)
+      });
+
+      const minimaxResponse = await getMinimaxAdapter().chat(messages, {
+        model: MINIMAX_MODEL,
+        temperature: 0.1,
+        maxTokens
+      });
+
+      contextualizedText = minimaxResponse.text.trim();
+
+      logger.debug('✅ MiniMax contextualization response received', {
+        chunkId: chunk.chunk_id,
+        inputLength: prompt.length,
+        outputLength: contextualizedText.length,
+        usage: minimaxResponse.usage
+      });
+    } catch (minimaxError) {
+      // ── Lightweight fallback → OpenAI gpt-4o-mini ────────────────────────
+      logger.warn('⚠️ MiniMax contextualization failed, falling back to OpenAI:', {
+        chunkId: chunk.chunk_id,
+        model: OPENAI_MODEL,
+        error: minimaxError instanceof Error ? minimaxError.message : String(minimaxError)
+      });
+
+      const openaiResponse = await getGPTAdapter().chat(messages, {
+        model: OPENAI_MODEL,
+        temperature: 0.1,
+        maxTokens
+      });
+
+      contextualizedText = openaiResponse.text.trim();
+
+      logger.debug('✅ OpenAI fallback contextualization response received', {
+        chunkId: chunk.chunk_id,
+        model: OPENAI_MODEL,
+        outputLength: contextualizedText.length,
+        usage: openaiResponse.usage
+      });
+    }
+
     // Validate contextualization quality
     const confidence = validateContextualization(chunk.text, contextualizedText);
-    
+
     recordSuccess(featureName);
-    
+
     logger.debug('✅ Chunk contextualized:', {
       chunkId: chunk.chunk_id,
       originalLength: chunk.text.length,
       contextualizedLength: contextualizedText.length,
       confidence
     });
-    
+
     return {
       originalText: chunk.text,
       contextualizedText,
@@ -129,8 +190,8 @@ export async function contextualizeChunk(
     };
   } catch (error) {
     recordFailure(featureName);
-    logger.warn('⚠️ Chunk contextualization failed, using original:', error);
-    
+    logger.warn('⚠️ Chunk contextualization failed entirely, using original chunk:', error);
+
     // Fallback to original chunk
     return {
       originalText: chunk.text,
@@ -154,7 +215,7 @@ function buildContextualizationPrompt(
   const parties = documentMetadata.parties?.length ? `Parties: ${documentMetadata.parties.join(', ')}` : '';
   const topics = documentMetadata.topics?.length ? `Topics: ${documentMetadata.topics.join(', ')}` : '';
   const date = documentMetadata.date ? `Date: ${documentMetadata.date}` : '';
-  
+
   return `You are contextualizing a document chunk for improved retrieval. Your task is to enhance the chunk text with relevant context from the full document while preserving the original information.
 
 ## Document Context:
@@ -193,21 +254,21 @@ function validateContextualization(
   // Basic validation: check if contextualized text contains original text
   const originalLower = originalText.toLowerCase();
   const contextualizedLower = contextualizedText.toLowerCase();
-  
+
   // Check if original content is preserved
-  const wordsPreserved = originalLower.split(/\s+/).filter(word => 
+  const wordsPreserved = originalLower.split(/\s+/).filter(word =>
     contextualizedLower.includes(word)
   ).length;
-  
+
   const preservationRatio = wordsPreserved / originalLower.split(/\s+/).length;
-  
+
   // Check if contextualized text is not too long (max 3x original)
   const lengthRatio = contextualizedText.length / originalText.length;
   const lengthPenalty = lengthRatio > 3 ? 0.5 : 1.0;
-  
+
   // Confidence score
   const confidence = Math.min(1.0, preservationRatio * lengthPenalty);
-  
+
   return confidence;
 }
 
@@ -223,18 +284,18 @@ export async function contextualizeChunksBatch(
     chunkCount: chunks.length,
     docId: documentMetadata.doc_id
   });
-  
+
   // Process in smaller batches to avoid overwhelming the LLM
   const batchSize = parseInt(process.env.CONTEXTUALIZATION_BATCH_SIZE || '10', 10);
   const results: ContextualizedChunk[] = [];
-  
+
   for (let i = 0; i < chunks.length; i += batchSize) {
     const batch = chunks.slice(i, i + batchSize);
-    
+
     const batchResults = await Promise.allSettled(
       batch.map(chunk => contextualizeChunk(chunk, fullDocument, documentMetadata))
     );
-    
+
     for (const result of batchResults) {
       if (result.status === 'fulfilled') {
         results.push(result.value);
@@ -249,11 +310,11 @@ export async function contextualizeChunksBatch(
       }
     }
   }
-  
+
   logger.info('✅ Batch contextualization complete:', {
     processed: results.length,
     averageConfidence: results.reduce((sum, r) => sum + r.confidence, 0) / results.length
   });
-  
+
   return results;
 }

@@ -121,7 +121,7 @@ Guidelines:
 - Direct question should be self-contained and clear
 - Sub-questions should explore different angles (synonyms, related concepts, specific aspects)
 - Question types: "direct-fact", "synonym-variation", "aspect-specific", "super-simple", etc.
-- Generate ONLY 2 sub-questions (to avoid OpenSearch nested clause limit)
+- Generate up to 5 sub-questions for comprehensive exploration
 
 Return ONLY valid JSON, no other text.`;
 
@@ -149,8 +149,8 @@ Return ONLY valid JSON, no other text.`;
     const jsonMatch = response.text.match(/\{[\s\S]*\}/);
     if (jsonMatch) {
       const parsed = JSON.parse(jsonMatch[0]);
-      // ✅ FIX: Limit to max 2 sub-questions to avoid OpenSearch "too_many_nested_clauses" error
-      const limitedSubQuestions = (parsed.subQuestions || []).slice(0, 2);
+      // OpenSearch clause limit upgraded to 4096, allow up to 5 sub-questions
+      const limitedSubQuestions = (parsed.subQuestions || []).slice(0, 5);
 
       logger.info('✅ Combined ACE extraction complete:', {
         directQuestion: parsed.directQuestion,
@@ -159,8 +159,8 @@ Return ONLY valid JSON, no other text.`;
         confidence: parsed.confidence
       });
 
-      if (parsed.subQuestions?.length > 2) {
-        logger.warn(`⚠️ Truncated ${parsed.subQuestions.length} sub-questions to 2 to avoid OpenSearch nested clause limit`);
+      if (parsed.subQuestions?.length > 5) {
+        logger.warn(`⚠️ Truncated ${parsed.subQuestions.length} sub-questions to 5`);
       }
 
       recordSuccess(featureName);
@@ -169,7 +169,7 @@ Return ONLY valid JSON, no other text.`;
         directQuestion: parsed.directQuestion || query,
         removedReferences: parsed.removedReferences || [],
         subQuestions: limitedSubQuestions,
-        questionTypes: parsed.questionTypes?.slice(0, 2) || [],
+        questionTypes: parsed.questionTypes?.slice(0, 5) || [],
         reasoning: parsed.reasoning || 'Combined extraction',
         confidence: parsed.confidence || 0.8
       };
@@ -216,23 +216,23 @@ export async function generateSubQuestions(query: string, directQuestion: string
     if (jsonMatch) {
       const parsed = JSON.parse(jsonMatch[0]);
 
-      // ✅ FIX: Limit to max 2 sub-questions to avoid OpenSearch "too_many_nested_clauses" error
-      const limitedSubQuestions = (parsed.subQuestions || []).slice(0, 2);
+      // OpenSearch clause limit upgraded to 4096, allow up to 5 sub-questions
+      const limitedSubQuestions = (parsed.subQuestions || []).slice(0, 5);
 
       logger.info('✅ Sub-questions generated:', {
         count: limitedSubQuestions.length,
         originalCount: parsed.subQuestions?.length || 0,
-        questionTypes: parsed.questionTypes?.slice(0, 2),
+        questionTypes: parsed.questionTypes?.slice(0, 5),
         reasoning: parsed.reasoning
       });
 
-      if (parsed.subQuestions?.length > 2) {
-        logger.warn(`⚠️ Truncated ${parsed.subQuestions.length} sub-questions to 2 to avoid OpenSearch nested clause limit`);
+      if (parsed.subQuestions?.length > 5) {
+        logger.warn(`⚠️ Truncated ${parsed.subQuestions.length} sub-questions to 5`);
       }
 
       return {
         subQuestions: limitedSubQuestions,
-        questionTypes: parsed.questionTypes?.slice(0, 2) || [],
+        questionTypes: parsed.questionTypes?.slice(0, 5) || [],
         reasoning: parsed.reasoning || 'Generated sub-questions for robust retrieval'
       };
     }

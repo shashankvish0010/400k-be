@@ -1,20 +1,23 @@
 /**
  * Semantic Reranking Service
- * 
- * Reranks search results based on semantic relevance to the query
- * Uses LLM-based reranking for better accuracy
+ *
+ * Reranks search results based on semantic relevance to the query.
+ * Implements ACE pin-protection and intent-aware Jina query enrichment
+ * to prevent entity-specific chunks from being silently dropped.
  */
 
 import { RerankingOptions } from '../types/retrievalStrategies';
 import { SearchResult } from './searchService';
-import { extractExactMatches } from '../utils/exactMatchDetection';
-import { callWithRetry } from '../utils/llmClient';
 import { trackError } from './monitoringService';
-import { ChatResponse } from './aiService';
-import { isExhaustiveQuery } from '../utils/querySpecUtils';
-import { RERANKING_LIMITS } from '../config/retrievalConfig';
 import { QuerySpec } from '../types/queryTransformation';
+import { jinaAdapter } from '../clients/adapters/jinaAdapter';
+import { isExhaustiveQuery, isEntityLookupIntent } from '../utils/querySpecUtils';
+import { extractExactMatches } from '../utils/exactMatchDetection';
+import { RERANKING_LIMITS, ACE_PIN_BUDGET } from '../config/retrievalConfig';
 import logger from '../utils/logger';
+
+/** Source tag written by the retrieval layer onto ACE-strategy chunks */
+const ACE_SOURCE_TAG = 'ace' as const;
 
 // Lazy import to avoid circular dependencies
 let aiService: any = null;
@@ -56,27 +59,25 @@ export async function rerankResults(
   });
 
   try {
-    // Extract exact matches from query
+    const querySpec = typeof topKOrOptions === 'object' ? topKOrOptions.querySpec : undefined;
+
+    // ── Step A: Exact-string match preservation ───────────────────────────────
     const exactMatches = extractExactMatches(query);
-    
-    // Separate chunks with exact matches from those without
     const chunksWithExactMatches: SearchResult[] = [];
     const chunksWithoutExactMatches: SearchResult[] = [];
-    
+
     if (exactMatches.length > 0) {
       results.forEach(chunk => {
         const chunkText = (chunk.text || '').toUpperCase();
-        const hasExactMatch = exactMatches.some(match => 
+        const hasExactMatch = exactMatches.some(match =>
           chunkText.includes(match.toUpperCase())
         );
-        
         if (hasExactMatch) {
           chunksWithExactMatches.push(chunk);
         } else {
           chunksWithoutExactMatches.push(chunk);
         }
       });
-      
       logger.info('🎯 Exact match preservation:', {
         exactMatches,
         chunksWithExactMatches: chunksWithExactMatches.length,
@@ -85,81 +86,148 @@ export async function rerankResults(
     } else {
       chunksWithoutExactMatches.push(...results);
     }
-    
-    // Take top candidates for reranking (to save tokens)
-    // Prioritize chunks without exact matches for reranking (exact matches stay at top)
-    // For exhaustive queries, rerank more chunks (500 vs 50)
-    const querySpec = typeof topKOrOptions === 'object' ? topKOrOptions.querySpec : undefined;
+
+    // ── Step B: ACE pin-protection ────────────────────────────────────────────
+    // ACE chunks are retrieved via strict entity filters (match_phrase: party name).
+    // A generic Jina query may rank them below unrelated docs, causing entity-specific
+    // context to be discarded. We pin the top ACE_PIN_BUDGET ACE chunks so they always
+    // survive into the final result set, independent of their absolute Jina score.
+    const aceChunks: SearchResult[] = [];
+    const nonAceChunks: SearchResult[] = [];
+
+    chunksWithoutExactMatches.forEach(chunk => {
+      if (chunk.metadata?.['_retrievalSource'] === ACE_SOURCE_TAG) {
+        aceChunks.push(chunk);
+      } else {
+        nonAceChunks.push(chunk);
+      }
+    });
+
+    const pinnedAceChunks = aceChunks.slice(0, ACE_PIN_BUDGET);
+    const unpinnedAceChunks = aceChunks.slice(ACE_PIN_BUDGET);
+
+    if (pinnedAceChunks.length > 0) {
+      logger.info('🏷️ ACE pin-protection applied:', {
+        totalAceChunks: aceChunks.length,
+        pinnedCount: pinnedAceChunks.length,
+        unpinnedCount: unpinnedAceChunks.length,
+        pisBudget: ACE_PIN_BUDGET,
+        isEntityIntent: isEntityLookupIntent(querySpec)
+      });
+    }
+
+    // Jina reranks the non-pinned population (all non-ACE + overflow ACE chunks)
+    const rerankCandidates = [...nonAceChunks, ...unpinnedAceChunks];
+
+    // ── Step C: Jina reranking of non-pinned candidates ──────────────────────
     const requiresExhaustive = isExhaustiveQuery(querySpec);
-    const rerankLimit = requiresExhaustive 
-      ? RERANKING_LIMITS.EXHAUSTIVE 
+    const rerankLimit = requiresExhaustive
+      ? RERANKING_LIMITS.EXHAUSTIVE
       : RERANKING_LIMITS.NORMAL;
-    
-    const candidatesToRerank = chunksWithoutExactMatches.slice(0, Math.min(rerankLimit, chunksWithoutExactMatches.length));
-    
+
+    const candidatesToRerank = rerankCandidates.slice(0, Math.min(rerankLimit, rerankCandidates.length));
+
     logger.info('📊 Reranking configuration:', {
       requiresExhaustive,
       rerankLimit,
       candidatesToRerank: candidatesToRerank.length,
-      totalChunksWithoutExactMatches: chunksWithoutExactMatches.length
+      totalChunksWithoutExactMatches: chunksWithoutExactMatches.length,
+      acePinned: pinnedAceChunks.length,
+      nonAceCandidates: nonAceChunks.length
     });
-    
-    // Batch rerank only non-exact-match chunks
-    const reranked = candidatesToRerank.length > 0 
+
+    const reranked = candidatesToRerank.length > 0
       ? await batchRerank(query, candidatesToRerank, querySpec)
       : [];
-    
-    // Combine: exact matches first, then reranked, then remaining
-    const remaining = chunksWithoutExactMatches.slice(candidatesToRerank.length);
+
+    // ── Step D: Compose final ordered result ─────────────────────────────────
+    // Order: [exact matches] → [pinned ACE top-N] → [Jina-reranked non-ACE] → [remaining]
+    const remaining = rerankCandidates.slice(candidatesToRerank.length);
     const combined = [
-      ...chunksWithExactMatches, // Exact matches at the top
-      ...reranked,                // Reranked non-exact matches
-      ...remaining                 // Remaining chunks
+      ...chunksWithExactMatches,  // 1. Exact string matches — always at top
+      ...pinnedAceChunks,          // 2. ACE pin-protected entity chunks
+      ...reranked,                  // 3. Jina-scored non-ACE chunks
+      ...remaining                  // 4. Overflow (if any, past rerankLimit)
     ];
-    
+
     // Apply dynamic filtering if enabled
     let finalResults: SearchResult[];
+
+    // ── Step E: Build the scored pool for threshold filtering ────────────────
+    // Jina scores are 0-1; OpenSearch scores can be >100. We only filter the Jina-scored
+    // population so that un-scored 'remaining' chunks cannot flood the results.
+    // Pinned ACE chunks bypass the score filter — they are already entity-guaranteed.
+    const isJinaScored = reranked.length > 0 && reranked.some(r => r.score !== undefined && r.score <= 1.0);
+
+    const scoredCombined = [
+      ...chunksWithExactMatches, // Always included — exact string matches
+      ...pinnedAceChunks,         // Always included — ACE pin-protected
+      ...reranked                  // Jina-scored pool — subject to minScore filter
+    ];
+
+    // Include overflow only when not filtering (or when Jina didn't fire)
+    if (!isJinaScored || !returnAll || minScore === undefined) {
+      scoredCombined.push(...remaining);
+    }
+
     if (returnAll && minScore !== undefined) {
-      // Filter by minimum score threshold
-      finalResults = combined.filter(chunk => (chunk.score || 0) >= minScore);
-      
-      // Apply max limit if specified
+      // Pinned ACE chunks bypass the score filter — they earned their spot via entity filters,
+      // not Jina scoring, so applying minScore to them is semantically incorrect.
+      const pinned = scoredCombined.filter(
+        c => c.metadata?.['_retrievalSource'] === ACE_SOURCE_TAG
+          && chunksWithExactMatches.indexOf(c) === -1  // not already in exact matches
+      );
+      const scorable = scoredCombined.filter(
+        c => c.metadata?.['_retrievalSource'] !== ACE_SOURCE_TAG
+          || chunksWithExactMatches.indexOf(c) !== -1
+      );
+
+      const scoreFiltered = scorable.filter(chunk => (chunk.score || 0) >= minScore);
+
+      // Merge: pinned ACE first (already ordered by OpenSearch relevance), then score-filtered
+      const merged = deduplicateByChunkId([...chunksWithExactMatches, ...pinned, ...scoreFiltered]);
+      finalResults = merged;
+
+      // Apply the intent-aware max limit (hard floor already enforced by retrievalService)
       if (maxLimit !== undefined && finalResults.length > maxLimit) {
         finalResults = finalResults.slice(0, maxLimit);
-        logger.info('📊 Max limit applied:', { 
-          beforeLimit: combined.filter(c => (c.score || 0) >= minScore).length,
-          afterLimit: finalResults.length 
+        logger.info('📊 Max limit applied:', {
+          beforeLimit: merged.length,
+          afterLimit: finalResults.length,
+          acePinned: pinned.length,
+          scoreFiltered: scoreFiltered.length
         });
       }
-      
+
       logger.info('🎯 Dynamic filtering applied:', {
-        totalReranked: combined.length,
-        qualifiedByScore: combined.filter(c => (c.score || 0) >= minScore).length,
+        totalConsidered: scoredCombined.length,
+        qualifiedByScore: scoredCombined.filter(c => (c.score || 0) >= minScore).length,
         finalCount: finalResults.length,
         minScore,
-        avgScore: finalResults.length > 0 
-          ? finalResults.reduce((sum, c) => sum + (c.score || 0), 0) / finalResults.length 
+        avgScore: finalResults.length > 0
+          ? finalResults.reduce((sum, c) => sum + (c.score || 0), 0) / finalResults.length
           : 0
       });
     } else if (returnAll) {
-      // Return all reranked chunks without filtering
-      finalResults = combined;
+      // Return all without filtering
+      finalResults = scoredCombined;
     } else {
       // Traditional topK approach
       finalResults = combined.slice(0, topK);
     }
-    
+
     logger.info('✅ Reranking complete:', {
       exactMatchesPreserved: chunksWithExactMatches.length,
+      acePinned: pinnedAceChunks.length,
       reranked: reranked.length,
       finalResults: finalResults.length,
       method: returnAll ? (minScore !== undefined ? 'dynamic-filter' : 'all') : 'topK'
     });
-    
+
     return finalResults;
   } catch (error) {
     logger.error('❌ Reranking failed:', error);
-    
+
     // Track error metrics
     const errorMessage = error instanceof Error ? error.message : String(error);
     trackError({
@@ -172,7 +240,7 @@ export async function rerankResults(
         resultsCount: results.length
       }
     });
-    
+
     // Return original results on error
     const fallbackTopK = typeof topKOrOptions === 'object' ? (topKOrOptions.topK ?? 20) : topKOrOptions;
     return results.slice(0, fallbackTopK);
@@ -181,62 +249,55 @@ export async function rerankResults(
 
 /**
  * Calculate relevance score for a single chunk
+ * @deprecated - Replaced by Jina Reranker API in batchRerank
  */
 async function calculateRelevanceScore(
   query: string,
   chunk: SearchResult
 ): Promise<number> {
-  try {
-    const service = await getAIService();
-    
-    const chunkText = chunk.text || '';
-    const truncatedText = chunkText.substring(0, 1000); // Limit text length
-    
-    const prompt = `Rate how relevant the following document chunk is to the query on a scale of 0.0 to 1.0.
-
-Query: "${query}"
-
-Document chunk:
-${truncatedText}${chunkText.length > 1000 ? '...' : ''}
-
-Respond with only a number between 0.0 and 1.0 (e.g., 0.85).`;
-
-    const maxRetries = parseInt(process.env.LLM_MAX_RETRIES || '3', 10);
-    const initialDelay = parseInt(process.env.LLM_RETRY_INITIAL_DELAY || '1000', 10);
-    
-    const response = await callWithRetry<ChatResponse>(
-      () => service.chat([
-        { role: 'user', content: prompt }
-      ], {
-        maxTokens: 10,
-        temperature: 0.1
-      }),
-      'relevance scoring',
-      {
-        maxRetries,
-        initialDelay,
-        maxDelay: 10000,
-        backoffFactor: 2
-      }
-    );
-
-    // Parse score
-    const scoreMatch = response.text.match(/0?\.\d+|1\.0|\d+/);
-    if (scoreMatch) {
-      const score = parseFloat(scoreMatch[0]);
-      return Math.max(0, Math.min(1, score));
-    }
-  } catch (error) {
-    logger.warn('Failed to calculate relevance score:', error);
-  }
-
-  // Fallback: use original score
+  // Retaining the signature but throwing since we now use Jina
+  logger.warn('calculateRelevanceScore is deprecated and should not be used. Using Jina API instead.');
   return chunk.score || 0;
 }
 
 /**
- * Batch rerank multiple chunks
+ * Deduplicates chunks by chunk_id, preserving first occurrence (highest priority).
  */
+function deduplicateByChunkId(chunks: SearchResult[]): SearchResult[] {
+  const seen = new Set<string>();
+  return chunks.filter(c => {
+    const key = c.chunk_id || c._id || '';
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/**
+ * Build an enriched Jina query string for entity-lookup intents.
+ *
+ * For SPECIFIC_CASE_LOOKUP / MATTER_SUMMARY / COUNTRY_CASES, appending the extracted
+ * party names gives the cross-encoder a stronger signal that chunks mentioning those
+ * parties are directly relevant — without altering the semantic intent of the query.
+ */
+function buildJinaQuery(query: string, querySpec: QuerySpec | undefined): string {
+  if (!isEntityLookupIntent(querySpec)) {
+    return query;
+  }
+  const parties = querySpec?.parties?.filter(Boolean) ?? [];
+  if (parties.length === 0) {
+    return query;
+  }
+  const enriched = `${query} — concerning ${parties.join(', ')}`;
+  logger.debug('🔍 Jina query enriched for entity intent:', {
+    intent: querySpec?.intent,
+    original: query,
+    enriched,
+    parties
+  });
+  return enriched;
+}
+
 async function batchRerank(
   query: string,
   chunks: SearchResult[],
@@ -246,76 +307,86 @@ async function batchRerank(
     return [];
   }
 
-  // For efficiency, use a single LLM call to rerank all chunks
+  // For entity-lookup intents, enrich the Jina query with extracted party names so the
+  // cross-encoder gives stronger signal to chunks mentioning those specific entities.
+  const jinaQuery = buildJinaQuery(query, querySpec);
+
   try {
-    const service = await getAIService();
-    
-    const chunksText = chunks.map((chunk, index) => {
-      const text = (chunk.text || '').substring(0, 500);
-      return `[${index + 1}] ${text}${chunk.text && chunk.text.length > 500 ? '...' : ''}`;
-    }).join('\n\n');
-
-    const prompt = `Rank the following document chunks by relevance to the query. Return a JSON array of chunk indices (1-based) in order of relevance (most relevant first).
-
-Query: "${query}"
-
-Document chunks:
-${chunksText}
-
-Respond with only a JSON array of numbers: [1, 3, 2, ...]`;
-
-    const response = await service.chat([
-      { role: 'user', content: prompt }
-    ], {
-      maxTokens: 200,
-      temperature: 0.1
+    // Extract document strings for Jina, ensuring no empty strings match the cross-encoder's expectations.
+    // Jina v3 (and some Pydantic-based APIs) can throw 500 errors if an input is an empty string.
+    const documents = chunks.map(chunk => {
+      const text = (chunk.text || '').trim();
+      return text.length > 0 ? text : ' '; // Space fallback for empty chunks
     });
 
-    // Parse ranking
-    const jsonMatch = response.text.match(/\[[\s\S]*\]/);
-    if (jsonMatch) {
-      const ranking = JSON.parse(jsonMatch[0]);
-      if (Array.isArray(ranking)) {
-        // Reorder chunks based on ranking
-        const reranked: SearchResult[] = [];
-        const used = new Set<number>();
-        
-        for (const rank of ranking) {
-          const index = rank - 1; // Convert to 0-based
-          if (index >= 0 && index < chunks.length && !used.has(index)) {
-            reranked.push(chunks[index]);
-            used.add(index);
+    // Call the Jina API in batches of 500 (optimized for new 50M TPM paid tier)
+    // This allows processing most 'NORMAL' (400) and 'EXHAUSTIVE' (500) queries in a single call.
+    const BATCH_SIZE = 500;
+    const scoredChunks: { chunk: SearchResult; score: number }[] = [];
+
+    const emptyCount = documents.filter(d => d === ' ').length;
+    logger.info(`🚀 Starting Jina Rerank for ${documents.length} chunks in batches of ${BATCH_SIZE} (Paid Tier Mode)...`, {
+      jinaQueryEnriched: jinaQuery !== query,
+      intent: querySpec?.intent,
+      emptyChunksSanitized: emptyCount
+    });
+
+    for (let i = 0; i < documents.length; i += BATCH_SIZE) {
+      // Rate limiting wait removed as user has upgraded to 50,000,000 TPM tier.
+      // We can now process hundreds of chunks nearly instantaneously.
+
+      const batchDocs = documents.slice(i, i + BATCH_SIZE);
+      const batchChunks = chunks.slice(i, i + BATCH_SIZE);
+
+      const jinaResponse = await jinaAdapter.rerank(jinaQuery, batchDocs);
+      const results = jinaResponse.results;
+
+      // Safety check just in case Jina returns fewer results than we sent
+      if (results.length !== batchDocs.length) {
+        logger.warn(`⚠️ Jina returned ${results.length} results for batch of ${batchDocs.length} chunks.`);
+      }
+
+      for (const result of results) {
+        const originalChunk = batchChunks[result.index];
+        if (originalChunk) {
+          scoredChunks.push({
+            chunk: originalChunk,
+            score: result.relevance_score
+          });
+        }
+      }
+
+      // Add back any chunks that might have been dropped in this batch
+      if (results.length < batchChunks.length) {
+        const scoredIndices = new Set(results.map(r => r.index));
+        for (let j = 0; j < batchChunks.length; j++) {
+          if (!scoredIndices.has(j)) {
+            scoredChunks.push({
+              chunk: batchChunks[j],
+              score: batchChunks[j].score || 0
+            });
           }
         }
-        
-        // Add any chunks not in ranking
-        for (let i = 0; i < chunks.length; i++) {
-          if (!used.has(i)) {
-            reranked.push(chunks[i]);
-          }
-        }
-        
-        return reranked;
       }
     }
+
+    // Ensure it's sorted by score descending (it should be already from Jina, but just in case)
+    scoredChunks.sort((a, b) => b.score - a.score);
+
+    return scoredChunks.map(item => ({
+      ...item.chunk,
+      score: item.score
+    }));
+
   } catch (error) {
-    logger.warn('Batch reranking failed, falling back to individual scoring:', error);
+    logger.error('❌ Jina batch reranking failed, falling back to original scores:', error);
+    // Fallback: return chunks with their original scores sorted
+    const fallbackChunks = chunks.map(chunk => ({
+      chunk,
+      score: chunk.score || 0
+    }));
+    fallbackChunks.sort((a, b) => b.score - a.score);
+    return fallbackChunks.map(item => item.chunk);
   }
-
-  // Fallback: calculate scores individually (slower but more reliable)
-  const scoredChunks = await Promise.all(
-    chunks.map(async (chunk) => {
-      const score = await calculateRelevanceScore(query, chunk);
-      return { chunk, score };
-    })
-  );
-
-  // Sort by score (descending)
-  scoredChunks.sort((a, b) => b.score - a.score);
-  
-  return scoredChunks.map(item => ({
-    ...item.chunk,
-    score: item.score // Update score with reranked score
-  }));
 }
 

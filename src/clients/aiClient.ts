@@ -10,6 +10,7 @@ import { AIProviderAdapter } from '../services/aiService';
 import { createGPTAdapter } from './adapters/gptAdapter';
 import { createGeminiAdapter } from './adapters/geminiAdapter';
 import { createClaudeAdapter } from './adapters/claudeAdapter';
+import { createMinimaxAdapter } from './adapters/minimaxAdapter';
 import logger from '../utils/logger';
 import { resetKeyPool } from '../utils/geminiKeyPool';
 
@@ -17,6 +18,7 @@ import { resetKeyPool } from '../utils/geminiKeyPool';
 let gptClientInstance: AIProviderAdapter | null = null;
 let geminiClientInstance: AIProviderAdapter | null = null;
 let claudeClientInstance: AIProviderAdapter | null = null;
+let minimaxClientInstance: AIProviderAdapter | null = null;
 
 /**
  * Get the AI client type from environment variable
@@ -24,13 +26,15 @@ let claudeClientInstance: AIProviderAdapter | null = null;
  */
 function getClientType(): AIClientType {
   const aiType = (process.env.AI_TYPE || 'claude').toLowerCase();
-  
+
   if (aiType === 'claude') {
     return 'claude';
   } else if (aiType === 'gemini') {
     return 'gemini';
   } else if (aiType === 'gpt') {
     return 'gpt';
+  } else if (aiType === 'minimax') {
+    return 'minimax';
   } else {
     logger.warn(`⚠️ Invalid AI_TYPE "${aiType}", defaulting to "claude"`);
     return 'claude';
@@ -48,7 +52,7 @@ function getClientType(): AIClientType {
 export function getAiClient(type?: AIClientType): AIProviderAdapter {
   // If type is provided, use it; otherwise use environment variable
   const clientType = type || getClientType();
-  
+
   try {
     if (clientType === 'claude') {
       // Return singleton Claude client instance
@@ -58,6 +62,13 @@ export function getAiClient(type?: AIClientType): AIProviderAdapter {
         logger.info('✅ Claude client initialized');
       }
       return claudeClientInstance;
+    } else if (clientType === 'minimax') {
+      if (!minimaxClientInstance) {
+        logger.info('🔧 Initializing MiniMax client...');
+        minimaxClientInstance = createMinimaxAdapter();
+        logger.info('✅ MiniMax client initialized');
+      }
+      return minimaxClientInstance;
     } else if (clientType === 'gemini') {
       // Return singleton Gemini client instance
       if (!geminiClientInstance) {
@@ -102,6 +113,7 @@ export function resetClients(): void {
   gptClientInstance = null;
   geminiClientInstance = null;
   claudeClientInstance = null;
+  minimaxClientInstance = null;
   resetKeyPool(); // Also reset Gemini key pool
   logger.info('🔄 AI client instances reset');
 }

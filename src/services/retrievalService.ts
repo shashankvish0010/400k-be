@@ -29,7 +29,7 @@ import {
 } from './ragCacheService';
 import logger from '../utils/logger';
 // ✅ Import utilities and constants
-import { isExhaustiveQuery } from '../utils/querySpecUtils';
+import { isExhaustiveQuery, getRLMChunkLimit } from '../utils/querySpecUtils';
 import {
   SCORE_THRESHOLDS,
   COMPRESSION_THRESHOLDS,
@@ -38,12 +38,24 @@ import {
   SAFETY_LIMITS,
   HYBRID_MODEL_CONFIG
 } from '../config/retrievalConfig';
+import { FEATURE_FLAGS } from '../config/featureFlags';
 import { ensureNonEmptyChunks } from './helpers/safetyChecks';
 import { executeParallelRetrieval } from './parallelRetrievalService';
 import { contextualRetrieve } from './contextualRetrievalService';
 import { deduplicateChunks, buildDocumentSummary } from './contextMergerService';
 import { logCompressionDecision, logFilteringStage, logQuerySpecCharacteristics } from './helpers/loggingHelpers';
 import { classifyQuerySearchMode, logQueryClassification } from '../utils/queryClassification';
+import { rerankResults } from './rerankingService';
+import { isExactMatchQuery, hasExactMatchPattern } from '../utils/exactMatchDetection';
+import { isRelationshipQuery } from '../utils/queryTypeDetection';
+// ✅ New RAG pipeline phase services
+import {
+  applyDocumentFamilyGrouping,
+  flattenFamilies,
+  reconstructDocumentFamilies
+} from './documentFamilyGrouper';
+import { enrichWithParentContext } from './parentChunkRetriever';
+import { prepareRagContext } from './ragContextPreparationService';
 
 /**
  * Clean RAG Context
@@ -58,6 +70,9 @@ export interface CleanRAGContext {
     best_score: number;
   }>;
   context: string; // Formatted context string for LLM
+  // Phase 3/4 support
+  markdownContext?: string;
+  chunkIndexMap?: Map<number, string>;
   metadata: {
     totalChunks: number;
     totalDocuments: number;
@@ -78,6 +93,7 @@ export interface RetrievalOptions {
   searchType?: 'vector' | 'text' | 'hybrid';
   querySpec?: QuerySpec;
   chunksIndex?: string;
+  rerank?: boolean;
 }
 
 /**
@@ -277,6 +293,80 @@ export async function retrieveRAGContext(
     };
     logger.info(`📊 RAG raw hits (pre-merge): ${JSON.stringify(preMergeSummary)}`);
 
+    // Tag chunks from ACE-based strategies with _retrievalSource='ace' BEFORE merge.
+    // The reranking service uses this tag to pin-protect entity-specific chunks so
+    // they cannot be silently dropped by Jina's generic query scoring.
+    // NOTE: ACE retrieval internally uses the 'hybrid' strategy label; the 'hybrid'
+    // strategy key in retrievalResults is the ACE output, not a generic hybrid search.
+    const ACE_STRATEGIES: string[] = ['hybrid'];
+    for (const result of retrievalResults) {
+      if (ACE_STRATEGIES.includes(result.strategy as string)) {
+        result.chunks = result.chunks.map(chunk => ({
+          ...chunk,
+          metadata: {
+            ...(chunk.metadata || {}),
+            _retrievalSource: 'ace'
+          }
+        }));
+      }
+    }
+
+    // ── Party Propagation ─────────────────────────────────────────────────────
+    // The top-level querySpec produced by unified analysis often has hasParties:false
+    // because party names are extracted during ACE sub-question processing — not at
+    // the initial classification call. Without this, the Jina query enrichment in
+    // rerankingService always sees an empty parties list and sends the raw (potentially
+    // misspelled) user query to Jina, causing relevant entity chunks to score low.
+    //
+    // Fix: collect all unique parties that OpenSearch filter clauses resolved to
+    // (stored in each RetrievalResult's querySpec when available), then merge them
+    // back onto the parent querySpec so rerankResults can use them.
+    const aceParties: string[] = [];
+    for (const result of retrievalResults) {
+      // ACE sub-question results carry a querySpec with resolved parties
+      const subParties = (result as any).querySpec?.parties as string[] | undefined;
+      if (Array.isArray(subParties)) {
+        for (const p of subParties) {
+          if (p && !aceParties.includes(p)) aceParties.push(p);
+        }
+      }
+    }
+    // Additionally, extract parties mentioned directly in chunk metadata fields
+    // (e.g. the `parties` field indexed by OpenSearch) for entity-tagged chunks
+    const partiesFromChunks = new Set<string>();
+    for (const result of retrievalResults) {
+      if (result.strategy === 'hybrid') {
+        for (const chunk of result.chunks.slice(0, 50)) {
+          // The OpenSearch `parties` field may be a comma-separated string or array
+          const rawParties = (chunk as any).parties;
+          if (typeof rawParties === 'string' && rawParties.length > 0) {
+            rawParties.split(',').map((p: string) => p.trim()).filter(Boolean).forEach((p: string) => partiesFromChunks.add(p));
+          } else if (Array.isArray(rawParties)) {
+            rawParties.filter(Boolean).forEach((p: string) => partiesFromChunks.add(p));
+          }
+        }
+      }
+    }
+    const allDiscoveredParties = [
+      ...aceParties,
+      ...Array.from(partiesFromChunks)
+    ].filter((v, i, a) => v && a.indexOf(v) === i); // unique, truthy
+
+    if (allDiscoveredParties.length > 0) {
+      // Merge parties into the parent querySpec — deduplicated union with any existing parties
+      const existingParties: string[] = querySpec.parties || [];
+      const mergedParties = [...new Set([...existingParties, ...allDiscoveredParties])];
+      (querySpec as any).parties = mergedParties;
+      (querySpec as any).hasParties = mergedParties.length > 0;
+      logger.info('🔗 Propagated parties from ACE sub-questions to parent querySpec:', {
+        aceDiscovered: aceParties,
+        chunksDiscovered: Array.from(partiesFromChunks).slice(0, 10),
+        mergedParties,
+        intent: querySpec.intent
+      });
+    }
+    // ──────────────────────────────────────────────────────────────────────────
+
     // Log merge input summary for clarity
     logger.info('📊 RAG merge input:', {
       totalChunksBefore: preMergeChunkTotal,
@@ -285,6 +375,31 @@ export async function retrieveRAGContext(
 
     // Step 2: MANDATORY merger (even for single strategy)
     const mergedResult = await applyMandatoryMerger(retrievalResults, { deduplicationKey: '_id' });
+
+    // 🔍 ACCURARY FIX: Propagate exhaustive flag from ACE result back to parent querySpec
+    // If ACE detected a listing/exhaustive intent, we must honor it for the grouper bypass below.
+    const aceResult = mergedResult.mergeMetadata?.strategiesUsed?.includes('ace')
+      ? retrievalResults.find(r => r.strategy === 'hybrid') // ACE uses 'hybrid' as strategy label
+      : null;
+
+    if (aceResult?.metadata?.exhaustiveRetrieval && !isExhaustiveQuery(querySpec)) {
+      logger.info('🔄 Promoting query to EXHAUSTIVE based on ACE discovery:', {
+        originalIntent: querySpec.intent,
+        isExhaustive: true
+      });
+      // Update querySpec to trigger grouper bypass
+      if (querySpec.retrievalCharacteristics) {
+        querySpec.retrievalCharacteristics.requiresExhaustiveRetrieval = true;
+      } else {
+        querySpec.retrievalCharacteristics = {
+          requiresExhaustiveRetrieval: true,
+          needsStructuredOutput: false,
+          deterministicSort: false,
+          disableQueryExpansion: false
+        };
+      }
+    }
+
     const mergedSummary = {
       chunks: mergedResult.chunks.length,
       documents: getDocCount(mergedResult.documents, mergedResult.chunks),
@@ -293,6 +408,119 @@ export async function retrieveRAGContext(
       originalChunkCounts: mergedResult.mergeMetadata?.originalChunkCounts
     };
     logger.info(`📊 RAG merged (post-merge, pre-compression): ${JSON.stringify(mergedSummary)}`);
+
+    // ── Phase 1: Document Family Grouping (NEW) ──────────────────────────────
+    // Group chunks by doc_id (or S3 URL), compute cumulative scores, and reconstruct
+    // whole document context. This eliminates the "lost in the middle" problem.
+    // ACE-tagged document families receive a score bonus.
+    if (FEATURE_FLAGS.ENABLE_DOC_FAMILY_GROUPING) {
+      const isExhaustive = isExhaustiveQuery(querySpec);
+
+      // Perform grouping
+      const groupingResult = applyDocumentFamilyGrouping(mergedResult.chunks, querySpec);
+
+      // If exhaustive, we bypass the Top-N filtering to keep ALL families discovered,
+      // but we still want them grouped and reconstructed for the RLM.
+      // If not exhaustive, we only keep the top-N families.
+      const familiesToKeep = isExhaustive ? groupingResult.allFamilies : groupingResult.topFamilies;
+
+      // ── Phase 6: Document Context Reconstruction (NEW) ─────────────────────
+      // If enabled, we merge chunks within kept families into whole document representatives.
+      // This provides the "Complete Picture" for analysis.
+      if (FEATURE_FLAGS.ENABLE_DOC_RECONSTRUCTION) {
+        mergedResult.chunks = reconstructDocumentFamilies(familiesToKeep);
+        logger.info(`🏗️ Document Reconstruction applied: ${mergedResult.chunks.length} whole documents created from ${isExhaustive ? mergedResult.chunks.length : groupingResult.keptChunkCount} chunks. Exhaustive: ${isExhaustive}`);
+      } else if (!isExhaustive) {
+        // Only flatten if not exhaustive AND not reconstructing (legacy behavior)
+        mergedResult.chunks = flattenFamilies(familiesToKeep);
+      }
+    }
+    // ── End Phase 1 ────────────────────────────────────────────────────────────
+
+
+    // Step 2.5: Semantic Reranking
+    const isExactMatch = isExactMatchQuery(query, querySpec) || hasExactMatchPattern(query);
+    if (mergedResult.chunks.length > 0 && !isExactMatch && options.rerank !== false) {
+      const rerankingStart = Date.now();
+      const isRelationship = isRelationshipQuery(query, querySpec);
+
+      // Jina v3 cross-encoder returns relatively conservative scores. A score like 0.1 or 0.2 can still be very relevant.
+      // We significantly lower the threshold from 0.6 to 0.05 to ensure we don't drop relevant Jina chunks.
+      // Note: We deliberately ignore options.minScore here because that score is tuned for OpenSearch/Embeddings, not Jina.
+      const baseRerankerMinScore = 0.05;
+      const rerankerMinScore = isRelationship
+        ? Math.min(baseRerankerMinScore, 0.01)
+        : baseRerankerMinScore;
+
+      // Compute the intent-aware minimum chunk count (hard floor).
+      // getRLMChunkLimit returns the floor for this query's intent (e.g. 100 for
+      // SPECIFIC_CASE_LOOKUP, 50 for GENERAL_QA). This floor can NEVER be undercut
+      // by options.maxResults, preventing callers from silently starving entity
+      // lookups of context and causing false "not found" responses.
+      const isExhaustive = isExhaustiveQuery(querySpec);
+      const intentFloor = getRLMChunkLimit(querySpec, isExhaustive);
+
+      // If the caller provided maxResults, respect it only when it is ABOVE the
+      // intent floor. Below the floor we always use the floor.
+      const maxDynamicLimit = options.maxResults
+        ? Math.max(intentFloor, Math.min(options.maxResults, isExhaustive ? 500 : intentFloor * 3))
+        : intentFloor;
+
+      let rerankedChunks = await rerankResults(
+        query,
+        mergedResult.chunks,
+        {
+          returnAll: true,
+          minScore: rerankerMinScore,
+          maxLimit: maxDynamicLimit,
+          querySpec
+        }
+      );
+
+      const minChunksThreshold = isRelationship ? 10 : 5;
+      if (rerankedChunks.length < minChunksThreshold && mergedResult.chunks.length > 0) {
+        logger.warn('⚠️ Too few chunks passed reranker threshold, using fallback', {
+          qualifiedChunks: rerankedChunks.length,
+          minRequired: minChunksThreshold,
+          totalRetrieved: mergedResult.chunks.length,
+          isRelationshipQuery: isRelationship
+        });
+
+        const chunksNotIncluded = mergedResult.chunks
+          .filter(c => !rerankedChunks.some(fc => fc.chunk_id === c.chunk_id));
+        const chunksToAdd = chunksNotIncluded.slice(0, Math.max(minChunksThreshold, maxDynamicLimit - rerankedChunks.length));
+        rerankedChunks = [...rerankedChunks, ...chunksToAdd];
+
+        logger.info('🔄 Fallback applied:', {
+          originalQualified: rerankedChunks.length - chunksToAdd.length,
+          fallbackAdded: chunksToAdd.length,
+          finalCount: rerankedChunks.length
+        });
+      }
+
+      logger.info('✅ Reranking complete:', {
+        latency: Date.now() - rerankingStart,
+        results: rerankedChunks.length,
+        isRelationshipQuery: isRelationship
+      });
+
+      mergedResult.chunks = rerankedChunks;
+
+      // ── Phase 2: Small-to-Big Retrieval (NEW, optional) ────────────────────
+      // For each surviving reranked chunk, fetch surrounding sibling chunks from
+      // OpenSearch to provide richer parent context. Controlled by feature flag
+      // (default OFF — opt-in). Uses page_start/page_end for window boundary.
+      if (FEATURE_FLAGS.ENABLE_SMALL_TO_BIG_RETRIEVAL) {
+        try {
+          mergedResult.chunks = await enrichWithParentContext(mergedResult.chunks, { windowSize: 1 });
+        } catch (error) {
+          logger.warn('⚠️ Small-to-Big enrichment failed, continuing with reranked chunks:', error);
+        }
+      }
+      // ── End Phase 2 ──────────────────────────────────────────────────────────
+    } else if (isExactMatch) {
+      logger.info('⏭️ Skipping reranking for exact match query to preserve exact matches');
+    }
 
     // Step 3: Large context compression (if needed)
     // ⚠️ SKIP compression for exhaustive retrieval to ensure 100% context is preserved
@@ -401,11 +629,29 @@ export async function retrieveRAGContext(
       compressionTiers = ['compression-skipped-small-context'];
     }
 
-    // Step 4: Build clean RAG context
-    const cleanContext = buildCleanRAGContext(finalChunks, mergedResult.documents, {
-      compressionApplied: compressionDecision.shouldCompress,
-      compressionTiers
-    });
+    // ✅ Step 4: Build clean RAG context based on new pipeline (Phase 3/4)
+    // We use prepareRagContext to get both standard text snippets AND the structured
+    // Markdown context used by CRAG (Phase 4) and the Root model (Phase 5).
+    const preparedContext = await prepareRagContext(
+      finalChunks,
+      querySpec.query_text || query,
+      querySpec
+    );
+
+    const cleanContext: CleanRAGContext = {
+      chunks: finalChunks,
+      documents: mergedResult.documents,
+      context: preparedContext.textSnippets.map(s => s.text).join('\n\n---\n\n'),
+      markdownContext: preparedContext.markdownContext,
+      chunkIndexMap: preparedContext.chunkIndexMap,
+      metadata: {
+        totalChunks: finalChunks.length,
+        totalDocuments: mergedResult.documents.length,
+        estimatedTokens: preparedContext.totalTokens || 0,
+        compressionApplied: compressionDecision.shouldCompress,
+        compressionTiers
+      }
+    };
     logger.info('📊 RAG final (post-compression):', {
       chunks: cleanContext.chunks.length,
       documents: getDocCount(cleanContext.documents, cleanContext.chunks),

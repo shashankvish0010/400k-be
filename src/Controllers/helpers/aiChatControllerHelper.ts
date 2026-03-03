@@ -724,6 +724,14 @@ function determineDocumentFilter(
 
 /**
  * Calculate search limits from options
+ *
+ * displayLimit drives the OpenSearch maxResults passed to retrieveRAGContext.
+ * It must be high enough that each retrieval strategy (primary + ACE) returns
+ * enough chunks to fill the full Jina pipeline (RERANKING_LIMITS.NORMAL = 400).
+ *
+ * Default raised from 20 → 400 to match RERANKING_LIMITS.NORMAL exactly.
+ * This ensures the pipeline is never starved at the retrieval stage:
+ *   OpenSearch (400) → Jina (400) → RLM (400) — zero gap at every hand-off.
  */
 function calculateSearchLimits(searchOptions: any): { llmLimit: number; displayLimit: number } {
   const resolvedLlmLimit = typeof searchOptions.llmLimit === 'number' && Number.isFinite(searchOptions.llmLimit) && searchOptions.llmLimit > 0
@@ -733,7 +741,7 @@ function calculateSearchLimits(searchOptions: any): { llmLimit: number; displayL
     ? Math.floor(searchOptions.displayLimit)
     : Math.max((typeof searchOptions.maxResults === 'number' && Number.isFinite(searchOptions.maxResults) && searchOptions.maxResults > 0
       ? Math.floor(searchOptions.maxResults)
-      : 20), 5);
+      : 400), 5); // Default raised from 20 → 400: matches RERANKING_LIMITS.NORMAL and MAX_RLM_CONTEXT_CHUNKS
   const llmLimit = Math.max(1, resolvedLlmLimit);
   const displayLimit = Math.max(llmLimit, resolvedDisplayLimitCandidate);
 

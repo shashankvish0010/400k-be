@@ -233,43 +233,12 @@ async function executePrimaryStrategy(
     }
 
     case 'multi-query': {
-      // ✅ FIX: Skip multi-query for queries with many filters to avoid "too_many_nested_clauses"
-      // If query already has party + date range + doc types, multi-query variations are redundant
-      // and create exponentially more clauses
-      const hasParties = querySpec?.parties && querySpec.parties.length > 0;
-      const hasDateRange = querySpec?.date_range !== null && querySpec?.date_range !== undefined;
-      const hasDocTypes = querySpec?.filters?.doc_types && querySpec.filters.doc_types.length > 0;
-      const hasMultipleFilters = [hasParties, hasDateRange, hasDocTypes].filter(Boolean).length >= 2;
-
-      if (hasMultipleFilters) {
-        logger.warn('⚠️ Skipping multi-query retrieval due to complex filters (avoiding OpenSearch nested clause limit)', {
-          hasParties,
-          hasDateRange,
-          hasDocTypes,
-          filterCount: [hasParties, hasDateRange, hasDocTypes].filter(Boolean).length
-        });
-        logger.info('🔄 Falling back to contextual retrieval for complex query');
-
-        // Fallback to contextual retrieval (simpler, no query variations)
-        return await contextualRetrieve({
-          query,
-          querySpec,
-          taskPlan,
-          strategy: 'contextual',
-          maxResults: Math.max(maxResults || 50, 100),
-          rerank: true,
-          tenantId,
-          docId,
-          minScore,
-          chunksIndex
-        });
-      }
-
+      // ✅ OpenSearch clause limits increased to 4096, so we no longer skip multi-query for complex queries
       return await multiQueryRetrieve(query, {
         query,
         taskPlan,
-        numVariations: 2,  // ✅ FIX: Reduced from 3 to 2 to avoid OpenSearch nested clause limit
-        maxResults: Math.max(maxResults || 50, 100),
+        numVariations: 5,  // ✅ Upgraded to 5 variations since clause limit is higher
+        maxResults: Math.max(maxResults || 200, 500),
         tenantId,
         docId,
         minScore,
@@ -338,7 +307,7 @@ async function executeACEStrategy(
     {
       tenantId: options.tenantId,
       docId: options.docId,
-      maxResults: Math.max(options.maxResults || 50, 50),
+      maxResults: Math.max(options.maxResults || 200, 1000),
       minScore: options.minScore || 0.5,
       searchType: 'hybrid',
       querySpec: options.querySpec,

@@ -593,10 +593,25 @@ const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export async function routeToResponseWorkflowCached(
   userQuery: string,
   ragContext: CleanRAGContext,
-  querySpec: QuerySpec
+  querySpec: QuerySpec,
+  tenantId?: string
 ): Promise<RoutingDecision> {
-  // Create cache key based on query and context characteristics
-  const cacheKey = `${userQuery.trim().toLowerCase()}_${querySpec.intent}_${querySpec.taskType}_${ragContext.chunks.length}`;
+  // Risk 5 fix: Cache key must include tenantId AND a document-set fingerprint.
+  // Previously used only chunkCount — two different tenants with the same query and same
+  // number of chunks (but different actual documents) would get each other's cached routing.
+  // Also prevents stale cache hits when new documents are ingested between queries.
+  const docFingerprint = ragContext.chunks
+    .slice(0, 5)
+    .map(c => c.doc_id || '')
+    .join(':');
+  const cacheKey = [
+    tenantId || 'no-tenant',
+    userQuery.trim().toLowerCase().substring(0, 120),
+    querySpec.intent,
+    querySpec.taskType,
+    ragContext.chunks.length,
+    docFingerprint
+  ].join('|');
 
   const cached = routingCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {

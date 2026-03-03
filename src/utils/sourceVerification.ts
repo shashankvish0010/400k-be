@@ -31,19 +31,19 @@ export interface VerificationResult {
 function isSpecificTerm(term: string): boolean {
   // Long terms are more likely to be specific
   if (term.length >= 8) return true;
-  
+
   // Terms with numbers are specific (IDs, amounts, dates)
   if (/\d/.test(term)) return true;
-  
+
   // Terms with mixed case are likely proper nouns or acronyms
   if (/[A-Z]/.test(term) && /[a-z]/.test(term)) return true;
-  
+
   // Terms with special characters (emails, IDs with dashes/underscores)
   if (/[^a-z0-9]/.test(term)) return true;
-  
+
   // Medium-length terms (6-7 chars) that aren't common words
   if (term.length >= 6) return true;
-  
+
   return false;
 }
 
@@ -73,7 +73,7 @@ export function verifyChunksContainInformation(
     minTermLength = 4,
     caseSensitive = false
   } = options;
-  
+
   if (!responseText || chunkTexts.length === 0) {
     return {
       verified: false,
@@ -83,10 +83,10 @@ export function verifyChunksContainInformation(
       reason: 'No response text or chunks provided'
     };
   }
-  
+
   // Extract meaningful terms from response
   const responseTerms = extractMeaningfulTerms(responseText, minTermLength, caseSensitive);
-  
+
   if (responseTerms.length === 0) {
     return {
       verified: true,
@@ -96,20 +96,20 @@ export function verifyChunksContainInformation(
       reason: 'No meaningful terms in response'
     };
   }
-  
+
   // ✅ FIX: Separate terms into specific and generic (domain-agnostic)
   const specificTerms = responseTerms.filter(term => isSpecificTerm(term));
   const genericTerms = responseTerms.filter(term => !isSpecificTerm(term));
-  
+
   // Combine all chunk texts
   const combinedChunkText = chunkTexts.join(' ').toLowerCase();
-  
+
   // Check which terms appear in chunks
   const matchingTerms: string[] = [];
   const missingTerms: string[] = [];
   const matchingSpecificTerms: string[] = [];
   const missingSpecificTerms: string[] = [];
-  
+
   for (const term of responseTerms) {
     const searchTerm = caseSensitive ? term : term.toLowerCase();
     if (combinedChunkText.includes(searchTerm)) {
@@ -124,38 +124,43 @@ export function verifyChunksContainInformation(
       }
     }
   }
-  
+
   // Calculate match ratios
   const overallMatchRatio = matchingTerms.length / responseTerms.length;
-  const specificMatchRatio = specificTerms.length > 0 
-    ? matchingSpecificTerms.length / specificTerms.length 
-    : 1.0; // If no specific terms, don't penalize
-  
-  // ✅ FIX: Dual threshold verification (robust, domain-agnostic)
-  // Must meet overall threshold AND have some specific terms match (if specific terms exist)
-  const meetsOverallThreshold = overallMatchRatio >= minTermMatchRatio;
-  const meetsSpecificThreshold = specificTerms.length === 0 || specificMatchRatio >= 0.3; // At least 30% of specific terms
-  
-  const verified = meetsOverallThreshold && meetsSpecificThreshold;
-  
-  // Calculate confidence (weighted by both thresholds)
-  const overallConfidence = Math.min(overallMatchRatio / minTermMatchRatio, 1.0);
-  const specificConfidence = specificTerms.length > 0 
-    ? Math.min(specificMatchRatio / 0.3, 1.0) 
+  // If no specific terms in response, 1.0. Otherwise, what % of response's specific terms are in this chunk?
+  const specificMatchRatio = specificTerms.length > 0
+    ? matchingSpecificTerms.length / specificTerms.length
     : 1.0;
-  const confidence = (overallConfidence * 0.7) + (specificConfidence * 0.3); // Weight overall more
-  
+
+  // ✅ FIX: Dual threshold verification (robust, domain-agnostic)
+  // In multi-document RAG, a single document might only contribute a small fact (e.g., 1-2 specific terms).
+  // We should NOT require a single document to contain 50% of the entire final synthesis!
+
+  // A chunk is verified if it contains at least 2 specific terms, OR 
+  // matches a decent chunk of the response.
+  const meetsOverallThreshold = overallMatchRatio >= 0.15 || matchingTerms.length >= 5;
+  const meetsSpecificThreshold = specificTerms.length === 0 || matchingSpecificTerms.length >= 2 || specificMatchRatio >= 0.15;
+
+  const verified = meetsOverallThreshold && meetsSpecificThreshold;
+
+  // Calculate confidence
+  const overallConfidence = Math.min(overallMatchRatio / 0.15, 1.0);
+  const specificConfidence = specificTerms.length > 0
+    ? Math.min(matchingSpecificTerms.length / 2, 1.0)
+    : 1.0;
+  const confidence = (overallConfidence * 0.4) + (specificConfidence * 0.6); // Weight specific more
+
   let reason = verified
     ? `Verified: ${matchingTerms.length}/${responseTerms.length} terms (${(overallMatchRatio * 100).toFixed(1)}%)`
     : `Not verified: ${matchingTerms.length}/${responseTerms.length} terms (${(overallMatchRatio * 100).toFixed(1)}%, need ${(minTermMatchRatio * 100).toFixed(0)}%)`;
-  
+
   if (specificTerms.length > 0) {
     reason += ` | Specific: ${matchingSpecificTerms.length}/${specificTerms.length} (${(specificMatchRatio * 100).toFixed(1)}%)`;
     if (!meetsSpecificThreshold) {
       reason += ' - MISSING SPECIFIC TERMS';
     }
   }
-  
+
   logger.debug('🔍 Source verification:', {
     verified,
     confidence: confidence.toFixed(2),
@@ -166,7 +171,7 @@ export function verifyChunksContainInformation(
     totalTerms: responseTerms.length,
     totalSpecificTerms: specificTerms.length
   });
-  
+
   return {
     verified,
     confidence,
@@ -199,10 +204,10 @@ function extractMeaningfulTerms(
     'would', 'could', 'should', 'may', 'might', 'must', 'can', 'this',
     'that', 'these', 'those', 'it', 'its', 'they', 'them', 'their'
   ]);
-  
+
   // Extract words (alphanumeric sequences)
   const words = text.match(/\b\w+\b/g) || [];
-  
+
   // Filter and normalize
   const terms = words
     .map(word => caseSensitive ? word : word.toLowerCase())
@@ -215,7 +220,7 @@ function extractMeaningfulTerms(
       if (/^\d+$/.test(word)) return false;
       return true;
     });
-  
+
   // Remove duplicates
   return Array.from(new Set(terms));
 }
@@ -230,4 +235,56 @@ export function verifySingleChunk(
   options?: Parameters<typeof verifyChunksContainInformation>[2]
 ): VerificationResult {
   return verifyChunksContainInformation(responseText, [chunkText], options);
+}
+
+// Lazy import to avoid circular dependencies
+let aiService: any = null;
+async function getAIService() {
+  if (!aiService) {
+    aiService = (await import('../services/aiService')).default;
+  }
+  return aiService;
+}
+
+/**
+ * Calculates cosine similarity between two vectors
+ */
+function cosineSimilarity(vecA: number[], vecB: number[]): number {
+  if (vecA.length !== vecB.length) return 0;
+  let dotProduct = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < vecA.length; i++) {
+    dotProduct += vecA[i] * vecB[i];
+    normA += vecA[i] * vecA[i];
+    normB += vecB[i] * vecB[i];
+  }
+  if (normA === 0 || normB === 0) return 0;
+  return dotProduct / (Math.sqrt(normA) * Math.sqrt(normB));
+}
+
+/**
+ * Calculate semantic similarity between response text and chunk text using AI embeddings.
+ * This is used as a fallback when keyword verification fails but the chunk might still be highly related.
+ */
+export async function calculateSemanticVerification(
+  responseText: string,
+  chunkText: string
+): Promise<number> {
+  try {
+    const service = await getAIService();
+
+    // Embed both texts
+    const embeddings = await service.embed([responseText, chunkText]);
+
+    if (Array.isArray(embeddings) && embeddings.length === 2) {
+      const sim = cosineSimilarity(embeddings[0].vector, embeddings[1].vector);
+      logger.debug(`🧠 Semantic similarity calculated: ${sim.toFixed(3)}`);
+      return sim;
+    }
+    return 0;
+  } catch (error) {
+    logger.error('❌ Failed to calculate semantic verification:', error);
+    return 0;
+  }
 }

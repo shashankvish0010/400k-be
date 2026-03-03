@@ -18,6 +18,17 @@ export interface FeatureFlags {
   ENABLE_COHERE_RERANKER: boolean;
   ENABLE_VOYAGE_RERANKER: boolean;
   ENABLE_AGENTIC_ACE: boolean;
+  // — New RAG pipeline phases —
+  /** Phase 1: Group chunks by doc_id, keep only top-N families by cumulative score */
+  ENABLE_DOC_FAMILY_GROUPING: boolean;
+  /** Phase 2: For reranked chunks, fetch surrounding sibling chunks from OpenSearch */
+  ENABLE_SMALL_TO_BIG_RETRIEVAL: boolean;
+  /** Phase 3: Format context as structured Markdown (###/####) instead of plain text */
+  ENABLE_MARKDOWN_CONTEXT_FORMAT: boolean;
+  /** Phase 4: Single MiniMax CRAG gatekeeper call instead of 5-25 parallel slaves */
+  ENABLE_CRAG_GATEKEEPER: boolean;
+  /** Phase 6: Merge all chunks in a DocFamily into a single "Document Representative" */
+  ENABLE_DOC_RECONSTRUCTION: boolean;
 }
 
 /**
@@ -46,6 +57,12 @@ export const FEATURE_FLAGS: FeatureFlags = {
   ENABLE_COHERE_RERANKER: getFeatureFlag('ENABLE_COHERE_RERANKER', false),
   ENABLE_VOYAGE_RERANKER: getFeatureFlag('ENABLE_VOYAGE_RERANKER', false),
   ENABLE_AGENTIC_ACE: getFeatureFlag('ENABLE_AGENTIC_ACE', false),
+  // New RAG pipeline phases
+  ENABLE_DOC_FAMILY_GROUPING: getFeatureFlag('ENABLE_DOC_FAMILY_GROUPING', true),      // default ON
+  ENABLE_SMALL_TO_BIG_RETRIEVAL: getFeatureFlag('ENABLE_SMALL_TO_BIG_RETRIEVAL', false), // default OFF (opt-in)
+  ENABLE_MARKDOWN_CONTEXT_FORMAT: getFeatureFlag('ENABLE_MARKDOWN_CONTEXT_FORMAT', true), // default ON
+  ENABLE_CRAG_GATEKEEPER: getFeatureFlag('ENABLE_CRAG_GATEKEEPER', true),               // default ON
+  ENABLE_DOC_RECONSTRUCTION: getFeatureFlag('ENABLE_DOC_RECONSTRUCTION', true),       // default ON
 };
 
 /**

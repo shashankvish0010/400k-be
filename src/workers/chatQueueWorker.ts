@@ -39,36 +39,46 @@ import { getS3BucketForRole } from '../utils/roleBasedConfig';
 let standardWorker: Worker<ChatJobData, ChatJobResult> | null = null;
 let priorityWorker: Worker<ChatJobData, ChatJobResult> | null = null;
 
+// Health ping loop handle (cleared on shutdown)
+let healthPingInterval: NodeJS.Timeout | null = null;
+
+// Track consecutive Redis connection errors per worker for self-healing
+let standardWorkerErrorCount = 0;
+let priorityWorkerErrorCount = 0;
+const WORKER_RESTART_ERROR_THRESHOLD = parseInt(process.env.WORKER_RESTART_ERROR_THRESHOLD || '5', 10);
+
 function getWorkerOptions() {
-  // Use connection factory for proper ioredis configuration
   const connection = getBullMQConnection();
 
-  // Calculate lock duration based on retries and fallbacks
-  // With model fallback (3 models × 2 key clusters × 6 retries), jobs can take 10+ minutes
-  // Set lock duration to 15 minutes to accommodate longest possible job
-  const lockDuration = parseInt(process.env.CHAT_QUEUE_LOCK_DURATION || '900000', 10); // 15 minutes default
-  const lockRenewTime = parseInt(process.env.CHAT_QUEUE_LOCK_RENEW_TIME || '300000', 10); // Renew every 5 minutes
+  // Lock duration: 15 min to handle long AI + fallback chains
+  const lockDuration = parseInt(process.env.CHAT_QUEUE_LOCK_DURATION || '900000', 10);
+
+  // Lock renew time: renew every 60s.
+  // MUST be less than keepAlive (10s) × some factor to ensure the lock heartbeat
+  // command always reaches Redis before the lock expires. 60s is safe for a 900s lock.
+  const lockRenewTime = parseInt(process.env.CHAT_QUEUE_LOCK_RENEW_TIME || '60000', 10);
 
   return {
     connection,
-    concurrency: parseInt(process.env.CHAT_QUEUE_CONCURRENCY || '5', 10), // Process 5 jobs concurrently
+    concurrency: parseInt(process.env.CHAT_QUEUE_CONCURRENCY || '5', 10),
     limiter: {
-      max: 10, // Max 10 jobs per interval
-      duration: 1000 // Per second
+      max: 10,
+      duration: 1000
     },
-    // Lock management: prevent "could not renew lock" errors for long-running jobs
-    lockDuration, // How long the lock lasts (15 minutes)
-    lockRenewTime, // How often to renew the lock (every 5 minutes)
-    // Stall detection: mark jobs as stalled if they don't update for 5 minutes
-    stalledInterval: parseInt(process.env.CHAT_QUEUE_STALLED_INTERVAL || '600000', 10), // 10 minutes default
-    maxStalledCount: 2, // Retry stalled jobs up to 2 times
-    // Remove stalled jobs after max attempts
+    lockDuration,
+    lockRenewTime,
+    // Stall detection: 20 min — must be longer than the Jina reranking pipeline
+    // which takes up to 15 min (≤14 batches × 60 s rate-limit wait between batches).
+    // With NORMAL reranking capped at 350 chunks this is now ≤4 batches ≈ 4 min,
+    // but we keep the 20 min window as a safe upper bound for exhaustive queries.
+    stalledInterval: parseInt(process.env.CHAT_QUEUE_STALLED_INTERVAL || '1200000', 10),
+    maxStalledCount: 1, // Fail faster once genuinely stalled (reduced from 2 to 1)
     removeOnComplete: {
-      age: 24 * 3600, // Keep completed jobs for 24 hours
+      age: 24 * 3600,
       count: 1000
     },
     removeOnFail: {
-      age: 7 * 24 * 3600 // Keep failed jobs for 7 days
+      age: 7 * 24 * 3600
     }
   };
 }
@@ -876,79 +886,140 @@ export async function startChatWorkers(): Promise<void> {
   // Set up event handlers
   setupWorkerEventHandlers();
 
-  // Add connection monitoring for both workers
-  // Note: Connection errors are expected during reconnection and are handled automatically
-  if (standardWorker) {
-    // Monitor Redis connection state
-    const standardConnection = (standardWorker as any).connection;
-    if (standardConnection) {
-      let lastErrorTime: Date | null = null;
-      const ERROR_THROTTLE_MS = 60000; // Only log errors once per minute
+  // ── Self-healing connection error monitoring ────────────────────────────────
+  // Track error counts per worker. If a worker exceeds the error threshold,
+  // close it and re-create it (self-healing restart). This is the standard
+  // SaaS approach used by platforms like Linear, Notion, and Vercel for
+  // queue workers behind cloud Redis.
 
-      standardConnection.on('error', (err: any) => {
-        const errorMessage = err?.message || String(err) || 'Unknown error';
-        const isTimeoutError = errorMessage.includes('timeout') ||
-          errorMessage.includes('Command timed out');
+  function attachConnectionMonitor(
+    worker: Worker<ChatJobData, ChatJobResult>,
+    workerName: string,
+    getErrorCount: () => number,
+    setErrorCount: (n: number) => void,
+    restartWorker: () => Promise<void>
+  ): void {
+    const connection = (worker as any).connection;
+    if (!connection) return;
 
-        // Throttle error logging to prevent spam
-        const now = new Date();
-        const shouldLog = !lastErrorTime ||
-          (now.getTime() - lastErrorTime.getTime()) >= ERROR_THROTTLE_MS;
+    let lastErrorLogTime = 0;
+    const LOG_THROTTLE_MS = 30000; // Log at most once per 30 s
 
-        if (shouldLog) {
-          if (isTimeoutError) {
-            // Timeout errors are expected with slow networks - log at debug level
-            logger.debug('⚠️ Standard worker Redis connection timeout (will retry):', {
-              error: errorMessage,
-              note: 'This is normal with slow network connections. Connection will retry automatically.'
-            });
-          } else {
-            logger.warn('⚠️ Standard worker Redis connection error:', {
-              error: errorMessage
-            });
-          }
-          lastErrorTime = now;
+    connection.on('connect', () => {
+      if (getErrorCount() > 0) {
+        logger.info(`✅ ${workerName} Redis connection restored`, { previousErrors: getErrorCount() });
+      }
+      setErrorCount(0); // Reset error counter on successful connect
+    });
+
+    connection.on('error', async (err: any) => {
+      const errorMessage = err?.message || String(err) || 'Unknown Redis error';
+      const newCount = getErrorCount() + 1;
+      setErrorCount(newCount);
+
+      const now = Date.now();
+      const shouldLog = (now - lastErrorLogTime) >= LOG_THROTTLE_MS;
+      if (shouldLog) {
+        lastErrorLogTime = now;
+        logger.warn(`⚠️ ${workerName} Redis connection error #${newCount}/${WORKER_RESTART_ERROR_THRESHOLD}`, {
+          error: errorMessage
+        });
+      }
+
+      // Self-healing: if error count exceeds threshold, restart the worker
+      if (newCount >= WORKER_RESTART_ERROR_THRESHOLD) {
+        logger.error(`🔁 ${workerName} hit ${newCount} consecutive Redis errors – restarting worker...`, {
+          error: errorMessage
+        });
+        setErrorCount(0);
+        try {
+          await restartWorker();
+        } catch (restartErr: any) {
+          logger.error(`❌ ${workerName} failed to self-heal:`, { error: restartErr?.message });
         }
-      });
-    }
+      }
+    });
+  }
+
+  if (standardWorker) {
+    attachConnectionMonitor(
+      standardWorker,
+      'Standard worker',
+      () => standardWorkerErrorCount,
+      (n) => { standardWorkerErrorCount = n; },
+      async () => {
+        if (standardWorker) {
+          await standardWorker.close().catch(() => { /* ignore close errors */ });
+          standardWorker = null;
+        }
+        standardWorkerErrorCount = 0;
+        const opts = getWorkerOptions();
+        standardWorker = new Worker<ChatJobData, ChatJobResult>('chat-processing', processChatJob, opts as any);
+        setupWorkerEventHandlers();
+        logger.info('✅ Standard worker restarted (self-heal)');
+      }
+    );
   }
 
   if (priorityWorker) {
-    // Monitor Redis connection state
-    const priorityConnection = (priorityWorker as any).connection;
-    if (priorityConnection) {
-      let lastErrorTime: Date | null = null;
-      const ERROR_THROTTLE_MS = 60000; // Only log errors once per minute
-
-      priorityConnection.on('error', (err: any) => {
-        const errorMessage = err?.message || String(err) || 'Unknown error';
-        const isTimeoutError = errorMessage.includes('timeout') ||
-          errorMessage.includes('Command timed out');
-
-        // Throttle error logging to prevent spam
-        const now = new Date();
-        const shouldLog = !lastErrorTime ||
-          (now.getTime() - lastErrorTime.getTime()) >= ERROR_THROTTLE_MS;
-
-        if (shouldLog) {
-          if (isTimeoutError) {
-            // Timeout errors are expected with slow networks - log at debug level
-            logger.debug('⚠️ Priority worker Redis connection timeout (will retry):', {
-              error: errorMessage,
-              note: 'This is normal with slow network connections. Connection will retry automatically.'
-            });
-          } else {
-            logger.warn('⚠️ Priority worker Redis connection error:', {
-              error: errorMessage
-            });
-          }
-          lastErrorTime = now;
+    attachConnectionMonitor(
+      priorityWorker,
+      'Priority worker',
+      () => priorityWorkerErrorCount,
+      (n) => { priorityWorkerErrorCount = n; },
+      async () => {
+        if (priorityWorker) {
+          await priorityWorker.close().catch(() => { /* ignore close errors */ });
+          priorityWorker = null;
         }
-      });
-    }
+        priorityWorkerErrorCount = 0;
+        const opts = getWorkerOptions();
+        priorityWorker = new Worker<ChatJobData, ChatJobResult>(
+          'chat-processing-priority',
+          processChatJob,
+          { ...opts, concurrency: parseInt(process.env.PRIORITY_CHAT_QUEUE_CONCURRENCY || '3', 10) } as any
+        );
+        setupWorkerEventHandlers();
+        logger.info('✅ Priority worker restarted (self-heal)');
+      }
+    );
   }
 
-  logger.info('✅ Chat queue workers started');
+  // ── Periodic Redis health ping ────────────────────────────────────────────
+  // Every 30 seconds, ping Redis through the BullMQ connection to verify
+  // the connection is truly alive. This is the same heartbeat technique
+  // used by Sidekiq (Ruby), Celery (Python), and BullMQ Pro.
+  // It also prevents cloud LB idle-timeout disconnects that keepAlive alone
+  // may not cover in all environments.
+  const HEALTH_PING_INTERVAL_MS = parseInt(process.env.REDIS_HEALTH_PING_INTERVAL_MS || '30000', 10);
+
+  if (healthPingInterval) {
+    clearInterval(healthPingInterval);
+  }
+
+  healthPingInterval = setInterval(async () => {
+    try {
+      // Use the worker's internal connection to send a PING command
+      const conn = (standardWorker as any)?.connection ||
+        (priorityWorker as any)?.connection;
+      if (conn && typeof conn.ping === 'function') {
+        await conn.ping();
+        logger.debug('💓 Redis health ping OK');
+      }
+    } catch (pingErr: any) {
+      logger.warn('⚠️ Redis health ping failed:', { error: pingErr?.message || String(pingErr) });
+    }
+  }, HEALTH_PING_INTERVAL_MS);
+
+  // Unref so the ping timer doesn't prevent clean process exit
+  if (healthPingInterval.unref) {
+    healthPingInterval.unref();
+  }
+
+  logger.info('✅ Chat queue workers started', {
+    healthPingIntervalMs: HEALTH_PING_INTERVAL_MS,
+    workerRestartThreshold: WORKER_RESTART_ERROR_THRESHOLD
+  });
 }
 
 /**
@@ -956,11 +1027,21 @@ export async function startChatWorkers(): Promise<void> {
  */
 export async function stopChatWorkers(): Promise<void> {
   logger.info('🛑 Stopping chat queue workers...');
+
+  // Stop health ping first to prevent reconnect attempts during shutdown
+  if (healthPingInterval) {
+    clearInterval(healthPingInterval);
+    healthPingInterval = null;
+    logger.debug('🛑 Redis health ping loop stopped');
+  }
+
   if (standardWorker) {
     await standardWorker.close();
+    standardWorker = null;
   }
   if (priorityWorker) {
     await priorityWorker.close();
+    priorityWorker = null;
   }
 
   if (AppDataSource.isInitialized) {

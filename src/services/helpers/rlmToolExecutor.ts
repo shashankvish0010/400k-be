@@ -8,6 +8,12 @@
 import { RLMContext, RLMToolCall, ToolExecutionResult, SubLLMCall, SubLLMResponse } from '../../types/rlmTypes';
 import { extractContextSubset } from './rlmHelpers';
 import logger from '../../utils/logger';
+import pLimit from 'p-limit';
+
+// Global concurrency limiter for ALL sub-LLM calls across all RLM sessions/users.
+// This guarantees we never overwhelm the LLM API provider even if 10 users trigger RLM simultaneously.
+const GLOBAL_CONCURRENCY_LIMIT = process.env.RLM_TOOL_CONCURRENCY ? parseInt(process.env.RLM_TOOL_CONCURRENCY, 10) : 5;
+const rlmConcurrencyLimiter = pLimit(GLOBAL_CONCURRENCY_LIMIT);
 
 /**
  * Definition of available tools
@@ -63,21 +69,26 @@ export async function executeToolCalls(
     context: RLMContext,
     llmQueryHandler: (call: SubLLMCall) => Promise<SubLLMResponse>
 ): Promise<ToolExecutionResult[]> {
-    // ✅ OPTIMIZATION: Execute multiple tool calls in parallel for faster RLM performance
-    // This allows processing multiple document batches simultaneously.
-    return Promise.all(toolCalls.map(async (call) => {
-        try {
-            logger.info(`🔨 Executing tool: ${call.name}`, call.arguments);
-            return await executeSingleTool(call, context, llmQueryHandler);
-        } catch (error) {
-            logger.error(`❌ Tool execution failed: ${call.name}`, error);
-            return {
-                toolCallId: call.id,
-                output: 'Error executing tool',
-                error: error instanceof Error ? error.message : String(error)
-            };
-        }
+    // ✅ OPTIMIZATION: Execute tool calls through a GLOBAL concurrency limiter.
+    // This safely queues all sub-LLM requests across all concurrent users, preventing API timeouts.
+
+    const results = await Promise.all(toolCalls.map(async (call) => {
+        return rlmConcurrencyLimiter(async () => {
+            try {
+                logger.info(`🔨 Executing tool: ${call.name} (Global Queue: ${rlmConcurrencyLimiter.pendingCount} pending, ${rlmConcurrencyLimiter.activeCount} active)`, call.arguments);
+                return await executeSingleTool(call, context, llmQueryHandler);
+            } catch (error) {
+                logger.error(`❌ Tool execution failed: ${call.name}`, error);
+                return {
+                    toolCallId: call.id,
+                    output: 'Error executing tool',
+                    error: error instanceof Error ? error.message : String(error)
+                };
+            }
+        });
     }));
+
+    return results;
 }
 
 /**
@@ -142,14 +153,23 @@ async function handleBatchProcess(
         };
     }
 
-    // Get the subset of text
-    const contextSubset = extractContextSubset(context, actualStart, actualEnd - actualStart);
+    // Get the subset of text, bounded by RLM_SUB_CONTEXT_CHARS to prevent
+    // sub-LLM context-window overflow (e.g. MiniMax error 2013).
+    const subContextBudget = parseInt(process.env.RLM_SUB_CONTEXT_CHARS || '40000', 10);
+    const contextSubset = extractContextSubset(context, actualStart, actualEnd - actualStart, subContextBudget);
+    if (contextSubset.length < (actualEnd - actualStart) * 100) {
+        logger.warn(`⚠️ RLM batch_process context was truncated to ${contextSubset.length} chars (budget: ${subContextBudget}). Consider reducing batch size.`, {
+            startIndex: actualStart,
+            endIndex: actualEnd,
+            chunkCount: actualEnd - actualStart
+        });
+    }
 
     // Call Sub-LLM
     const response = await llmQueryHandler({
         query,
         context: contextSubset,
-        model: 'gpt-5-nano', // Optimized for speed and cost
+        model: '', // Inherited from RLM configuration upstream
         maxTokens: 60000,
         temperature: 0.0 // Strict extraction
     });
@@ -208,7 +228,7 @@ async function handleReadSpecificChunks(
     const response = await llmQueryHandler({
         query,
         context: contextText,
-        model: 'gpt-5-nano',
+        model: '', // Inherited from RLM configuration upstream
         maxTokens: 60000,
         temperature: 0.0
     });

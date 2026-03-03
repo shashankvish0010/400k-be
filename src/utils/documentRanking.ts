@@ -40,24 +40,24 @@ export function calculateCompositeScore(metrics: {
   verified?: boolean;              // Document was verified to contain information
   mentionedInResponse?: boolean;    // Document filename mentioned in response text
 }): number {
-  const { 
-    bestScore, 
-    avgScore, 
-    chunkCount, 
-    pageCoverage, 
+  const {
+    bestScore,
+    avgScore,
+    chunkCount,
+    pageCoverage,
     hasExactMatch,
     hasUsedChunks = false,
     verified = false,
     mentionedInResponse = false
   } = metrics;
-  
+
   // Base composite score with weighted components (reduced weights to make room for proof)
-  let composite = 
+  let composite =
     (bestScore * 0.3) +           // Best score: 30% (reduced from 40%)
     (avgScore * 0.2) +            // Average score: 20% (reduced from 30%)
     (Math.min(chunkCount / 10, 1) * 0.15) +  // Chunk quality: 15% (reduced from 20%)
     (pageCoverage * 0.05);        // Page coverage: 5% (reduced from 10%)
-  
+
   // ✅ FIX: Major boost for documents that provided proof
   if (hasUsedChunks) {
     composite += 0.15;  // 15% boost for chunks used in LLM
@@ -68,12 +68,12 @@ export function calculateCompositeScore(metrics: {
   if (mentionedInResponse) {
     composite += 0.05;  // 5% boost for documents mentioned in response
   }
-  
+
   // Boost for exact matches
   if (hasExactMatch) {
     composite += 0.1;  // Reduced from 0.2 to make room for proof indicators
   }
-  
+
   return Math.min(composite, 1.0);
 }
 
@@ -113,24 +113,24 @@ export function determineRelevanceTier(
   if (mentionedInResponse || verified) {
     return 'exact_match';
   }
-  
+
   // ✅ FIX: highly_relevant = Documents that helped but aren't exact proof
   // Chunks were sent to LLM but we can't verify they contain the exact information
   if (hasUsedChunks) {
     return 'highly_relevant';
   }
-  
+
   // ✅ FIX: Documents with high search scores but no proof of usage
   // These might be relevant but weren't explicitly used in response
   if (bestScore >= 0.8 || avgScore >= 0.75) {
     return 'highly_relevant';
   }
-  
-  // ✅ FIX: Documents with moderate search scores -> map to highly_relevant
+
+  // ✅ FIX: Documents with moderate search scores -> map to relevant
   if (bestScore >= 0.6 || avgScore >= 0.5) {
-    return 'highly_relevant';
+    return 'relevant';
   }
-  
+
   // ✅ FIX: Everything else
   return 'less_relevant';
 }
@@ -167,15 +167,15 @@ export function calculateDocumentMetrics(
       relevanceTier: 'less_relevant'
     };
   }
-  
+
   const scores = chunks.map(c => c.score || 0);
   const bestScore = Math.max(...scores);
   const avgScore = scores.reduce((sum, s) => sum + s, 0) / scores.length;
   const hasExactMatch = bestScore >= 0.95 || chunks.some(c => (c.score || 0) >= 0.95);
-  
+
   // ✅ FIX: Check if any chunks were used in LLM
   const hasUsedChunks = chunks.some(c => c.wasUsedInLLM === true);
-  
+
   // Calculate page coverage
   const uniquePages = new Set(chunks.map(c => c.page_number).filter(p => p !== undefined));
   const pageCoverage = totalPages && totalPages > 0
@@ -183,7 +183,7 @@ export function calculateDocumentMetrics(
     : uniquePages.size > 0
       ? Math.min(uniquePages.size / 10, 1.0) // Fallback: normalize to 10 pages
       : 0;
-  
+
   const compositeScore = calculateCompositeScore({
     bestScore,
     avgScore,
@@ -194,7 +194,7 @@ export function calculateDocumentMetrics(
     verified: proofIndicators?.verified || false,
     mentionedInResponse: proofIndicators?.mentionedInResponse || false
   });
-  
+
   const relevanceTier = determineRelevanceTier(
     bestScore,
     avgScore,
@@ -203,7 +203,7 @@ export function calculateDocumentMetrics(
     proofIndicators?.verified || false,
     proofIndicators?.mentionedInResponse || false
   );
-  
+
   return {
     bestScore,
     avgScore,
@@ -222,8 +222,8 @@ export function calculateDocumentMetrics(
  * @param documents - Documents with ranking metrics and proof indicators
  * @returns Sorted documents
  */
-export function sortDocumentsByRelevance<T extends { 
-  relevanceTier: RelevanceTier; 
+export function sortDocumentsByRelevance<T extends {
+  relevanceTier: RelevanceTier;
   compositeScore: number;
   verified?: boolean;
 }>(documents: T[]): T[] {
@@ -233,18 +233,18 @@ export function sortDocumentsByRelevance<T extends {
     'relevant': 2,
     'less_relevant': 1
   };
-  
+
   return [...documents].sort((a, b) => {
     // ✅ FIX: First prioritize documents that provided proof (verified)
     const aHasProof = a.verified === true;
     const bHasProof = b.verified === true;
     if (aHasProof && !bHasProof) return -1;
     if (!aHasProof && bHasProof) return 1;
-    
+
     // Then by relevance tier
     const tierDiff = tierOrder[b.relevanceTier] - tierOrder[a.relevanceTier];
     if (tierDiff !== 0) return tierDiff;
-    
+
     // Then by composite score
     return b.compositeScore - a.compositeScore;
   });
@@ -260,7 +260,7 @@ export function sortDocumentsByRelevance<T extends {
  * @param documents - Documents with relevanceTier, compositeScore, and bestScore
  * @returns Grouped documents: exact_match (sorted), then highly_relevant, then less_relevant
  */
-export function groupDocumentsByRelevanceTier<T extends { 
+export function groupDocumentsByRelevanceTier<T extends {
   relevanceTier: RelevanceTier;
   compositeScore?: number;
   bestScore?: number;
@@ -269,7 +269,7 @@ export function groupDocumentsByRelevanceTier<T extends {
   const exactMatchQueue: T[] = [];
   const highlyRelevantQueue: T[] = [];
   const lessRelevantQueue: T[] = [];
-  
+
   // Process documents and group by tier
   for (const doc of documents) {
     switch (doc.relevanceTier) {
@@ -285,7 +285,7 @@ export function groupDocumentsByRelevanceTier<T extends {
         break;
     }
   }
-  
+
   // ✅ FIX: Sort exact_match queue by compositeScore (highest first) for easier access
   // Most relevant verified documents should be at the top
   exactMatchQueue.sort((a, b) => {
@@ -300,7 +300,7 @@ export function groupDocumentsByRelevanceTier<T extends {
     const bBest = b.bestScore ?? 0;
     return bBest - aBest;
   });
-  
+
   // Return in order: exact_match (sorted), then highly_relevant, then less_relevant
   return [...exactMatchQueue, ...highlyRelevantQueue, ...lessRelevantQueue];
 }
@@ -327,9 +327,9 @@ export function isDocumentMentionedInResponse(
   fileName?: string
 ): boolean {
   if (!responseText) return false;
-  
+
   const lowerResponse = responseText.toLowerCase();
-  
+
   // ✅ FIX: Check for doc_id (UUID format) - can appear anywhere
   if (docId) {
     const docIdLower = docId.toLowerCase();
@@ -343,25 +343,25 @@ export function isDocumentMentionedInResponse(
       return true;
     }
   }
-  
+
   // ✅ FIX: Enhanced filename detection
   if (fileName) {
     const fileNameLower = fileName.toLowerCase();
-    
+
     // Check full filename
     if (lowerResponse.includes(fileNameLower)) {
       return true;
     }
-    
+
     // Extract base name without extension
     const baseName = fileName.replace(/\.[^/.]+$/, '');
     const baseNameLower = baseName.toLowerCase();
-    
+
     // Check base name (without extension)
     if (baseNameLower.length > 5 && lowerResponse.includes(baseNameLower)) {
       return true;
     }
-    
+
     // ✅ FIX: Check for patterns like "document: filename" or "pdf: filename"
     const documentPatterns = [
       `document: ${baseNameLower}`,
@@ -373,20 +373,20 @@ export function isDocumentMentionedInResponse(
       `from ${baseNameLower}`,
       `in ${baseNameLower}`
     ];
-    
+
     for (const pattern of documentPatterns) {
       if (lowerResponse.includes(pattern)) {
         return true;
       }
     }
-    
+
     // ✅ FIX: Check for page references with document name
     // Pattern: "Document: filename, Page: X" or "Page X of filename"
     const pagePatternWithDoc = new RegExp(`(page|p\\.?)\\s*\\d+.*${baseNameLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i');
     if (pagePatternWithDoc.test(responseText)) {
       return true;
     }
-    
+
     // ✅ FIX: Check if filename appears near document/page keywords
     const docKeywords = ['document', 'pdf', 'file', 'page'];
     for (const keyword of docKeywords) {
@@ -403,7 +403,7 @@ export function isDocumentMentionedInResponse(
       }
     }
   }
-  
+
   return false;
 }
 

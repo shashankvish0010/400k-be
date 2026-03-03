@@ -29,10 +29,8 @@ export async function multiQueryRetrieve(
 ): Promise<RetrievalResult> {
   const startTime = Date.now();
 
-  // ✅ FIX: Reduced default from 3 to 2 to avoid OpenSearch "too_many_nested_clauses" error
   // When ACE strategy generates multiple sub-questions, each goes through multi-query retrieval
-  // 3 sub-questions × 2 variations × 2 languages = 12 queries (safe)
-  // vs 3 sub-questions × 3 variations × 2 languages = 18 queries (exceeds 1024 clause limit)
+  // 3 sub-questions × 5 variations × 2 languages = 30 queries (safe with 4096 clause limit)
   logger.info('🔄 Starting multi-query retrieval:', {
     query: query.substring(0, 100) + (query.length > 100 ? '...' : ''),
     numVariations: options.numVariations || 2
@@ -48,7 +46,7 @@ export async function multiQueryRetrieve(
     // For non-exhaustive, use provided maxRetrievalSize or default to 100
     const maxRetrievalSize = requiresExhaustive
       ? Math.max(characteristics?.maxRetrievalSize || 2000, 2000)  // At least 2000 for exhaustive
-      : (characteristics?.maxRetrievalSize || options.maxResults || 100);  // Default 100 for normal queries
+      : (characteristics?.maxRetrievalSize || options.maxResults || 500);  // Default 500 for normal queries
     const deterministicSort = characteristics?.deterministicSort === true;
 
     // Generate query variations (skip if expansion is disabled)
@@ -56,7 +54,7 @@ export async function multiQueryRetrieve(
       ? await generateQueryVariations(
         query,
         options.taskPlan,
-        options.numVariations || 2  // ✅ FIX: Reduced from 3 to 2 to avoid OpenSearch nested clause limit
+        options.numVariations || 5  // ✅ Upgraded to 5 variations
       )
       : [query]; // Use original query only if expansion is disabled
 
@@ -163,12 +161,12 @@ export async function multiQueryRetrieve(
 /**
  * Generate multilingual query variations
  * Creates translations and semantic variations in both English and Korean
- * ✅ FIX: Reduced default variations from 3 to 2 to avoid OpenSearch nested clause limit
+ * ✅ Upgraded default variations up to 5 since clause limit increased to 4096
  */
 async function generateMultilingualQueryVariations(
   query: string,
   taskPlan?: TaskPlan,
-  numVariations: number = 2  // ✅ Reduced from 3 to 2
+  numVariations: number = 5  // ✅ Upgraded to 5
 ): Promise<string[]> {
   try {
     const service = await getAIService();
@@ -270,12 +268,12 @@ Only return the JSON array, no other text.`;
 
 /**
  * Generate query variations using LLM
- * ✅ FIX: Reduced default variations from 3 to 2 to avoid OpenSearch nested clause limit
+ * ✅ Upgraded default variations to 5
  */
 async function generateQueryVariations(
   query: string,
   taskPlan?: TaskPlan,
-  numVariations: number = 2  // ✅ Reduced from 3 to 2
+  numVariations: number = 5  // ✅ Upgraded to 5
 ): Promise<string[]> {
   // Check if multilingual expansion is enabled
   const useMultilingual = process.env.ENABLE_MULTILINGUAL_QUERY_EXPANSION === 'true';

@@ -14,6 +14,10 @@ export interface PreparedTextSnippet {
 export interface PreparedRagContext {
   textSnippets: PreparedTextSnippet[]; // Array of processed text snippets
   uniqueDocumentUrls: Set<string>; // Set of unique S3 URLs
+  /** Phase 3 (Markdown Context Format): structured MD string when ENABLE_MARKDOWN_CONTEXT_FORMAT is ON */
+  markdownContext?: string;
+  /** Maps sequential chunk index → doc_id for CRAG gatekeeper parsing */
+  chunkIndexMap?: Map<number, string>;
   // Optional stats for logging/debugging
   totalTokens?: number;
   originalChunkCount?: number;

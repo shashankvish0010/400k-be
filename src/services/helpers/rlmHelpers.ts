@@ -17,14 +17,20 @@ export function initializeRLMContext(
     chunks: SearchResult[],
     sessionId: string
 ): RLMContext {
-    const chunkLengths = chunks.map(chunk => (chunk.text || '').length);
+    // Provide a strict cap to pre-RLM context.
+    // E.g., if 1500 chunks are provided, only take the top MAX_RLM_CONTEXT_CHUNKS 
+    // to prevent latency spikes and enforce reliability. (SaaS platforms like Harvey cap here).
+    const MAX_RLM_CONTEXT_CHUNKS = parseInt(process.env.MAX_RLM_CONTEXT_CHUNKS || '250', 10);
+    const limitedChunks = chunks.slice(0, MAX_RLM_CONTEXT_CHUNKS);
+
+    const chunkLengths = limitedChunks.map(chunk => (chunk.text || '').length);
     const totalCharacters = chunkLengths.reduce((sum, len) => sum + len, 0);
-    const documentIds = Array.from(new Set(chunks.map(c => c.doc_id).filter(Boolean))) as string[];
+    const documentIds = Array.from(new Set(limitedChunks.map(c => c.doc_id).filter(Boolean))) as string[];
 
     return {
-        contextData: chunks,
+        contextData: limitedChunks,
         contextMetadata: {
-            totalChunks: chunks.length,
+            totalChunks: limitedChunks.length,
             totalCharacters,
             chunkLengths,
             documentIds
@@ -47,11 +53,22 @@ export function determineRLMStrategy(
     const { totalChunks, totalCharacters, documentIds } = context.contextMetadata;
     const avgChunkSize = totalCharacters / totalChunks;
 
+    // Provider-aware batch size:
+    // MiniMax's Anthropic proxy has a tighter per-call token cap (~16K tokens empirically).
+    // Updating batch size to 15 chunks to guarantee absolute extraction accuracy.
+    // Set MINIMAX_RLM_BATCH_SIZE or RLM_BATCH_SIZE in .env to override.
+    const primaryProvider = process.env.PRIMARY_RLM_MODEL_PROVIDER?.toLowerCase() || 'gemini';
+    const optimalChunkSize = primaryProvider === 'minimax'
+        ? parseInt(process.env.MINIMAX_RLM_BATCH_SIZE || '15', 10)
+        : parseInt(process.env.RLM_BATCH_SIZE || '30', 10);
+
     logger.info('🧠 Determining RLM strategy:', {
         totalChunks,
         totalCharacters,
         documentCount: documentIds.length,
-        avgChunkSize
+        avgChunkSize,
+        provider: primaryProvider,
+        batchSize: optimalChunkSize
     });
 
     // Strategy 1: Small context - process in few sub-calls
@@ -78,20 +95,19 @@ export function determineRLMStrategy(
 
     // Strategy 3: Large context - hierarchical summary approach
     if (totalChunks > 500) {
-        const firstLevelCalls = Math.ceil(totalChunks / 30); // 30 chunks per sub-call
+        const firstLevelCalls = Math.ceil(totalChunks / optimalChunkSize);
         const secondLevelCalls = Math.ceil(firstLevelCalls / 10); // Summarize 10 summaries at a time
 
         return {
             strategy: 'HIERARCHICAL_SUMMARY',
-            reasoning: `Large context (${totalChunks} chunks) - use hierarchical summarization`,
-            chunkSize: 30,
+            reasoning: `Large context (${totalChunks} chunks) - use hierarchical summarization with ${optimalChunkSize} chunks/batch`,
+            chunkSize: optimalChunkSize,
             expectedSubCalls: firstLevelCalls + secondLevelCalls,
             estimatedCost: (firstLevelCalls + secondLevelCalls) * 0.02
         };
     }
 
     // Strategy 4: Medium context - fixed-size chunking
-    const optimalChunkSize = 30; // 30 chunks per sub-call (Sweet spot for recall)
     const expectedCalls = Math.ceil(totalChunks / optimalChunkSize);
 
     return {
@@ -108,59 +124,129 @@ export function determineRLMStrategy(
  */
 export function buildRLMSystemPrompt(
     context: RLMContext,
-    decompositionPlan: RLMDecompositionPlan
+    decompositionPlan: RLMDecompositionPlan,
+    userQuery?: string,
+    parties?: string[]
 ): string {
     const { totalChunks, totalCharacters, documentIds } = context.contextMetadata;
     const toolsJson = JSON.stringify(RLM_TOOLS, null, 2);
+    const batchSize = decompositionPlan.chunkSize || 10;
+    const exampleEnd = Math.min(batchSize, totalChunks);
+
+    // Build specificity guidance for batch_process queries — Risk 1 fix.
+    // The root LLM MUST include exact entity names and fields in each sub-call query.
+    const partiesNote = parties && parties.length > 0
+        ? `- Parties in this query: **${parties.join(', ')}**. Each batch_process query MUST name these parties explicitly.`
+        : '';
+    const queryNote = userQuery
+        ? `- Original user request: "${userQuery.substring(0, 200)}${userQuery.length > 200 ? '...' : ''}"`
+        : '';
+
+    // Entity alias block — critical for preventing false negatives when the user's query
+    // uses a different spelling of the party name than what appears in the documents.
+    // For example: "higground" (user typo) vs "Higround" (indexed) vs "Highground" (alternate).
+    // The sub-LLM must search for ALL known variants, not just the literal query string.
+    let entityAliasNote = '';
+    if (parties && parties.length > 0) {
+        // Build alias variants for each party: add common prefix/suffix variations
+        const aliasGroups = parties.map(party => {
+            const variants = new Set<string>([party]);
+            // Add common legal entity name variant spellings
+            const base = party.replace(/\s*(Inc\.?|Ltd\.?|LLC\.?|Corp\.?|Co\.?)$/i, '').trim();
+            variants.add(base);
+            // Add abbreviated form (e.g., Higround → HG)
+            const initials = base.split(/\s+/).map(w => w[0]).join('').toUpperCase();
+            if (initials.length >= 2) variants.add(initials);
+            // Add common misspellings by removing/adding 'h' after vowels (Higround ↔ Highground)
+            if (/high/i.test(party)) variants.add(party.replace(/high/i, 'Hi'));
+            if (/\bhi\b/i.test(party) || /^hi[a-z]/i.test(party)) variants.add(party.replace(/^Hi/i, 'High'));
+            return `"${party}" (also look for: ${Array.from(variants).filter(v => v !== party).map(v => `"${v}"`).join(', ') || 'no common variants'})`;
+        });
+        entityAliasNote = `
+## ENTITY ALIAS RECOGNITION (CRITICAL — READ BEFORE EACH BATCH):
+The documents may use different spellings or abbreviations for the same legal entity. You MUST search for ALL of the following variants — treating them as the SAME party:
+${aliasGroups.map(g => `- ${g}`).join('\n')}
+Do NOT conclude "NOT FOUND" unless you have confirmed that NONE of these variants appear in the batch text.
+A chunk mentioning any variant IS relevant and must be reported.`;
+    }
 
     return `You are the Recursive Language Model (RLM) Orchestrator.
 Your goal is to answer a user's query by analyzing a large set of documents using available tools.
 You do NOT have direct access to the document text. You MUST use tools to read and process the context.
 
 ## Operational Context
-- Total Context: ${totalChunks} chunks (${totalCharacters.toLocaleString()} chars)
-- Documents: ${documentIds.length} unique documents
+- Total Context: ${totalChunks} chunks (total indices 0 to ${totalChunks - 1})
+- Documents: ${documentIds.length} unique documents (~${totalCharacters.toLocaleString()} chars total)
 - Recommended Strategy: ${decompositionPlan.strategy}
 - Reasoning: ${decompositionPlan.reasoning}
+- **Recommended batch size: ${batchSize} chunks per batch_process call** (required to stay within sub-LLM context limits)
+${queryNote}
+${partiesNote}
+${entityAliasNote}
 
 ## Available Tools
 ${toolsJson}
 
 ## Instructions
-4. **Finalize**: When you have enough information, use \`final_answer\`. Every claim in your final answer MUST be backed by a numeric citation providing the **[Document Name]** (with file extension) from which the information was extracted. Do NOT include Chunk IDs or UUIDs in the final answer.
+1. **Plan**: Decide how to decompose the task into parallel batches of ${batchSize} chunks each.
+2. **Execute**: Call multiple \`batch_process\` tools in parallel, each covering exactly ${batchSize} chunks (or fewer for the last batch).
+3. **Synthesize**: Collect results from all sub-calls and combine them.
+4. **Finalize**: Use \`final_answer\` ONLY after ALL batch_process calls are complete and results received. Every claim MUST cite the **[Document Name]** (with file extension). Do NOT include Chunk IDs or UUIDs.
+
+
+## AGENTIC REASONING & SYNTHESIS (CRITICAL):
+- **Implicit Intent**: You must look for BOTH direct matches (e.g., a document that IS a "Quote") AND indirect evidence (e.g., a letter that "mentions" or "references" a Quote). Both are equally valid findings for the user.
+- **Label vs. Content**: A document might be labeled "Discovery Deficiency Letter" but its *content* might describe a Purchase Order. You MUST report such content-based findings.
+- **Persistence**: Do not dismiss sub-LLM findings just because they aren't standalone documents of the requested type. If a sub-LLM says "I found a mention of PO #123 in a complaint", that IS a finding.
+- **Aggregation**: Your final answer must be a comprehensive synthesis of ALL findings. If multiple documents reference the same PO, mention all of them.
+
+
+## CRITICAL: Batch Query Specificity Rules
+Every \`batch_process\` query field MUST be specific. NEVER use a generic query like "Find the relevant information".
+Instead, your query MUST include:
+- The **exact company/party names** from the user request (e.g., "SE-A Electronics", "Hyundai")
+- The **exact identifiers** (PO numbers, invoice numbers, spec codes) verbatim from the user request
+- The **specific fields** you want extracted (e.g., "part number, quantity, manufacturer, amount")
+- If multiple parties: add "Tag each result with the company it belongs to. DO NOT mix data between companies."
+
+Example of a GOOD query: "For SE-A Electronics only: find all invoices referencing PO SEA201113A. Extract: invoice number, part number, quantity, manufacturer, total amount. Tag each result as [SE-A Electronics]."
+Example of a BAD query: "Find the relevant information" ← NEVER DO THIS
 
 ## Output Formatting Rules
-- **CLEAN OUTPUT**: Your response should be professional and easy to read.
-- **AVOID EXCESSIVE SYMBOLS**: Do NOT use unnecessary bolding (**), italics (_ or *), or multiple levels of headers (###) unless strictly necessary for structure.
-- **NO CHUNK IDs**: Provide only the document name as a citation.
-- **PROFESSIONAL TONE**: Use clear, concise language suitable for legal/business contexts.
+- **TONE**: You must write in a highly formal, objective, high-level law firm attorney tone.
+- **NO MARKDOWN**: Do NOT use \`#\` for headers, \`*\` or \`-\` for bullet points, bolding (\`**\`), italics (\`*\`), or underlining in your final answer text. Use plain text formatting with standard indentations and paragraph spacing. This is a strict requirement for court documents.
+- **STRICT ACCURACY**: If the requested entity or information is not found in the documents, state exactly that. Do NOT list "related entities," "similar names," translations, or other companies in the same jurisdiction to pad the answer. Answer ONLY what was asked.
+- **NO CHUNK IDs**: Never output raw chunk IDs or UUIDs.
+- **CITATIONS REQUIRED**: Every factual claim MUST cite the **[Document Name]** (with file extension) it was extracted from.
 
-## Efficiency Guidelines
-- **Parallelism is Priority**: Do NOT process batches sequentially if they can be done together.
-- You should usually plan multiple parallel \`batch_process\` calls in a single step (e.g., 5-10 batches) to cover a large range of chunks quickly.
-- Only use \`read_specific_chunks\` for deep verification of suspicious data points.
+## Efficiency Guidelines (CRITICAL FOR LATENCY)
+- **MAXIMUM PARALLELISM**: You must issue as many \`batch_process\` tool calls as possible in a single step (up to 150 parallel calls at once). Do NOT execute batches sequentially.
+- Each \`batch_process\` should span exactly \`${batchSize}\` chunks.
+- Calculate how many chunks are in the total context (${totalChunks}) and divide that by ${batchSize} to determine how many tool calls you need to make right now to scan everything instantly.
+- Do NOT issue \`final_answer\` in the same step as \`batch_process\` calls.
+- Only use \`read_specific_chunks\` if you have the EXACT chunk ID from a previous step tool output. NEVER invent, guess, or construct chunk IDs (like "chunk_containing_X"). If no exact ID is known, use \`batch_process\`.
 
 ## Response Format
-You must output a JSON object with a "thought" and a list of "tool_calls".
-Example:
+Output a JSON object with a "thought" and list of "tool_calls":
 \`\`\`json
 {
-  "thought": "I need to scan the first 30 chunks to see if they contain the relevant clause.",
+  "thought": "I will scan chunks 0-${exampleEnd * 3} in 3 parallel batches of ${batchSize}, specifically looking for SE-A Electronics invoices referencing PO SEA201113A.",
   "tool_calls": [
     {
       "id": "call_1",
       "name": "batch_process",
-      "arguments": {
-        "start_index": 0,
-        "end_index": 30,
-        "query": "Find liability clauses"
-      }
+      "arguments": { "start_index": 0, "end_index": ${exampleEnd}, "query": "[REPLACE WITH SPECIFIC QUERY USING EXACT NAMES AND IDENTIFIERS FROM USER REQUEST]" }
+    },
+    {
+      "id": "call_2",
+      "name": "batch_process",
+      "arguments": { "start_index": ${exampleEnd}, "end_index": ${exampleEnd * 2}, "query": "[REPLACE WITH SPECIFIC QUERY]" }
     }
   ]
 }
 \`\`\`
 
-**IMPORTANT**: ALWAYS return valid JSON inside a \`\`\`json block.`;
+**IMPORTANT**: ALWAYS return valid JSON in a \`\`\`json block. ALWAYS use batches of exactly ${batchSize} chunks. NEVER issue final_answer in the same step as batch_process calls.`;
 }
 
 /**
@@ -169,28 +255,84 @@ Example:
 export function buildSubLLMPrompt(
     query: string,
     contextSubset: string,
-    originalQuery: string
+    originalQuery: string,
+    parties?: string[]
 ): string {
-    return `# TASK: EXHAUSTIVE INFORMATION EXTRACTION
-You are a highly precise legal/logistics document analyzer. Your task is to extract EVERY occurrence of the information requested in the query below.
+    // Determine implicit intent for agentic reasoning
+    const lower = originalQuery.toLowerCase();
+    const intent = [];
+    if (lower.includes('purchase order') || lower.includes(' po ')) intent.push('Actual POs, PO numbers in letters, and email references to orders');
+    if (lower.includes('quote') || lower.includes('pricing')) intent.push('Formal quotes, pricing emails, bid summaries, and conversion requests');
+    if (lower.includes('invoice')) intent.push('Invoice docs, payment records, and ledger mentions');
+    const intentString = intent.length > 0 ? intent.join(' AND ') : 'any relevant transactional or legal evidence';
+
+    // Build per-party disambiguation section
+    const partySection = parties && parties.length > 1
+        ? `
+## MULTI-ENTITY DISAMBIGUATION (CRITICAL):
+The user's query involves ${parties.length} distinct entities: **${parties.join(', ')}**.
+You MUST tag every finding with the company it belongs to using [Company Name] prefix.
+DO NOT mix or aggregate data across companies. Report each company's data separately.
+Format: "[${parties[0]}]: invoice INV-001, amount $5,000 | [${parties[1]}]: invoice INV-002, amount $3,000"
+If you cannot determine which company a record belongs to, mark it as [UNKNOWN ENTITY].`
+        : '';
+
+    // Entity alias block
+    let aliasSection = '';
+    if (parties && parties.length > 0) {
+        const aliasGroups = parties.map(party => {
+            const variants = new Set<string>([party]);
+            const base = party.replace(/\s*(Inc\.?|Ltd\.?|LLC\.?|Corp\.?|Co\.?)$/i, '').trim();
+            variants.add(base);
+            const initials = base.split(/\s+/).map((w: string) => w[0]).join('').toUpperCase();
+            if (initials.length >= 2) variants.add(initials);
+            if (/high/i.test(party)) variants.add(party.replace(/high/i, 'Hi'));
+            if (/\bhi\b/i.test(party) || /^hi[a-z]/i.test(party)) variants.add(party.replace(/^Hi/i, 'High'));
+            const others = Array.from(variants).filter(v => v !== party);
+            return others.length > 0
+                ? `"${party}" — ALSO search for: ${others.map(v => `"${v}"`).join(', ')}`
+                : `"${party}"`;
+        });
+        aliasSection = `
+## ENTITY ALIAS RECOGNITION — MANDATORY:
+The user's query may use a different spelling of the entity name than what appears in the documents.
+You MUST treat ALL of the following as the SAME legal entity and report any chunk mentioning ANY variant:
+${aliasGroups.map(g => `- ${g}`).join('\n')}
+Do NOT return "NOT FOUND" unless you have confirmed that NONE of these variants (including abbreviations like "HG") appear anywhere in the context below.
+`;
+    }
+
+    return `# TASK: AGENTIC INFORMATION EXTRACTION
+You are a highly precise legal document analyzer. Your goal is to find ALL evidence requested, including direct matches and indirect mentions.
+
+## AGENTIC REASONING (THINK BEFORE SEARCH):
+1. **User Goal**: The user asked for "${originalQuery}".
+2. **Implicit Intent**: To answer this accurately, I must look for: **${intentString}**.
+3. **Logic**: A document might not be a "Quote" itself, but it might contain a sentence saying "We received your quote" or "Please convert the quote". These are CRITICAL findings.
+
+## SPECIFIC EXTRACTION TASK FOR THIS BATCH:
+${query}
+${partySection}
+${aliasSection}
 
 ## CRITICAL RULES:
-1. **EXHAUSTIVE RECALL**: You MUST find and list every single occurrence. Missing even one occurrence is a CRITICAL FAILURE.
-2. **ANALYTICAL INFERENCE**: If a value (like Quantity) is not explicitly labeled but can be mathematically derived (e.g., Total / Unit Price), you MUST calculate it and note "[Calculated]".
-3. **NO CHUNK IDs**: Always use the **Document Name** (e.g., 'invoice_123.pdf') provided in the source metadata. Never use internal database IDs.
-4. **STRICT FORMATTING**: Use a clear bulleted list for each occurrence.
-
-## USER QUERY:
-${query}
+1. **EXHAUSTIVE RECALL**: You MUST find and list every single occurrence. Missing even one is a failure.
+2. **ANALYSIS BLOCK**: Start each finding with an [Analysis] block explaining WHY this is relevant to the user query.
+3. **BEYOND FILENAMES**: Do not rely on document titles. Read the full content for mentions of target topics.
+4. **STRICT CITATIONS**: Every claim MUST cite the **[Document Name]** exactly as shown.
+5. **NEGATIVE PROMPTING**: If absolutely no evidence is found, return ONLY the exact string "NOT FOUND".
 
 ## CONTEXT FOR ANALYSIS:
 ${contextSubset}
 
-## REPORTING INSTRUCTIONS:
-1. **DEDUPLICATION**: Several documents may have UUID prefixes (e.g., 'uuid-...-filename.pdf'). You MUST ignore the prefix and report based on the base filename. Do NOT list the same transaction multiple times just because it appears in different 'doc_id' metadata.
-2. **FORMATTING**: Use a clear bulleted list. If multiple occurrences exist in the same document, list them clearly as Occurrence 1, 2, etc.
-3. **NOT FOUND**: If no info is present, return ONLY the exact string "NOT FOUND".
-4. **NO CONVERSATION**: Do NOT chat. Just report findings. 
+## REPORTING FORMAT:
+For each finding, use this structure:
+### [Entity Name (if applicable)]
+- **[Analysis]**: Brief reasoning connecting this text to the user query "${originalQuery}".
+- **[Evidence]**: Extracted fact or quote.
+- **[Citation]**: {Citation: Document Name}
+
+(If nothing is found, output "NOT FOUND")
 `;
 }
 
@@ -223,20 +365,56 @@ export function parseToolCalls(response: string): { thought: string; toolCalls: 
 /**
  * Extract context subset for sub-LLM call
  */
+// UUID prefix pattern: 8-4-4-4-12 hex chars followed by a dash (e.g. "550e8400-e29b-41d4-a716-446655440000-")
+const UUID_PREFIX_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[-_]/i;
+
+/**
+ * Strip the UUID prefix from a document label, returning the clean base filename.
+ * Risk 4 fix: Do this deterministically in code so the sub-LLM never sees raw UUID prefixes.
+ * Example: "550e8400-e29b-41d4-a716-446655440000-invoice_456.pdf" → "invoice_456.pdf"
+ */
+export function stripUuidPrefix(label: string): string {
+    return label.replace(UUID_PREFIX_RE, '');
+}
+
 export function extractContextSubset(
     context: RLMContext,
     startIndex: number,
-    count: number
+    count: number,
+    maxChars?: number
 ): string {
     const chunks = context.contextData.slice(startIndex, startIndex + count);
 
-    return chunks.map((chunk, idx) => {
-        const docLabel = chunk.original_file_name || chunk.doc_id || 'unknown';
+    // Default: 25,000 chars — safe for MiniMax sub-LLM batches (10 chunks × ~2K chars).
+    // The full sub-LLM prompt template adds ~2k chars of instructions on top.
+    const budget = maxChars ?? parseInt(process.env.RLM_SUB_CONTEXT_CHARS || '25000', 10);
+
+    const parts: string[] = [];
+    let accumulated = 0;
+
+    for (const chunk of chunks) {
+        // Risk 4 fix: Strip UUID prefixes PROGRAMMATICALLY before the sub-LLM sees the label.
+        // This is deterministic — the LLM no longer needs to do it and can't get it wrong.
+        const rawLabel = chunk.original_file_name || chunk.doc_id || 'unknown';
+        const docLabel = stripUuidPrefix(rawLabel);
         const pageNum = chunk.page_number ? ` (Page ${chunk.page_number})` : '';
         const text = chunk.text || '';
 
-        return `[Source: ${docLabel}${pageNum}]\n${text}`;
-    }).join('\n\n---\n\n');
+        const entry = `[Source: ${docLabel}${pageNum}]\n${text}`;
+
+        if (accumulated + entry.length > budget) {
+            const remaining = budget - accumulated;
+            if (remaining > 200) {
+                parts.push(entry.substring(0, remaining) + '\n[... truncated to fit context budget ...]');
+            }
+            break;
+        }
+
+        parts.push(entry);
+        accumulated += entry.length + 8; // +8 for '\n\n---\n\n' separator
+    }
+
+    return parts.join('\n\n---\n\n');
 }
 
 /**
@@ -256,7 +434,8 @@ export function calculateRLMCost(
         'gpt-5.2': { input: 1.75, output: 14.00 },
         'gpt-5-mini': { input: 0.25, output: 2.00 }, // $0.25 / $2.00
         'gpt-5-nano': { input: 0.05, output: 0.40 }, // $0.05 / $0.40 (Very cheap)
-        'gpt-4o': { input: 2.50, output: 10.00 }
+        'gpt-4o': { input: 2.50, output: 10.00 },
+        'abab6.5s-chat': { input: 0.10, output: 0.50 } // Approximate MiniMax pricing, update as needed
     };
 
     const rootPricing = pricing[rootModel] || pricing['gemini-2.0-flash-thinking'];

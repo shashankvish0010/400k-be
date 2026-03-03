@@ -7,7 +7,7 @@
 /**
  * Supported AI client types
  */
-export type AIClientType = 'gpt' | 'gemini' | 'claude';
+export type AIClientType = 'gpt' | 'gemini' | 'claude' | 'minimax';
 
 /**
  * AI Client Configuration

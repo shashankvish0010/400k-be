@@ -1,29 +1,40 @@
 /**
  * Redis Connection Factory
- * 
- * Provides properly configured ioredis connection instances for BullMQ
- * Follows Redis best practices: https://redis.io/docs/latest/develop/reference/clients/
- * Follows BullMQ connection docs: https://docs.bullmq.io/guide/connections
- * 
- * Features:
- * - Connection pooling with proper limits
- * - TCP keepalive configuration
- * - Appropriate timeouts for remote Redis
- * - Retry strategy with exponential backoff
- * - Connection health monitoring
- * - Shared connection instances for better resource usage
+ *
+ * Provides properly configured ioredis connection instances for BullMQ.
+ * Built for cloud-hosted Redis (RedisLabs, Upstash, ElastiCache) where:
+ *   - TCP connections are silently dropped by load balancers after ~60-120s of idle
+ *   - Network latency can be 10-50ms per command
+ *   - Transient disconnects (ECONNRESET, ETIMEDOUT) are common
+ *
+ * Enterprise SaaS practices implemented:
+ *  1. Aggressive TCP keep-alive (10s) to survive cloud LB idle timeouts
+ *  2. Disabled offline queue → fail-fast instead of accumulating timed-out cmds
+ *  3. Jittered exponential backoff retry strategy (prevents thundering herd)
+ *  4. maxRetriesPerRequest: null → required by BullMQ, it owns retry logic
+ *  5. reconnectOnError covers all transient network error codes
+ *  6. Separate factory function so each caller (Queue, Worker, QueueEvents)
+ *     can get a fresh ioredis-compatible config without sharing socket state
+ *
+ * References:
+ *  - https://docs.bullmq.io/guide/connections
+ *  - https://github.com/redis/ioredis/blob/master/API.md
+ *  - https://redis.io/docs/latest/develop/reference/clients/
  */
 
 import { ConnectionOptions } from 'bullmq';
 import logger from '../utils/logger';
 
-// Shared connection instance (singleton pattern)
+// ─── Singleton cache ──────────────────────────────────────────────────────────
+// We cache a single config object (not a socket). BullMQ creates its own
+// ioredis instances internally – we just hand it the options bag.
 let sharedConnection: ConnectionOptions | null = null;
 
-/**
- * Parse Redis URL into connection options
- */
-function parseRedisUrl(redisUrl: string, useTlsFlag: boolean): {
+// ─── URL parser ───────────────────────────────────────────────────────────────
+function parseRedisUrl(
+  redisUrl: string,
+  useTlsFlag: boolean
+): {
   host: string;
   port: number;
   username?: string;
@@ -31,10 +42,9 @@ function parseRedisUrl(redisUrl: string, useTlsFlag: boolean): {
   tls?: Record<string, unknown>;
 } {
   const url = new URL(redisUrl);
-  const isRediss = url.protocol === 'rediss:';
-  const useTls = useTlsFlag || isRediss;
-  
-  const connection: {
+  const useTls = useTlsFlag || url.protocol === 'rediss:';
+
+  const conn: {
     host: string;
     port: number;
     username?: string;
@@ -44,23 +54,15 @@ function parseRedisUrl(redisUrl: string, useTlsFlag: boolean): {
     host: url.hostname,
     port: url.port ? parseInt(url.port, 10) : 6379
   };
-  
-  if (url.username) {
-    connection.username = url.username;
-  }
-  if (url.password) {
-    connection.password = url.password;
-  }
-  if (useTls) {
-    connection.tls = {};
-  }
-  
-  return connection;
+
+  if (url.username) conn.username = decodeURIComponent(url.username);
+  if (url.password) conn.password = decodeURIComponent(url.password);
+  if (useTls) conn.tls = {};
+
+  return conn;
 }
 
-/**
- * Get Redis connection configuration from environment variables
- */
+// ─── Base connection from env ─────────────────────────────────────────────────
 function getBaseConnection(): {
   host: string;
   port: number;
@@ -78,9 +80,9 @@ function getBaseConnection(): {
       logger.warn('⚠️ Failed to parse REDIS_URL; falling back to env host/port', err);
     }
   }
-  
+
   logger.warn('⚠️ REDIS_URL not set, falling back to REDIS_HOST/REDIS_PORT');
-  const connection: {
+  const conn: {
     host: string;
     port: number;
     username?: string;
@@ -90,110 +92,150 @@ function getBaseConnection(): {
     host: process.env.REDIS_HOST || 'localhost',
     port: parseInt(process.env.REDIS_PORT || '6379', 10)
   };
-  
-  if (process.env.REDIS_PASSWORD) {
-    connection.password = process.env.REDIS_PASSWORD;
-  }
-  if (process.env.REDIS_USERNAME) {
-    connection.username = process.env.REDIS_USERNAME;
-  }
-  if (useTlsFlag) {
-    connection.tls = {};
-  }
-  
-  return connection;
+
+  if (process.env.REDIS_PASSWORD) conn.password = process.env.REDIS_PASSWORD;
+  if (process.env.REDIS_USERNAME) conn.username = process.env.REDIS_USERNAME;
+  if (useTlsFlag) conn.tls = {};
+
+  return conn;
 }
 
+// ─── Jitter helper ───────────────────────────────────────────────────────────
 /**
- * Get properly configured ioredis connection options for BullMQ
- * 
- * Configuration follows Redis best practices and BullMQ requirements:
- * - maxRetriesPerRequest: null (REQUIRED by BullMQ - it manages retries internally)
- * - enableOfflineQueue: false (prevents timeout issues with queued commands)
- * - lazyConnect: true (better connection management)
- * - keepAlive: 300000 (5 minutes TCP keepalive)
- * - connectTimeout: 20000 (20s connection timeout)
- * - commandTimeout: 60000 (60s command timeout for remote Redis with network latency)
- * - retryStrategy: exponential backoff with max 3 retries
- * - reconnectOnError: reconnect on network errors
+ * Add ±25% random jitter to a delay to prevent thundering-herd reconnect storms
+ * when many workers reconnect at the same time after an outage.
+ */
+function withJitter(delayMs: number): number {
+  const jitter = delayMs * 0.25 * (Math.random() * 2 - 1); // ±25%
+  return Math.round(delayMs + jitter);
+}
+
+// ─── Main factory ─────────────────────────────────────────────────────────────
+/**
+ * Returns ioredis-compatible connection options for BullMQ.
+ *
+ * Cloud Redis connection settings:
+ *
+ *  keepAlive: 10 000 ms (10 s)
+ *    AWS/GCP/Azure load balancers silently kill TCP connections idle for
+ *    60-120 s. A 10-second TCP keepalive packet ensures the connection is
+ *    never considered idle by the LB, preventing silent drops that cause
+ *    "Command timed out" errors.
+ *
+ *  enableOfflineQueue: false
+ *    When a disconnect occurs, disabling the queue makes ioredis immediately
+ *    reject pending commands instead of buffering them. This surfaces
+ *    failures early so BullMQ can retry via its own mechanism, rather than
+ *    accumulating commands that all time out at once.
+ *
+ *  maxRetriesPerRequest: null
+ *    REQUIRED by BullMQ. BullMQ owns job-level retry logic; ioredis must
+ *    not interfere by retrying individual commands.
+ *
+ *  retryStrategy: jittered exponential backoff, max 8 retries
+ *    Reconnects with delays of ~200ms → ~400ms → ~800ms … up to ~20s,
+ *    with ±25% jitter to spread reconnect storms across time.
+ *
+ *  commandTimeout: 30 000 ms (30 s, env-overridable)
+ *    Time to wait for a Redis command response. 30 s is generous for cloud
+ *    Redis latency (typically <50ms) while still catching genuine stalls.
+ *
+ *  connectTimeout: 20 000 ms (20 s, env-overridable)
+ *    Time allowed to establish the TCP connection on startup.
  */
 export function getBullMQConnection(): ConnectionOptions {
-  // Return cached connection if available
   if (sharedConnection) {
     return sharedConnection;
   }
 
   const baseConnection = getBaseConnection();
-  
-  // Configure ioredis options following best practices
-  // Reference: https://github.com/redis/ioredis/blob/master/API.md#new-redisport-host-options
-  // BullMQ docs: https://docs.bullmq.io/guide/connections
-  // Note: Using 'any' type to allow all ioredis options that BullMQ passes through
+
   const connectionOptions: any = {
     ...baseConnection,
-    // CRITICAL: BullMQ REQUIRES maxRetriesPerRequest to be null
-    // BullMQ manages retries internally, so this must be null
-    // See: https://docs.bullmq.io/guide/connections#connection-options
+
+    // ── BullMQ requirement ───────────────────────────────────────────────────
+    // null → BullMQ manages retries; ioredis must not retry commands itself
     maxRetriesPerRequest: null,
-    
-    // Enable ready check to ensure connection is ready before commands
+
+    // ── Stability ────────────────────────────────────────────────────────────
+    // Verify connection is ready before accepting commands
     enableReadyCheck: true,
-    
-    // CRITICAL: Disable offline queue to prevent timeout issues
-    // When enabled, commands are queued when connection is down, causing timeouts
-    enableOfflineQueue: true,
-    
-    // Connect immediately (not lazy) to ensure connection is ready before commands
-    // This prevents "Command timed out" errors when workers start
+
+    // ── Fail-fast (prevents "Command timed out" accumulation) ────────────────
+    // Reject commands immediately when disconnected; don't queue them.
+    // This is the #1 fix for bulk "Command timed out" storms.
+    enableOfflineQueue: false,
+
+    // ── TCP keep-alive (prevents silent drops by cloud LBs) ─────────────────
+    // Send a TCP keepalive packet every 10 seconds.
+    // AWS ELB / RedisLabs idle timeout is typically 60-120s; 10s is safe.
+    keepAlive: parseInt(process.env.REDIS_KEEP_ALIVE_MS || '10000', 10),
+
+    // ── Lazy connect: MUST be false for BullMQ workers ───────────────────────
+    // With lazyConnect: true, ioredis does NOT auto-reconnect after a disconnect.
+    // BullMQ's waitForJob (BZPOPMIN blocking command) would then loop endlessly
+    // with "Stream isn't writeable and enableOfflineQueue options is false".
+    // lazyConnect: false ensures ioredis reconnects automatically via retryStrategy.
     lazyConnect: false,
-    
-    // TCP keepalive: 5 minutes (300000ms)
-    // Prevents connection from being closed by network infrastructure
-    keepAlive: 300000,
-    
-    // Connection timeout: 30 seconds (increased for remote Redis)
-    // Time to wait for initial connection
-    connectTimeout: parseInt(process.env.REDIS_CONNECT_TIMEOUT || '30000', 10),
-    
-    // Command timeout: 60 seconds (increased from 30s for remote Redis)
-    // Time to wait for command response (accounts for network latency)
-    // CRITICAL: This must be set high enough for slow network connections
-    commandTimeout: parseInt(process.env.REDIS_COMMAND_TIMEOUT || '60000', 10),
-    
-    // Retry strategy: exponential backoff with max 3 retries
-    retryStrategy: (times: number) => {
-      if (times > 3) {
-        return null; // Stop retrying after 3 attempts
+
+    // ── Timeouts ─────────────────────────────────────────────────────────────
+    connectTimeout: parseInt(process.env.REDIS_CONNECT_TIMEOUT || '20000', 10),
+    commandTimeout: parseInt(process.env.REDIS_COMMAND_TIMEOUT || '30000', 10),
+
+    // ── Retry strategy: jittered exponential backoff ─────────────────────────
+    // Covers transient disconnects. Max 8 retries → ~80s total window.
+    // After that, BullMQ itself handles job-level retries.
+    retryStrategy: (times: number): number | null => {
+      const MAX_RETRIES = parseInt(process.env.REDIS_MAX_RETRIES || '8', 10);
+      if (times > MAX_RETRIES) {
+        logger.error(`❌ Redis connection failed after ${MAX_RETRIES} retries. Giving up.`, {
+          host: baseConnection.host,
+          port: baseConnection.port
+        });
+        return null; // Stop retrying → ioredis emits 'error'
       }
-      // Exponential backoff: 200ms, 400ms, 800ms
-      return Math.min(200 * Math.pow(2, times - 1), 2000);
+      // Exponential backoff: 200ms, 400ms, 800ms … capped at 20s, with jitter
+      const baseDelay = Math.min(200 * Math.pow(2, times - 1), 20000);
+      const delay = withJitter(baseDelay);
+      logger.warn(`⚠️ Redis reconnect attempt ${times}/${MAX_RETRIES} in ${delay}ms`, {
+        host: baseConnection.host,
+        port: baseConnection.port
+      });
+      return delay;
     },
-    
-    // Reconnect on specific network errors
-    reconnectOnError: (err: Error) => {
-      const errorMessage = err.message || String(err);
-      // Reconnect on network errors
-      return errorMessage.includes('ECONNRESET') || 
-             errorMessage.includes('ETIMEDOUT') ||
-             errorMessage.includes('ECONNREFUSED') ||
-             errorMessage.includes('ENOTFOUND');
+
+    // ── Reconnect on transient network errors ────────────────────────────────
+    // These are all transient; they indicate a broken socket, not a logic error.
+    reconnectOnError: (err: Error): boolean => {
+      const msg = err.message || String(err);
+      const shouldReconnect =
+        msg.includes('ECONNRESET') ||
+        msg.includes('ETIMEDOUT') ||
+        msg.includes('ECONNREFUSED') ||
+        msg.includes('ENOTFOUND') ||
+        msg.includes('EPIPE') ||
+        msg.includes('Command timed out');
+      if (shouldReconnect) {
+        logger.warn('⚠️ Redis transient error – triggering reconnect:', {
+          error: msg.substring(0, 200)
+        });
+      }
+      return shouldReconnect;
     }
   };
 
-  // Cache the connection
+  // Cache the options bag (not a socket – BullMQ manages sockets internally)
   sharedConnection = connectionOptions;
-  
-  // #region agent log
-  fetch('http://127.0.0.1:7242/ingest/f9b8c661-8485-4ce1-8916-373fc7c339db',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({location:'redisConnectionFactory.ts:184',message:'Connection options created',data:{commandTimeout:connectionOptions.commandTimeout,connectTimeout:connectionOptions.connectTimeout,lazyConnect:connectionOptions.lazyConnect,enableOfflineQueue:connectionOptions.enableOfflineQueue,maxRetriesPerRequest:connectionOptions.maxRetriesPerRequest,host:baseConnection.host,port:baseConnection.port},timestamp:Date.now(),sessionId:'debug-session',runId:'run1',hypothesisId:'A'})}).catch(()=>{});
-  // #endregion
-  
-  logger.info('✅ BullMQ Redis connection factory initialized', {
+
+  logger.info('✅ BullMQ Redis connection factory initialised', {
     host: baseConnection.host,
     port: baseConnection.port,
     hasTls: !!baseConnection.tls,
     hasUsername: !!baseConnection.username,
-    commandTimeout: connectionOptions.commandTimeout,
-    keepAlive: connectionOptions.keepAlive,
+    keepAliveMs: connectionOptions.keepAlive,
+    commandTimeoutMs: connectionOptions.commandTimeout,
+    connectTimeoutMs: connectionOptions.connectTimeout,
+    enableOfflineQueue: connectionOptions.enableOfflineQueue,
     lazyConnect: connectionOptions.lazyConnect
   });
 
@@ -201,10 +243,11 @@ export function getBullMQConnection(): ConnectionOptions {
 }
 
 /**
- * Reset the shared connection (useful for testing or reconnection)
+ * Reset the shared connection options cache.
+ * Call this when you want the next getBullMQConnection() call to re-read env vars
+ * (useful in tests or after a config change).
  */
 export function resetConnection(): void {
   sharedConnection = null;
-  logger.debug('Redis connection factory reset');
+  logger.debug('🔄 Redis connection factory cache cleared');
 }
-

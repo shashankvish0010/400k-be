@@ -20,6 +20,8 @@ import crypto from 'crypto';
 import { extractStructuredDataFromChunks } from './structuredExtractionService';
 import aiService from './aiService';
 import { ProgressCallback } from '../types/progressTypes';
+import { FEATURE_FLAGS } from '../config/featureFlags';
+import { runCRAGGatekeeper, getCRAGRootSystemPrompt } from './cragGatekeeperService';
 
 /**
  * Response generation options
@@ -87,7 +89,8 @@ export async function generateResponse(
     const routingDecision = await routeToResponseWorkflowCached(
       userQuery,
       ragContext,
-      querySpec
+      querySpec,
+      options.tenantId  // Risk 5 fix: pass tenantId for correct cache scoping
     );
 
     logger.info('🧠 Intelligent routing decision:', {
@@ -187,13 +190,32 @@ export async function generateResponse(
         break;
     }
 
-    // ✅ NEW: Validate and enhance response quality for all response types
-    response.text = await validateAndEnhanceResponse(
-      response.text,
-      userQuery,
-      ragContext,
-      querySpec
-    );
+    // ✅ NEW: Validate and enhance response quality for small-context responses only.
+    // Risk 8 fix: For RLM / MASTER_SLAVE large-context responses, the answer already comes
+    // from comprehensive multi-step document analysis. Re-enhancing with just 5 chunk snippets
+    // risks introducing hallucinations from a tiny, potentially unrelated context sample.
+    // Only enhance if context is small enough that a single-pass LLM can reliably verify it.
+    const ENHANCE_MAX_CHUNKS = parseInt(process.env.RESPONSE_ENHANCE_MAX_CHUNKS || '50', 10);
+    if (ragContext.chunks.length <= ENHANCE_MAX_CHUNKS) {
+      response.text = await validateAndEnhanceResponse(
+        response.text,
+        userQuery,
+        ragContext,
+        querySpec
+      );
+    } else {
+      logger.info(`ℹ️ Skipping response enhancement for large context (${ragContext.chunks.length} chunks > ${ENHANCE_MAX_CHUNKS} limit) to prevent hallucination risk.`);
+    }
+
+    // ✅ NEW: Enforce plain text strict formatting by stripping common markdown symbols
+    if (response && typeof response.text === 'string') {
+      response.text = response.text
+        // Remove bold identifiers
+        .replace(/\*\*(.*?)\*\*/g, '$1')
+        .replace(/__(.*?)__/g, '$1')
+        // Remove header hash marks at the start of lines
+        .replace(/^#{1,6}\s+/gm, '');
+    }
 
     const generationTime = Date.now() - startTime;
     logger.info('✅ Response generation complete:', {
@@ -222,13 +244,13 @@ export async function generateResponse(
  * Prioritizes by relevance, deduplicates, and limits size to prevent JSONB issues
  * while preserving the most important information
  */
-function aggregateMasterSlaveSources(
+async function aggregateMasterSlaveSources(
   allChunks: any[],
   llmContextChunkIds: string[],
   responseText: string,
   maxSources: number = 500,
   maxDocumentMatches: number = 200
-): { sources: any[]; documentMatches: any[] } {
+): Promise<{ sources: any[]; documentMatches: any[] }> {
   // Build all sources first
   const allSources = allChunks.map(chunk => ({
     chunk_id: chunk.chunk_id,
@@ -271,6 +293,10 @@ function aggregateMasterSlaveSources(
     responseText,
     useEnhancedRanking: true
   });
+
+  // Apply semantic fallback verification 
+  const { applySemanticFallback } = await import('./helpers/responseHelpers');
+  await applySemanticFallback(documentMatches, responseText);
 
   // Limit documentMatches by relevance tier (keep exact matches and highly relevant)
   const limitedDocumentMatches = (documentMatches as any[])
@@ -326,7 +352,7 @@ async function generateMasterSlaveResponse(
 
   // ✅ OPTIMIZATION: Intelligently aggregate sources and documentMatches
   // This prevents JSONB size issues by prioritizing and limiting before DB save
-  const { sources, documentMatches } = aggregateMasterSlaveSources(
+  const { sources, documentMatches } = await aggregateMasterSlaveSources(
     ragContext.chunks,
     llmContextChunkIds,
     masterSlaveResult.finalResponse,
@@ -525,11 +551,41 @@ async function generateDirectResponse(
     });
   }
 
-  // Build RAG messages with selected (potentially truncated) chunks
+  // ✅ Phase 4: CRAG Gatekeeper (New RAG Pipeline)
+  // If enabled and not an exhaustive query, filter out noisy chunks using a single
+  // efficient MiniMax call before the final response generation.
+  let finalChunksToUse = chunkSelection.selectedChunks;
+  let customSystemPrompt: string | undefined;
+
+  if (FEATURE_FLAGS.ENABLE_CRAG_GATEKEEPER && ragContext.markdownContext) {
+    try {
+      const cragResult = await runCRAGGatekeeper(
+        finalChunksToUse,
+        userQuery,
+        ragContext.markdownContext
+      );
+      finalChunksToUse = cragResult.verifiedChunks;
+
+      // ✅ Phase 5: Citation-Grounded Root Prompt
+      // If chunks were verified by CRAG, use the stricter citation-mandatory prompt
+      // to ensure the Root model only speaks from verified evidence.
+      customSystemPrompt = getCRAGRootSystemPrompt();
+
+      logger.info('🔍 CRAG Phase 4 & 5 applied:', {
+        originalCount: chunkSelection.selectedChunks.length,
+        verifiedCount: finalChunksToUse.length,
+        usingGroundedPrompt: true
+      });
+    } catch (error) {
+      logger.error('⚠️ CRAG Gatekeeper failed, falling back to all chunks:', error);
+    }
+  }
+
+  // Build RAG messages with potentially CRAG-filtered chunks
   const ragMessages = buildRagMessages(
     userQuery,
     {
-      retrievedContexts: chunkSelection.selectedChunks.map(chunk => ({
+      retrievedContexts: finalChunksToUse.map(chunk => ({
         id: chunk.chunk_id || '', // Map chunk_id to id for RagContext
         chunk_id: chunk.chunk_id,
         doc_id: chunk.doc_id,
@@ -541,7 +597,10 @@ async function generateDirectResponse(
         s3_url: chunk.s3_url,
         metadata: chunk.metadata
       })),
-      fullContext: ragContext.context
+      // CRITICAL: We pass fullContext ONLY if CRAG did not run.
+      // If CRAG ran, we want buildRagMessages to reconstruct context from finalChunksToUse.
+      fullContext: customSystemPrompt ? undefined : ragContext.context,
+      systemPrompt: customSystemPrompt
     },
     options.conversationHistory,
     querySpec
@@ -572,12 +631,11 @@ async function generateDirectResponse(
   // Cache the response (quality validation will be applied in generateResponse)
   await setCachedLLMResponse(cacheKey, response.text);
 
-  // Build sources and document matches (use selected chunks, not all chunks)
-  // Note: We use selectedChunks for sources to match what was sent to LLM
-  const sources = await buildSources(chunkSelection.selectedChunks, options.bucket);
+  // Build sources and document matches (use final set of chunks used for generation)
+  const sources = await buildSources(finalChunksToUse, options.bucket);
 
-  // Extract LLM context chunk IDs (from selected chunks that were actually sent)
-  const llmContextChunkIds = chunkSelection.selectedChunks
+  // Extract LLM context chunk IDs (from the final set used for generation)
+  const llmContextChunkIds = finalChunksToUse
     .map(chunk => chunk.chunk_id)
     .filter(Boolean) as string[];
 

@@ -897,6 +897,9 @@ export interface SearchResult {
   topics?: string[];
   case_numbers?: string[];
   language?: string[];
+  // Phase 6 reconstruction flags
+  _reconstructed?: boolean;
+  _segmentCount?: number;
 }
 
 export interface DocumentSearchResult {
@@ -938,6 +941,11 @@ export async function searchChunksByVector(
     const vectorClause = buildVectorClause(queryVector, options.size || 10);
     const body = {
       size: options.size || 10,
+      // ✅ _source exclusion: prevents OS from returning fat/noisy fields.
+      // embedding alone is ~6 KB per chunk × 1,500 chunks = ~9 MB payload per query.
+      _source: {
+        excludes: ['embedding', 's3_url', 'model_version', 'start_index', 'end_index']
+      },
       query: {
         bool: {
           must: [vectorClause],
@@ -977,7 +985,8 @@ export async function searchChunksByVector(
       doc_id: hit._source.doc_id,
       tenant_id: hit._source.tenant_id,
       original_file_name: hit._source.original_file_name,
-      s3_url: hit._source.s3_url,
+      // s3_url excluded (huge expiring pre-signed URL — regenerated from s3_key server-side)
+      // s3_key kept: needed by documentRoutes to generate fresh signed URLs for PDF viewing
       s3_key: hit._source.s3_key,
       text: hit._source.text,
       page_start: hit._source.page_start,
@@ -986,11 +995,18 @@ export async function searchChunksByVector(
       section_title: hit._source.section_title,
       clause_number: hit._source.clause_number,
       source_context: hit._source.source_context,
-      start_index: hit._source.start_index,
-      end_index: hit._source.end_index,
-      model_version: hit._source.model_version,
+      // start_index, end_index, model_version excluded from _source
       created_at: hit._source.created_at,
       score: hit._score,
+      // ✅ Entity fields — essential for Markdown header, ACE matching, Jina enrichment
+      judiciary: hit._source.judiciary,
+      parties: hit._source.parties,
+      dates: hit._source.dates,
+      jurisdictions: hit._source.jurisdictions,
+      case_names: hit._source.case_names,
+      topics: hit._source.topics,
+      case_numbers: hit._source.case_numbers,
+      language: hit._source.language,
       ...(options.includeMetadata && { metadata: hit._source })
     }));
 
@@ -1097,6 +1113,10 @@ export async function searchChunksByText(
   // This ensures we get all attached documents' chunks regardless of search match
   const body = {
     size: options.size || 1000,  // Increase size to get all chunks
+    // ✅ _source exclusion: skip fat fields not needed post-retrieval
+    _source: {
+      excludes: ['embedding', 's3_url', 's3_key', 'model_version', 'start_index', 'end_index']
+    },
     query: {
       bool: {
         should: [
@@ -1129,7 +1149,8 @@ export async function searchChunksByText(
     doc_id: hit._source.doc_id,
     tenant_id: hit._source.tenant_id,
     original_file_name: hit._source.original_file_name,
-    s3_url: hit._source.s3_url,
+    // s3_url excluded (huge expiring pre-signed URL — regenerated from s3_key server-side)
+    // s3_key kept: needed by documentRoutes to generate fresh signed URLs for PDF viewing
     s3_key: hit._source.s3_key,
     text: hit._source.text,
     page_start: hit._source.page_start,
@@ -1138,9 +1159,7 @@ export async function searchChunksByText(
     section_title: hit._source.section_title,
     clause_number: hit._source.clause_number,
     source_context: hit._source.source_context,
-    start_index: hit._source.start_index,
-    end_index: hit._source.end_index,
-    model_version: hit._source.model_version,
+    // start_index, end_index, model_version excluded from _source
     created_at: hit._source.created_at,
     score: hit._score || 1.0,  // Default score if no match
     // Entity fields
@@ -1991,6 +2010,10 @@ export async function searchChunksHybrid(
 
     const body = {
       size: finalSize,
+      // ✅ _source exclusion: prevents OS from returning embedding (~6 KB/chunk) and other fat fields
+      _source: {
+        excludes: ['embedding', 's3_url', 'model_version', 'start_index', 'end_index']
+      },
       query: {
         bool: {
           ...queryClause.bool,
@@ -2248,7 +2271,8 @@ export async function searchChunksHybrid(
       doc_id: hit._source.doc_id,
       tenant_id: hit._source.tenant_id,
       original_file_name: hit._source.original_file_name,
-      s3_url: hit._source.s3_url,
+      // s3_url excluded (huge expiring pre-signed URL — regenerated from s3_key server-side)
+      // s3_key kept: needed by documentRoutes to generate fresh signed URLs for PDF viewing
       s3_key: hit._source.s3_key,
       text: hit._source.text,
       page_start: hit._source.page_start,
@@ -2257,9 +2281,7 @@ export async function searchChunksHybrid(
       section_title: hit._source.section_title,
       clause_number: hit._source.clause_number,
       source_context: hit._source.source_context,
-      start_index: hit._source.start_index,
-      end_index: hit._source.end_index,
-      model_version: hit._source.model_version,
+      // start_index, end_index, model_version excluded from _source
       created_at: hit._source.created_at,
       score: hit._score,
       // Entity fields
@@ -2366,7 +2388,8 @@ export async function searchChunksExhaustive(
   queryText: string,
   options: SearchOptions = {}
 ): Promise<SearchResult[]> {
-  const maxExhaustiveResults = parseInt(process.env.MAX_EXHAUSTIVE_RESULTS || '1000', 10);
+  // ✅ FIX: Respect options.size (up to 5000) instead of falling back to hard-coded 1000
+  const maxExhaustiveResults = options.size || parseInt(process.env.MAX_EXHAUSTIVE_RESULTS || '2000', 10);
 
   try {
     // Apply docId filter from QuerySpec if available
@@ -2420,6 +2443,10 @@ export async function searchChunksExhaustive(
     // Initial search with scroll
     const body = {
       size: Math.min(1000, maxExhaustiveResults), // Scroll batch size
+      // ✅ _source exclusion: skip embedding (~6 KB/chunk) and fat unused fields
+      _source: {
+        excludes: ['embedding', 's3_url', 'model_version', 'start_index', 'end_index']
+      },
       query: {
         bool: {
           should: shouldClauses,
@@ -2538,7 +2565,8 @@ export async function searchChunksExhaustive(
         doc_id: hit._source.doc_id,
         tenant_id: hit._source.tenant_id,
         original_file_name: hit._source.original_file_name,
-        s3_url: hit._source.s3_url,
+        // s3_url excluded (huge expiring pre-signed URL — regenerated from s3_key server-side)
+        // s3_key kept: needed by documentRoutes to generate fresh signed URLs for PDF viewing
         s3_key: hit._source.s3_key,
         text: hit._source.text,
         page_start: hit._source.page_start,
@@ -2547,9 +2575,7 @@ export async function searchChunksExhaustive(
         section_title: hit._source.section_title,
         clause_number: hit._source.clause_number,
         source_context: hit._source.source_context,
-        start_index: hit._source.start_index,
-        end_index: hit._source.end_index,
-        model_version: hit._source.model_version,
+        // start_index, end_index, model_version excluded from _source
         created_at: hit._source.created_at,
         score: hit._score,
         judiciary: hit._source.judiciary,

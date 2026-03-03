@@ -22,23 +22,29 @@ export class RLMPromptGenerator {
     ): string {
         const fields = this.extractRequestedFields(userQuery);
         const entities = this.extractQueryEntities(userQuery);
+        const intent = this.inferImplicitIntent(userQuery);
 
         logger.debug('🎯 Generating extraction prompt', {
             userQuery: userQuery.substring(0, 100),
             fieldsCount: fields.length,
-            partNumbersCount: entities.part_numbers.length
+            intent: intent.evidence_types
         });
 
         // Build focused extraction prompt
         let prompt = '';
 
-        // 1. Clear task definition
-        prompt += `EXTRACTION TASK:\n`;
-        prompt += `Extract the following information from the document text below.\n\n`;
+        // 1. CLEAR TASK & AGENTIC REASONING
+        prompt += `# TASK: AGENTIC INFORMATION EXTRACTION\n`;
+        prompt += `Analyze the document below to find specific evidence for the user's query.\n\n`;
+
+        prompt += `## INTENT REASONING:\n`;
+        prompt += `User Query: "${userQuery}"\n`;
+        prompt += `To answer this accurately, you must find any evidence of: ${intent.evidence_types.join(', ')}.\n`;
+        prompt += `NOTE: This document might not BE the target document, but it might DISCUSS, REFERENCE, or AGGREGATE information about it. Both are valid findings.\n\n`;
 
         // 2. Requested fields
         if (fields.length > 0) {
-            prompt += `FIELDS TO EXTRACT:\n`;
+            prompt += `## FIELDS TO EXTRACT:\n`;
             fields.forEach((field, idx) => {
                 prompt += `${idx + 1}. ${field}\n`;
             });
@@ -46,26 +52,55 @@ export class RLMPromptGenerator {
         }
 
         // 3. Entity filters (e.g., specific part numbers)
-        if (entities.part_numbers.length > 0) {
-            prompt += `FILTER CRITERIA:\n`;
-            prompt += `Only extract data related to: ${entities.part_numbers.join(', ')}\n\n`;
+        if (entities.part_numbers.length > 0 || entities.companies.length > 0) {
+            prompt += `## FILTER CRITERIA:\n`;
+            if (entities.part_numbers.length > 0) prompt += `- Only extract data related to: ${entities.part_numbers.join(', ')}\n`;
+            if (entities.companies.length > 0) prompt += `- Focus on entities: ${entities.companies.join(', ')}\n`;
+            prompt += `\n`;
         }
 
-        // 4. Document context
-        prompt += `DOCUMENT TEXT:\n`;
-        prompt += `${chunkText.substring(0, 2000)}\n\n`;
+        // 4. Document context (Wrapped in clear Markdown)
+        prompt += `## DOCUMENT TEXT FOR ANALYSIS:\n`;
+        prompt += `[--- START DOCUMENT ---]\n`;
+        prompt += `${chunkText.substring(0, 5000)}\n`;
+        prompt += `[--- END DOCUMENT ---]\n\n`;
 
         // 5. Output format instructions
         prompt += this.getOutputFormatInstructions(classification.expectedOutput, fields);
 
         // 6. Critical rules
-        prompt += `\nCRITICAL RULES:\n`;
+        prompt += `\n## CRITICAL RULES:\n`;
+        prompt += `- FIRST THINK: "The user asked for X. Does this document help? Why?" Write this in [Analysis].\n`;
+        prompt += `- BEYOND LABELS: If the user asks for "Quotes", look for pricing emails, bid summaries, or mentions of quotes in letters.\n`;
         prompt += `- If a field is not present in the text, mark it as "Not Found"\n`;
         prompt += `- Extract exact values as they appear (preserve formatting)\n`;
-        prompt += `- If uncertain, include the uncertainty in your response\n`;
-        prompt += `- Cite specific text snippets when possible\n`;
+        prompt += `- Cite specific text snippets as evidence\n`;
 
         return prompt;
+    }
+
+    /**
+     * Infer implicit intent from query
+     */
+    private static inferImplicitIntent(query: string): { evidence_types: string[] } {
+        const lower = query.toLowerCase();
+        const evidence: string[] = [];
+
+        if (lower.includes('purchase order') || lower.includes(' po ')) {
+            evidence.push('Actual Purchase Orders', 'PO numbers in emails', 'Requests for POs', 'PO fulfillment updates');
+        }
+        if (lower.includes('quote') || lower.includes('pricing') || lower.includes('quotation')) {
+            evidence.push('Formal Quotes', 'Pricing emails', 'Price bid references', 'Quote conversion requests');
+        }
+        if (lower.includes('invoice')) {
+            evidence.push('Invoice documents', 'Payment records', 'Invoice numbers in correspondence');
+        }
+
+        if (evidence.length === 0) {
+            evidence.push('Direct mentions of the subject', 'Related transactional data');
+        }
+
+        return { evidence_types: evidence };
     }
 
     /**

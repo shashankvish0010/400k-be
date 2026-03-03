@@ -496,6 +496,24 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
     }
 
     // Fallback to legacy QueryProcessingState
+    // IMPORTANT: BullMQ job IDs have the format "{uuid}-{messageIndex}-{timestamp}"
+    // which is NOT a valid PostgreSQL UUID. Before querying the DB (which has a UUID
+    // column), we must validate the ID is a proper UUID. If it's a BullMQ job ID,
+    // the job simply expired from Redis and the client should treat it as not found.
+    const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (!UUID_REGEX.test(processingId)) {
+      // This is a BullMQ job ID that has expired from Redis — not a legacy DB record
+      logger.warn('Job not found (likely expired from Redis):', {
+        processingId,
+        note: 'BullMQ job ID is not a valid UUID — skipping legacy DB lookup'
+      });
+      return res.status(404).json({
+        success: false,
+        message: 'Job not found. It may have expired from the queue.',
+        data: { processingId }
+      });
+    }
+
     const processing = await processingRepo.findOne({
       where: {
         id: processingId,

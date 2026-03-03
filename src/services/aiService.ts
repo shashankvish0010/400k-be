@@ -342,6 +342,7 @@ function getAdapter(): AIProviderAdapter {
  * - gpt*   → OpenAI adapter
  * - claude → Anthropic adapter
  * - gemini → Gemini adapter
+ * - minimax/abab → MiniMax adapter
  * - otherwise → fall back to AI_TYPE-based adapter
  */
 function getAdapterForModel(model?: string): AIProviderAdapter {
@@ -349,6 +350,7 @@ function getAdapterForModel(model?: string): AIProviderAdapter {
   if (m.startsWith('gpt')) return getAiClient('gpt');
   if (m.includes('claude')) return getAiClient('claude');
   if (m.includes('gemini')) return getAiClient('gemini');
+  if (m.includes('minimax') || m.includes('abab')) return getAiClient('minimax');
   return getAdapter();
 }
 
@@ -2552,7 +2554,7 @@ Response:`;
         // Simple hybrid search (primary for exact matches)
         (async () => {
           const chunks = await searchChunksHybrid(queryVector, effectiveQuery, {
-            size: Math.max(searchOptions.maxResults || 50, 100),
+            size: Math.max(searchOptions.maxResults || 200, 500), // Increased to capture more exact matches
             tenantId: searchOptions.tenantId,
             docId: searchOptions.docId,
             minScore: searchOptions.minScore || 0.6,
@@ -2577,7 +2579,7 @@ Response:`;
           taskPlan: taskPlan,
           tenantId: searchOptions.tenantId,
           docId: searchOptions.docId,
-          maxResults: Math.max(searchOptions.maxResults || 50, 50),
+          maxResults: Math.max(searchOptions.maxResults || 200, 1000), // Increased to match new ACE limits
           minScore: searchOptions.minScore,
           skipACE: false // Always run ACE - it's permanent
         })
@@ -2609,7 +2611,7 @@ Response:`;
         // Simple hybrid search
         (async () => {
           const chunks = await searchChunksHybrid(queryVector, effectiveQuery, {
-            size: Math.max(searchOptions.maxResults || 50, 100),
+            size: Math.max(searchOptions.maxResults || 200, 500), // Increased to capture more matches
             tenantId: searchOptions.tenantId,
             docId: searchOptions.docId,
             minScore: searchOptions.minScore || 0.6,
@@ -2632,7 +2634,7 @@ Response:`;
           taskPlan: taskPlan,
           tenantId: searchOptions.tenantId,
           docId: searchOptions.docId,
-          maxResults: Math.max(searchOptions.maxResults || 50, 50),
+          maxResults: Math.max(searchOptions.maxResults || 200, 1000), // Increased to match new ACE limits
           minScore: searchOptions.minScore,
           skipACE: false // Always run ACE
         })
@@ -2673,7 +2675,7 @@ Response:`;
         taskPlan: taskPlan,
         tenantId: searchOptions.tenantId,
         docId: searchOptions.docId,
-        maxResults: Math.max(searchOptions.maxResults || 50, 100),
+        maxResults: Math.max(searchOptions.maxResults || 200, 1000), // Increased to match new ACE limits
         minScore: searchOptions.minScore,
         skipACE: false // Run ACE for ACE_COMPLEX strategy
       });
@@ -2762,8 +2764,8 @@ Response:`;
 
       const useDynamicLimit = searchOptions.useDynamicLimit !== false; // Default to true
       // Don't limit here - hybrid approach will handle selection and summarization
-      // Set a high limit to ensure all relevant chunks are considered
-      const maxDynamicLimit = searchOptions.maxDynamicLimit || 200; // Increased from 50 to 200
+      // We pass the maximum highly relevant chunks to RLM, capped at 150 for cost-efficiency vs accuracy
+      const maxDynamicLimit = searchOptions.maxDynamicLimit || 150;
 
       if (useDynamicLimit) {
         // Rerank all chunks and filter by score threshold, but don't limit count
@@ -2774,7 +2776,7 @@ Response:`;
           {
             returnAll: true,
             minScore: rerankerMinScore,
-            maxLimit: maxDynamicLimit // High limit - hybrid will decide what to use
+            maxLimit: maxDynamicLimit // Cap at 150 chunks explicitly for RLM
           }
         );
 
@@ -2839,7 +2841,11 @@ Response:`;
 
     // NOW apply diversity-aware chunk selection using reranked scores
     let finalChunks = rerankedChunks;
-    if (rerankedChunks.length > 0 && !isExactMatch) {
+
+    // Skip diversity selection for exact matches OR exhaustive retrieval, to avoid artificially capping deep document analysis
+    const requiresExhaustiveForDiversity = searchOptions.querySpec?.retrievalCharacteristics?.requiresExhaustiveRetrieval === true;
+
+    if (rerankedChunks.length > 0 && !isExactMatch && !requiresExhaustiveForDiversity) {
       finalChunks = await selectDiverseChunks(
         rerankedChunks,
         {
@@ -2849,7 +2855,7 @@ Response:`;
           minDocumentsForDiversity: 3,
           maxDocumentsToAnalyze: 20
         },
-        Math.max(searchOptions.maxResults || 50, 100)
+        Math.max(searchOptions.maxResults || 200, 1000) // Upgraded to 1000 to match new RLM scales
       );
 
       logger.info('🎯 Diversity selection complete:', {

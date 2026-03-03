@@ -53,13 +53,13 @@ app.use(express.urlencoded({ extended: true, limit: '100mb' })); // Parse URL-en
 // Request logging middleware
 app.use((req: Request, res: Response, next: any) => {
   const start = Date.now();
-  
+
   // Log the incoming request
   logger.http(`${req.method} ${req.url}`);
-  
+
   // Override res.end to log response
   const originalEnd = res.end.bind(res);
-  res.end = function(chunk?: any, encoding?: any, cb?: any) {
+  res.end = function (chunk?: any, encoding?: any, cb?: any) {
     const duration = Date.now() - start;
     if (res.statusCode >= 400) {
       logger.error(`${req.method} ${req.url} - ${res.statusCode} - ${duration}ms`);
@@ -70,7 +70,7 @@ app.use((req: Request, res: Response, next: any) => {
     }
     return originalEnd(chunk, encoding, cb);
   };
-  
+
   next();
 });
 
@@ -85,9 +85,9 @@ async function initializeDatabaseWithRetry(maxRetries: number = 3, delayMs: numb
       return;
     } catch (error: any) {
       const errorMessage = error?.message || String(error) || 'Unknown error';
-      const isTimeoutError = errorMessage.includes('timeout') || 
-                            errorMessage.includes('Connection terminated');
-      
+      const isTimeoutError = errorMessage.includes('timeout') ||
+        errorMessage.includes('Connection terminated');
+
       if (attempt < maxRetries) {
         logger.warn(`⚠️ Database connection attempt ${attempt}/${maxRetries} failed, retrying in ${delayMs}ms...`, {
           error: isTimeoutError ? 'Connection timeout' : errorMessage.substring(0, 200),
@@ -112,13 +112,13 @@ async function initializeDatabaseWithRetry(maxRetries: number = 3, delayMs: numb
 initializeDatabaseWithRetry()
   .then(async () => {
     // Note: SQS worker runs on separate dyno via npm run dev:worker
-    
+
     // Optionally start S3 discovery worker
     if (process.env.ENABLE_S3_DISCOVERY_WORKER === 'true') {
       await s3DiscoveryWorker.start();
       logger.info('S3 Discovery Worker started');
     }
-    
+
     // Initialize shared Redis connection manager (for memory and cache services)
     try {
       await getSharedRedisClient();
@@ -127,7 +127,7 @@ initializeDatabaseWithRetry()
       logger.error('❌ Failed to initialize shared Redis connection manager:', error);
       // Continue - services will fall back to DB/in-memory
     }
-    
+
     // Start chat queue workers
     try {
       await startChatWorkers();
@@ -135,7 +135,7 @@ initializeDatabaseWithRetry()
     } catch (error) {
       logger.error('❌ Failed to start chat queue workers:', error);
     }
-    
+
     // Start memory flush cron job
     try {
       startMemoryFlushCron();
@@ -143,7 +143,7 @@ initializeDatabaseWithRetry()
     } catch (error) {
       logger.error('❌ Failed to start memory flush cron:', error);
     }
-    
+
     // Start message flush cron job (write-behind caching)
     try {
       startMessageFlushCron();
@@ -151,7 +151,7 @@ initializeDatabaseWithRetry()
     } catch (error) {
       logger.error('❌ Failed to start message flush cron:', error);
     }
-    
+
     // Start queue cleanup cron job (prevents Redis OOM)
     try {
       startQueueCleanupCron();
@@ -159,7 +159,7 @@ initializeDatabaseWithRetry()
     } catch (error) {
       logger.error('❌ Failed to start queue cleanup cron:', error);
     }
-    
+
     // Start progress cleanup cron job (cleans old BullMQ job progress data)
     try {
       startProgressCleanupCron();
@@ -167,7 +167,7 @@ initializeDatabaseWithRetry()
     } catch (error) {
       logger.error('❌ Failed to start progress cleanup cron:', error);
     }
-    
+
     // Start master-slave cleanup cron job (cleans intermediate results)
     try {
       startMasterSlaveCleanupCron();
@@ -175,7 +175,7 @@ initializeDatabaseWithRetry()
     } catch (error) {
       logger.error('❌ Failed to start master-slave cleanup cron:', error);
     }
-    
+
     // Start RAG cache cleanup cron job (cleans expired cache entries)
     try {
       startRAGCacheCleanupCron();
@@ -183,7 +183,7 @@ initializeDatabaseWithRetry()
     } catch (error) {
       logger.error('❌ Failed to start RAG cache cleanup cron:', error);
     }
-    
+
     // Start Redis memory monitoring (alerts before OOM)
     try {
       startRedisMemoryMonitoring();
@@ -191,7 +191,7 @@ initializeDatabaseWithRetry()
     } catch (error) {
       logger.error('❌ Failed to start Redis memory monitoring:', error);
     }
-    
+
     // Start queue observability monitoring
     try {
       startAlertMonitoring(5 * 60 * 1000); // Check every 5 minutes
@@ -232,7 +232,7 @@ app.get('/health', async (req: Request, res: Response) => {
   } catch (error) {
     redisHealth = 'error';
   }
-  
+
   res.status(200).json({
     status: 'healthy',
     uptime: process.uptime(),
@@ -256,10 +256,10 @@ app.get('/health/redis-persistence', async (req: Request, res: Response) => {
         timestamp: new Date().toISOString()
       });
     }
-    
+
     const health = await getPersistenceHealth(redisClient);
     const statusCode = health.healthy ? 200 : 503;
-    
+
     return res.status(statusCode).json({
       status: health.healthy ? 'healthy' : 'unhealthy',
       ...health
@@ -278,7 +278,7 @@ app.get('/health/redis-persistence', async (req: Request, res: Response) => {
 app.get('/health/memory', (req: Request, res: Response) => {
   const usage = process.memoryUsage();
   const uptime = process.uptime();
-  
+
   res.json({
     memory: {
       heapUsed: `${Math.round(usage.heapUsed / 1024 / 1024)}MB`,
@@ -294,7 +294,7 @@ app.get('/health/memory', (req: Request, res: Response) => {
     },
     environment: {
       nodeEnv: process.env.NODE_ENV || 'development',
-      maxOldSpaceSize: process.env.NODE_OPTIONS?.includes('--max-old-space-size') ? 
+      maxOldSpaceSize: process.env.NODE_OPTIONS?.includes('--max-old-space-size') ?
         process.env.NODE_OPTIONS.match(/--max-old-space-size=(\d+)/)?.[1] + 'MB' : 'default'
     }
   });
@@ -319,7 +319,7 @@ app.use('*', (req: Request, res: Response) => {
 app.use((err: Error, req: Request, res: Response, next: any) => {
   logger.error('Error:', err.message);
   logger.error('Stack:', err.stack);
-  
+
   res.status(500).json({
     error: 'Internal server error',
     message: process.env.NODE_ENV === 'development' ? err.message : 'Something went wrong',
@@ -342,15 +342,15 @@ const server = app.listen(PORT, () => {
 // Graceful shutdown handler
 const gracefulShutdown = async (signal: string) => {
   logger.info(`\n🛑 Received ${signal}, starting graceful shutdown...`);
-  
+
   // Stop accepting new requests
   server.close(() => {
     logger.info('✅ HTTP server closed');
   });
-  
+
   // Close HTTP agents (OpenSearch connections)
   closeAgents();
-  
+
   // Close database connections
   if (AppDataSource.isInitialized) {
     try {
@@ -360,7 +360,7 @@ const gracefulShutdown = async (signal: string) => {
       logger.error('❌ Error closing database connections:', error);
     }
   }
-  
+
   // Close Redis connection if available
   try {
     await disconnectRedis();
@@ -368,7 +368,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     // Redis may not be configured, ignore
   }
-  
+
   // Close chat queue workers
   try {
     await stopChatWorkers();
@@ -376,7 +376,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     logger.warn('⚠️ Error stopping chat queue workers:', error);
   }
-  
+
   // Stop memory flush cron
   try {
     stopMemoryFlushCron();
@@ -384,7 +384,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     logger.warn('⚠️ Error stopping memory flush cron:', error);
   }
-  
+
   // Stop message flush cron
   try {
     stopMessageFlushCron();
@@ -392,7 +392,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     logger.warn('⚠️ Error stopping message flush cron:', error);
   }
-  
+
   // Stop queue cleanup cron
   try {
     stopQueueCleanupCron();
@@ -400,7 +400,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     logger.warn('⚠️ Error stopping queue cleanup cron:', error);
   }
-  
+
   // Stop progress cleanup cron
   try {
     stopProgressCleanupCron();
@@ -408,7 +408,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     logger.warn('⚠️ Error stopping progress cleanup cron:', error);
   }
-  
+
   // Stop master-slave cleanup cron
   try {
     stopMasterSlaveCleanupCron();
@@ -416,7 +416,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     logger.warn('⚠️ Error stopping master-slave cleanup cron:', error);
   }
-  
+
   // Stop RAG cache cleanup cron
   try {
     stopRAGCacheCleanupCron();
@@ -424,7 +424,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     logger.warn('⚠️ Error stopping RAG cache cleanup cron:', error);
   }
-  
+
   // Stop Redis memory monitoring
   try {
     stopRedisMemoryMonitoring();
@@ -432,7 +432,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     logger.warn('⚠️ Error stopping Redis memory monitoring:', error);
   }
-  
+
   // Stop Redis persistence monitoring
   try {
     stopPersistenceMonitoring();
@@ -440,7 +440,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     // Ignore - monitoring may not be running
   }
-  
+
   // Stop queue observability monitoring
   try {
     stopAlertMonitoring();
@@ -448,7 +448,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     // Ignore - monitoring may not be running
   }
-  
+
   // Close Redis memory service
   try {
     // Flush Redis memory to DB before closing Redis
@@ -457,7 +457,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     logger.warn('⚠️ Error closing Redis memory service:', error);
   }
-  
+
   // Close queue connections
   try {
     await closeQueues();
@@ -465,7 +465,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     logger.warn('⚠️ Error closing queues:', error);
   }
-  
+
   // Close shared Redis connection
   try {
     await closeSharedRedisConnection();
@@ -473,7 +473,7 @@ const gracefulShutdown = async (signal: string) => {
   } catch (error) {
     logger.warn('⚠️ Error closing shared Redis connection:', error);
   }
-  
+
   logger.info('✅ Graceful shutdown complete');
   process.exit(0);
 };
@@ -483,8 +483,18 @@ process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 // Handle uncaught errors
-process.on('uncaughtException', (error) => {
-  logger.error('❌ Uncaught Exception:', error);
+process.on('uncaughtException', (error: NodeJS.ErrnoException) => {
+  // EIO (write error) = stdout/IPC pipe is broken (e.g. ts-node-dev restarting).
+  // Swallow silently — logging more EIO errors would just trigger more EIO errors.
+  if (error.code === 'EIO' || error.code === 'ERR_IPC_CHANNEL_CLOSED' || error.code === 'EPIPE') {
+    return; // Do NOT call gracefulShutdown — the process is already dying.
+  }
+  try {
+    logger.error('❌ Uncaught Exception:', error);
+  } catch (_logErr) {
+    // If the logger itself fails, at least try stderr which is more resilient
+    process.stderr.write(`[FATAL] Uncaught Exception: ${error?.message || error}\n`);
+  }
   gracefulShutdown('uncaughtException');
 });
 

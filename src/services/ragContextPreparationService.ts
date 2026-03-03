@@ -13,6 +13,8 @@ import { countTokens } from '../utils/contextWindowManager';
 import logger from '../utils/logger';
 import { chat } from './aiService';
 import { generateCacheKey, isCacheValid } from './ragCacheService';
+import { FEATURE_FLAGS } from '../config/featureFlags';
+import { formatChunksAsMarkdown } from './markdownContextFormatter';
 
 /**
  * Configuration Constants
@@ -80,9 +82,24 @@ export async function prepareRagContext(
     };
   }
 
+  // ── Phase 3: Markdown Context Format (NEW) ──────────────────────────
+  // When enabled, format all chunks as structured Markdown (###/####) in addition
+  // to the standard textSnippets processing. The markdownContext is consumed by:
+  //   - CRAG Gatekeeper (Phase 4) for binary YES/NO relevance classification
+  //   - Root model (Phase 5) for citation-grounded response generation
+  // The textSnippets path is preserved for Master-Slave exhaustive fallback.
+  let markdownContext: string | undefined;
+  let chunkIndexMap: Map<number, string> | undefined;
+  if (FEATURE_FLAGS.ENABLE_MARKDOWN_CONTEXT_FORMAT) {
+    const mdResult = formatChunksAsMarkdown(chunks, querySpec);
+    markdownContext = mdResult.markdownContext;
+    chunkIndexMap = mdResult.chunkIndexMap;
+  }
+  // ── End Phase 3 ─────────────────────────────────────────────────────────
+
   // Extract keywords using LLM (with caching)
   const keywords = await extractKeywordsWithLLM(userQuery, querySpec);
-  
+
   logger.info('🔧 Starting RAG context preparation:', {
     chunkCount: chunks.length,
     keywordCount: keywords.length,
@@ -109,7 +126,7 @@ export async function prepareRagContext(
         textSnippets.push(result.snippet);
         originalTokens += result.originalTokens;
         reducedTokens += result.reducedTokens;
-        
+
         // Track unique document URLs
         if (result.snippet.s3Url) {
           uniqueDocumentUrls.add(result.snippet.s3Url);
@@ -153,7 +170,10 @@ export async function prepareRagContext(
     totalTokens,
     originalChunkCount: chunks.length,
     processedChunkCount: textSnippets.length,
-    reductionStats: stats
+    reductionStats: stats,
+    // Phase 3 fields — present when ENABLE_MARKDOWN_CONTEXT_FORMAT is true
+    markdownContext,
+    chunkIndexMap,
   };
 }
 
@@ -188,7 +208,7 @@ async function processChunkForSnippet(
       // Large chunk: extract relevant snippets
       processedText = extractRelevantSnippet(originalText, keywords);
     }
-    
+
     const reducedTokens = countTokens(processedText);
 
     return {
@@ -273,7 +293,7 @@ function findKeywordMatches(text: string, keywords: string[]): KeywordMatch[] {
 
     // Try exact match first (case-insensitive)
     let regex: RegExp;
-    
+
     // For identifiers (contain digits), use word boundaries
     if (/\d/.test(keyword)) {
       regex = new RegExp(`\\b${escapedKeyword}\\b`, 'gi');
@@ -497,14 +517,14 @@ Think like a human: What would you look for in document text to find the answer?
 Query: "${userQuery}"
 
 ${querySpec?.exactIdentifiers && querySpec.exactIdentifiers.length > 0
-    ? `\nAlready known identifiers (include these): ${querySpec.exactIdentifiers.join(', ')}`
-    : ''}
+      ? `\nAlready known identifiers (include these): ${querySpec.exactIdentifiers.join(', ')}`
+      : ''}
 ${querySpec?.parties && querySpec.parties.length > 0
-    ? `\nAlready known parties (include these): ${querySpec.parties.join(', ')}`
-    : ''}
+      ? `\nAlready known parties (include these): ${querySpec.parties.join(', ')}`
+      : ''}
 ${querySpec?.date_range
-    ? `\nDate range context: ${querySpec.date_range.from_date || querySpec.date_range.from_year || ''} to ${querySpec.date_range.to_date || querySpec.date_range.to_year || ''}`
-    : ''}
+      ? `\nDate range context: ${querySpec.date_range.from_date || querySpec.date_range.from_year || ''} to ${querySpec.date_range.to_date || querySpec.date_range.to_year || ''}`
+      : ''}
 
 **Think deeply:**
 - What is the user's intent?

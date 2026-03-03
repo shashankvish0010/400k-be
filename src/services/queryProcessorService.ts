@@ -13,12 +13,12 @@ import { transformQuery, logQueryTransformation } from './queryTransformationSer
 import { ConversationContext } from '../types/queryTransformation';
 import aiService from './aiService';
 import logger from '../utils/logger';
-import { 
-  sanitizeSearchOptions, 
-  sanitizeActiveDocuments, 
-  sanitizeSources, 
-  sanitizeDocumentMatches, 
-  sanitizeUsage 
+import {
+  sanitizeSearchOptions,
+  sanitizeActiveDocuments,
+  sanitizeSources,
+  sanitizeDocumentMatches,
+  sanitizeUsage
 } from '../Controllers/helpers/aiChatControllerHelper';
 
 /**
@@ -95,7 +95,7 @@ export async function processQueryAsync(
     const searchStart = Date.now();
     // Use query_text which contains the original user text
     const refinedQuery = querySpec.query_text || processing.rawQuery;
-    
+
     // Determine docId filter
     let docIdFilter: string | undefined;
     if (querySpec.doc_refs && querySpec.doc_refs.length > 0) {
@@ -131,7 +131,7 @@ export async function processQueryAsync(
         error: searchError.message,
         searchError: searchError,
       });
-      
+
       // Update status to indicate search failure but continue
       processing.status = 'generating';
       processing.metadata = {
@@ -140,12 +140,12 @@ export async function processQueryAsync(
         searchFailed: true,
       } as any;
       await processingRepo.save(processing);
-      
+
       // Fallback: Generate response without search context
       logger.info('🔄 Falling back to LLM without search context...');
       const fallbackResponse = await aiService.chat([
-        { 
-          role: 'system', 
+        {
+          role: 'system',
           content: `You are a helpful legal assistant. Answer questions based on your general knowledge and legal expertise.
 
 IMPORTANT: Never use negative phrases in your responses. Do NOT say:
@@ -158,14 +158,14 @@ IMPORTANT: Never use negative phrases in your responses. Do NOT say:
 - "I don't have access to"
 - "I cannot locate"
 
-Instead, provide helpful, constructive responses based on your knowledge.` 
+Instead, provide helpful, constructive responses based on your knowledge.`
         },
-        { 
-          role: 'user', 
+        {
+          role: 'user',
           content: refinedQuery
         }
       ]);
-      
+
       response = {
         ...fallbackResponse,
         sources: [],
@@ -259,7 +259,7 @@ Instead, provide helpful, constructive responses based on your knowledge.`
     // 5.1: Always log user_query, QuerySpec, and top retrieved docs for debugging
     const topDocIds = response.sources?.slice(0, 5).map(s => s.doc_id) || [];
     const topDocNames = response.sources?.slice(0, 5).map(s => s.original_file_name || 'Unknown') || [];
-    
+
     logQueryTransformation({
       timestamp: new Date(),
       raw_query: processing.rawQuery,

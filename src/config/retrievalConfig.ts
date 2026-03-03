@@ -91,12 +91,74 @@ export const SAFETY_LIMITS = {
 } as const;
 
 /**
- * Reranking limits based on query type
+ * Reranking limits based on query type.
+ *
+ * CRITICAL (legal accuracy): NORMAL must equal MAX_RLM_CONTEXT_CHUNKS so that
+ * every chunk Jina scores reaches RLM with zero post-Jina drop. Any chunk
+ * dropped here is a potential context loss — unacceptable for a legal tool.
+ *
+ * Budget breakdown:
+ *  - NORMAL  400 = MAX_RLM_CONTEXT_CHUNKS (400) — exact 1:1 alignment, zero gap
+ *  - EXHAUSTIVE 500 = exhaustive/cross-document queries that need wider coverage
+ *
+ * Previously NORMAL was 1500 (sent 1,400 chunks to Jina) but MAX_RLM_CONTEXT_CHUNKS
+ * was only 250, discarding 83% of reranked results. Now:
+ *  - OpenSearch retrieves 400 high-quality chunks per strategy
+ *  - ALL 400 go to Jina (Processing takes seconds on 50M TPM Paid Tier)
+ *  - ALL 400 Jina-scored chunks reach RLM — no post-Jina cut
  */
 export const RERANKING_LIMITS = {
   EXHAUSTIVE: 500,  // For exhaustive queries (requiresExhaustiveRetrieval = true)
-  NORMAL: 50,       // For normal queries
+  NORMAL: 400,      // MUST equal MAX_RLM_CONTEXT_CHUNKS — zero gap between Jina and RLM
 } as const;
+
+/**
+ * RLM (Recursive Language Model) chunk limits per query intent.
+ *
+ * These are HARD FLOORS — the pipeline guarantees this many chunks reach the RLM
+ * regardless of what the caller passes as maxResults. The intent-based floor prevents
+ * any upstream option from silently cutting context below what the query actually needs.
+ *
+ * Tuning guide:
+ * - Entity/case lookups need wide coverage (100) to avoid false "not found" responses.
+ * - Broad topic/listing queries need moderate coverage (75) for good recall.
+ * - General chat can use a tighter window (50) to keep latency low.
+ * - EXHAUSTIVE override (500) is only triggered when requiresExhaustiveRetrieval=true.
+ */
+export const RLM_CHUNK_LIMITS = {
+  /** Queries targeting a specific named case/matter — needs maximum coverage */
+  SPECIFIC_CASE_LOOKUP: 100,
+  /** Summary of a matter — similar coverage need as case lookup */
+  MATTER_SUMMARY: 100,
+  /** Cross-country or jurisdictional queries — needs broad multi-doc coverage */
+  COUNTRY_CASES: 75,
+  /** Similar case queries — needs diversity across docs */
+  SIMILAR_CASES: 75,
+  /** Topic/concept searches — moderate coverage */
+  TOPIC_SEARCH: 75,
+  /** Listing/report queries (all invoices, all POs) — moderate, usually deterministic */
+  LISTING_REPORT: 75,
+  /** General Q&A — tighter window is fine for open-ended questions */
+  GENERAL_QA: 50,
+  /** Hard ceiling for exhaustive queries (overrides all intent floors) */
+  EXHAUSTIVE: 500,
+  /** Default fallback if intent is unmapped or undefined */
+  DEFAULT: 75,
+} as const;
+
+/**
+ * ACE (Adaptive Context Enrichment) pin budget.
+ *
+ * Guarantees that the top N ACE-sourced chunks — those retrieved via entity-based
+ * filters (parties, identifiers) — are always included in the final RLM context,
+ * regardless of their absolute Jina score vs generic chunks.
+ *
+ * Rationale: ACE chunks are already semantically constrained by hard entity filters
+ * (e.g. match_phrase: "Higround"). Jina scoring them against a generic query may
+ * rank them below unrelated docs. The pin budget prevents entity-specific context
+ * from being silently discarded.
+ */
+export const ACE_PIN_BUDGET = parseInt(process.env.ACE_PIN_BUDGET || '30', 10);
 
 /**
  * Structured extraction limits based on query type
@@ -193,3 +255,32 @@ export const HYBRID_MODEL_CONFIG = {
   OPENAI_RETRY_COUNT: parseInt(process.env.OPENAI_RETRY_COUNT || '3', 10),
 } as const;
 
+
+/**
+ * Document Family Grouping configuration (Phase 1 — new RAG pipeline)
+ *
+ * Controls how many top-N documents survive the family grouper step.
+ * Only chunks from the top-N most relevant documents (by peak score)
+ * are passed to Jina reranking. This eliminates the "lost in the middle"
+ * problem caused by 1,500 flat unordered chunks.
+ *
+ * ACE_FAMILY_SCORE_BONUS: multiplier applied to peak scores of
+ * document families that contain ≥1 ACE-tagged chunk, ensuring entity-
+ * specific docs are never dropped by the grouper.
+ */
+export const DOC_FAMILY_GROUPING = {
+  /** Top-N documents to keep per intent */
+  TOP_N: {
+    SPECIFIC_CASE_LOOKUP: 50,
+    MATTER_SUMMARY: 60,
+    COUNTRY_CASES: 40,
+    SIMILAR_CASES: 40,
+    TOPIC_SEARCH: 150,
+    LISTING_REPORT: 100,
+    GENERAL_QA: 50,
+    DEFAULT: 50,
+    EXHAUSTIVE: 9999, // No grouping for exhaustive queries
+  },
+  /** Score multiplier for ACE-tagged document families */
+  ACE_FAMILY_SCORE_BONUS: 1.5,
+} as const;

@@ -19,29 +19,30 @@ import { isExactMatchQuery, hasExactMatchPattern } from './exactMatchDetection';
  */
 export function isRelationshipQuery(query: string, querySpec?: any): boolean {
   const lowerQuery = query.toLowerCase();
-  
+
   // Check for relationship keywords
   const relationshipKeywords = [
     'involvement',
     'relationship',
-    'with',
     'between',
-    'and',
     'interaction',
     'connection',
     'association'
   ];
-  
-  const hasRelationshipKeyword = relationshipKeywords.some(keyword => 
+
+  const hasRelationshipKeyword = relationshipKeywords.some(keyword =>
     lowerQuery.includes(keyword)
   );
-  
+
+  // ✅ Check for "and"/"with" specifically as relationship connectors, not just noise
+  const hasStrongConnector = /\s(with|between)\s/i.test(query);
+
   // Check if querySpec has multiple parties (strong indicator)
   const hasMultipleParties = querySpec?.parties && querySpec.parties.length >= 2;
-  
+
   // Check for "X with Y" or "X and Y" patterns
   const hasEntityPairPattern = /(\w+)\s+(?:with|and|&)\s+(\w+)/i.test(query);
-  
+
   return hasRelationshipKeyword || hasMultipleParties || hasEntityPairPattern;
 }
 
@@ -57,7 +58,7 @@ export function requiresSpecialRetrieval(query: string, querySpec?: any): {
 } {
   const isRelationship = isRelationshipQuery(query, querySpec);
   const isExactMatch = isExactMatchQuery(query, querySpec) || hasExactMatchPattern(query);
-  
+
   return {
     isRelationship,
     isExactMatch,

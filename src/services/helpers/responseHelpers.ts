@@ -630,4 +630,50 @@ export function aggregateDocumentMatchesEnhanced(
   return sortedMatches;
 }
 
+/**
+ * Apply semantic embedding verification as a fallback for chunks that failed basic keyword extraction
+ */
+export async function applySemanticFallback(
+  documentMatches: DocumentMatch[] | EnhancedDocumentMatch[],
+  responseText?: string
+): Promise<void> {
+  if (!responseText) return;
+
+  // Lazy import
+  const { calculateSemanticVerification } = await import('../../utils/sourceVerification');
+
+  for (const rawMatch of documentMatches) {
+    // Only process enhanced matches that failed keyword verification
+    if ('verified' in rawMatch && !rawMatch.verified) {
+      const match = rawMatch as EnhancedDocumentMatch;
+
+      // Get the best chunks to test from topSnippets
+      const chunksToTest = match.topSnippets.map(s => s.text);
+
+      // Test up to top 2 chunks to save cost
+      for (const chunkText of chunksToTest.slice(0, 2)) {
+        if (!chunkText) continue;
+
+        const sim = await calculateSemanticVerification(responseText, chunkText);
+
+        // 0.80 is a strong threshold for text embeddings indicating distinct semantic overlap
+        if (sim >= 0.80) {
+          match.verified = true;
+          match.verificationResult = {
+            verified: true,
+            confidence: sim,
+            matchingTerms: [],
+            missingTerms: [],
+            reason: `Semantic Verification: ${(sim * 100).toFixed(1)}% similarity`,
+            semanticSimilarity: sim,
+            verificationMethod: 'semantic'
+          };
+          logger.info(`✅ Semantic verification rescued doc ${match.doc_id} with ${sim.toFixed(2)} similarity`);
+          break; // Stop testing other chunks for this doc
+        }
+      }
+    }
+  }
+}
+
 

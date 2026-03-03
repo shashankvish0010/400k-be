@@ -18,6 +18,7 @@ import logger from '../../utils/logger';
 import { countTokens } from '../../utils/contextWindowManager';
 import { selectOptimalHistory } from '../../utils/geminiHistoryManager';
 import { getKeyPool, switchToBackupCluster, switchToPrimaryCluster, getCurrentCluster, hasBackupCluster } from '../../utils/geminiKeyPool';
+import { getGeminiThinkingConfig } from '../../utils/geminiThinkingUtils';
 import {
   createFallbackState,
   isFallbackableError,
@@ -174,19 +175,11 @@ export function createGeminiAdapter(): AIProviderAdapter {
               generationConfig.maxOutputTokens = options.maxTokens;
             }
 
-            // ✅ Gemini 3 Feature: Thinking Level
+            // ✅ Gemini 3 Feature: Thinking Level (Centralized Logic)
             if (isGemini3) {
-              const supportsThinking = model.includes('flash') || model.includes('pro');
-              const level = options?.thinkingLevel || (useMinimalThinking ? 'minimal' : 'low');
-
-              generationConfig.thinkingConfig = {
-                thinkingLevel: level as any
-              };
-
-              if (useMinimalThinking) {
-                logger.info(`⚡ Gemini: Using "minimal" thinking level for ${model}`);
-              } else {
-                logger.info(`⚡ Gemini: Using "${level}" thinking level for ${model}`);
+              const { thinkingConfig } = getGeminiThinkingConfig(options?.thinkingLevel, useMinimalThinking);
+              if (thinkingConfig) {
+                generationConfig.thinkingConfig = thinkingConfig;
               }
             }
 
@@ -478,18 +471,11 @@ export function createGeminiAdapter(): AIProviderAdapter {
               generationConfig.maxOutputTokens = options.maxTokens;
             }
 
-            // ✅ Gemini 3 Feature: Thinking Level
+            // ✅ Gemini 3 Feature: Thinking Level (Centralized Logic)
             if (isGemini3) {
-              const level = options?.thinkingLevel || (useMinimalThinking ? 'minimal' : 'low');
-
-              generationConfig.thinkingConfig = {
-                thinkingLevel: level as any
-              };
-
-              if (useMinimalThinking) {
-                logger.info(`⚡ Gemini: Using "minimal" thinking level for ${model} stream`);
-              } else {
-                logger.info(`⚡ Gemini: Using "${level}" thinking level for ${model} stream`);
+              const { thinkingConfig } = getGeminiThinkingConfig(options?.thinkingLevel, useMinimalThinking);
+              if (thinkingConfig) {
+                generationConfig.thinkingConfig = thinkingConfig;
               }
             }
 
