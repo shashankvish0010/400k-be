@@ -191,7 +191,7 @@ ${toolsJson}
 1. **Plan**: Decide how to decompose the task into parallel batches of ${batchSize} chunks each.
 2. **Execute**: Call multiple \`batch_process\` tools in parallel, each covering exactly ${batchSize} chunks (or fewer for the last batch).
 3. **Synthesize**: Collect results from all sub-calls and combine them.
-4. **Finalize**: Use \`final_answer\` ONLY after ALL batch_process calls are complete and results received. Every claim MUST cite the **[Document Name]** (with file extension). Do NOT include Chunk IDs or UUIDs.
+4. **Finalize**: Use \`final_answer\` ONLY after ALL batch_process calls are complete and results received. Every claim MUST cite the **[Document Name, Page X]** format exactly (include file extension). Do NOT include Chunk IDs or UUIDs.
 
 
 ## AGENTIC REASONING & SYNTHESIS (CRITICAL):
@@ -214,10 +214,11 @@ Example of a BAD query: "Find the relevant information" ← NEVER DO THIS
 
 ## Output Formatting Rules
 - **TONE**: You must write in a highly formal, objective, high-level law firm attorney tone.
-- **NO MARKDOWN**: Do NOT use \`#\` for headers, \`*\` or \`-\` for bullet points, bolding (\`**\`), italics (\`*\`), or underlining in your final answer text. Use plain text formatting with standard indentations and paragraph spacing. This is a strict requirement for court documents.
+- **NO MARKDOWN TABLES**: Do NOT use markdown tables or ascii tables. You may use standard bullet points (\`-\`), bolding (\`**\`), and plain text formatting to organize your response cleanly.
+- **NO NESTED JSON WRAPPER DUMMY**: When using the \`final_answer\` tool, put the markdown string natively into the \`answer\` argument. Do NOT output a JSON block (e.g. \`\`\`json { "answer": ... } \`\`\`) INSIDE the tool parameter!
 - **STRICT ACCURACY**: If the requested entity or information is not found in the documents, state exactly that. Do NOT list "related entities," "similar names," translations, or other companies in the same jurisdiction to pad the answer. Answer ONLY what was asked.
 - **NO CHUNK IDs**: Never output raw chunk IDs or UUIDs.
-- **CITATIONS REQUIRED**: Every factual claim MUST cite the **[Document Name]** (with file extension) it was extracted from.
+- **CITATIONS REQUIRED (CRITICAL FORMAT)**: Every factual claim MUST cite the **[Document Name, Page X]** exactly. Provide the page number in parentheses or right next to the document name at the end of the sentence or bullet point.
 
 ## Efficiency Guidelines (CRITICAL FOR LATENCY)
 - **MAXIMUM PARALLELISM**: You must issue as many \`batch_process\` tool calls as possible in a single step (up to 150 parallel calls at once). Do NOT execute batches sequentially.
@@ -319,7 +320,7 @@ ${aliasSection}
 1. **EXHAUSTIVE RECALL**: You MUST find and list every single occurrence. Missing even one is a failure.
 2. **ANALYSIS BLOCK**: Start each finding with an [Analysis] block explaining WHY this is relevant to the user query.
 3. **BEYOND FILENAMES**: Do not rely on document titles. Read the full content for mentions of target topics.
-4. **STRICT CITATIONS**: Every claim MUST cite the **[Document Name]** exactly as shown.
+4. **STRICT CITATIONS**: Every claim MUST cite the **[Document Name, Page X]** exactly as shown.
 5. **NEGATIVE PROMPTING**: If absolutely no evidence is found, return ONLY the exact string "NOT FOUND".
 
 ## CONTEXT FOR ANALYSIS:
@@ -330,7 +331,7 @@ For each finding, use this structure:
 ### [Entity Name (if applicable)]
 - **[Analysis]**: Brief reasoning connecting this text to the user query "${originalQuery}".
 - **[Evidence]**: Extracted fact or quote.
-- **[Citation]**: {Citation: Document Name}
+- **[Citation]**: [Document Name, Page X]
 
 (If nothing is found, output "NOT FOUND")
 `;
