@@ -103,6 +103,28 @@ export interface DocumentMatch {
   topSnippets: DocumentSnippet[];
 }
 
+/**
+ * Proof centic source grouping for optimized frontend rendering
+ */
+export interface SourceProof {
+  chunk_id: string;
+  text: string;
+  score: number;
+  page_number?: number;
+  section_title?: string;
+  clause_number?: string;
+}
+
+export interface GroupedSource {
+  doc_id: string;
+  original_file_name?: string;
+  s3_url?: string;
+  s3_key?: string;
+  proofs: SourceProof[];
+  bestScore: number;
+  totalMatchCount: number;
+}
+
 export interface ChatResponse {
   text: string;
   model: string;
@@ -124,6 +146,7 @@ export interface ChatResponse {
     clause_number?: string;
     source_context?: string;
   }>;
+  groupedSources?: GroupedSource[]; // Evidence-first optimized structure
   documentMatches?: DocumentMatch[];
   llmContextChunkIds?: string[];
   // Similar files found when no RAG context is available

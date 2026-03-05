@@ -106,6 +106,51 @@ export async function buildSources(
 }
 
 /**
+ * Build grouped sources for "Evidence-First" optimized response
+ * Groups chunks (proofs) by document to reduce redundant metadata
+ */
+export async function buildGroupedSources(
+  searchResults: SearchResultForSource[],
+  bucket?: string
+): Promise<import('../aiService').GroupedSource[]> {
+  const sources = await buildSources(searchResults, bucket);
+  if (!sources || sources.length === 0) return [];
+
+  const groupedMap = new Map<string, import('../aiService').GroupedSource>();
+
+  for (const source of sources) {
+    const docId = source.doc_id || 'unknown';
+
+    if (!groupedMap.has(docId)) {
+      groupedMap.set(docId, {
+        doc_id: docId,
+        original_file_name: source.original_file_name,
+        s3_url: source.s3_url,
+        s3_key: source.s3_key,
+        proofs: [],
+        bestScore: 0,
+        totalMatchCount: 0
+      });
+    }
+
+    const group = groupedMap.get(docId)!;
+    group.proofs.push({
+      chunk_id: source.chunk_id,
+      text: source.text,
+      score: source.score,
+      page_number: source.page_number,
+      section_title: source.section_title,
+      clause_number: source.clause_number
+    });
+
+    group.bestScore = Math.max(group.bestScore, source.score);
+    group.totalMatchCount += 1;
+  }
+
+  return Array.from(groupedMap.values()).sort((a, b) => b.bestScore - a.bestScore);
+}
+
+/**
  * Aggregate document matches from search results
  * Groups results by document and calculates aggregate statistics
  * 

@@ -104,6 +104,7 @@ export interface ChatJobResult {
       totalTokens?: number;
     };
     sources?: any[];
+    groupedSources?: any[];
     documentMatches?: any[];
     llmContextChunkIds?: string[];
     similarFiles?: any[];

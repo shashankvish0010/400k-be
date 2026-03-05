@@ -648,7 +648,7 @@ export async function getConversationContext(
   if (sessionId) {
     const recentMessages = await messageRepo.find({
       where: { session: { id: sessionId } },
-      order: { createdAt: 'ASC' },
+      order: { createdAt: 'ASC', id: 'ASC' }, // Strict deterministic order
       take: 30,
     });
 
@@ -901,7 +901,8 @@ export async function saveMessages(
         content: response.text || '',
         sources: finalSources,
         metadata: finalMetadata,
-        activeDocuments: finalActiveDocuments
+        activeDocuments: finalActiveDocuments,
+        createdAt: new Date(Date.now() + 1) // Force slight delay for sorting
       });
 
       // Try to save with detailed error logging

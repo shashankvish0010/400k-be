@@ -456,6 +456,7 @@ export const getProcessingStatus = async (req: AuthenticatedRequest, res: Respon
           response.data.model = jobStatus.result.response.model;
           response.data.usage = jobStatus.result.response.usage;
           response.data.sources = jobStatus.result.response.sources;
+          response.data.groupedSources = jobStatus.result.response.groupedSources;
           response.data.documentMatches = jobStatus.result.response.documentMatches;
           response.data.llmContextChunkIds = jobStatus.result.response.llmContextChunkIds;
           response.data.routingDecision = jobStatus.result.routingDecision;

@@ -106,7 +106,8 @@ export async function saveMessagesToRedis(
       createdAt: now.toISOString()
     };
 
-    // Create AI message
+    // Create AI message with 1ms delay to guarantee sorting
+    const aiCreatedAt = new Date(now.getTime() + 1);
     const aiMsg = {
       id: aiMessageId,
       sessionId,
@@ -122,32 +123,32 @@ export async function saveMessagesToRedis(
         llmContextChunkIds: sanitizedLlmContextChunkIds
       },
       activeDocuments: sanitizedActiveDocuments,
-      createdAt: now.toISOString()
+      createdAt: aiCreatedAt.toISOString()
     };
 
     // Store messages in Redis list (sorted by timestamp)
     const messageKey = getMessageKey(sessionId);
-    
+
     // ✅ CRITICAL FIX: Verify Redis operations succeeded
     // executeRedisCommand returns undefined on failure (OOM errors, etc.)
     // We must check return values and fall back to DB if critical operations fail
-    
+
     // Use Redis list (RPUSH) to append messages (maintains order)
     const userMsgResult = await executeRedisCommand(
       (c) => c.rPush(messageKey, JSON.stringify(userMsg)),
       undefined
     );
-    
+
     // If user message save failed, fall back to DB immediately
     if (userMsgResult === undefined) {
       throw new Error('Failed to save user message to Redis (OOM or connection error)');
     }
-    
+
     const aiMsgResult = await executeRedisCommand(
       (c) => c.rPush(messageKey, JSON.stringify(aiMsg)),
       undefined
     );
-    
+
     // If AI message save failed, fall back to DB immediately
     if (aiMsgResult === undefined) {
       throw new Error('Failed to save AI message to Redis (OOM or connection error)');
@@ -155,8 +156,8 @@ export async function saveMessagesToRedis(
 
     // ✅ CRITICAL FIX: Verify return values are valid numbers (not just not undefined)
     // rPush returns the new length of the list (number >= 1) on success
-    if (typeof userMsgResult !== 'number' || userMsgResult <= 0 || 
-        typeof aiMsgResult !== 'number' || aiMsgResult <= 0) {
+    if (typeof userMsgResult !== 'number' || userMsgResult <= 0 ||
+      typeof aiMsgResult !== 'number' || aiMsgResult <= 0) {
       throw new Error('Redis operations returned invalid results - possible partial failure');
     }
 
@@ -200,7 +201,7 @@ export async function saveMessagesToRedis(
     // ✅ SAFETY MECHANISM: If non-critical operations failed, Redis is unstable
     // Save to DB as backup to ensure messages are always available
     const hasRedisInstability = queueResult === undefined || expireResult === undefined;
-    
+
     if (hasRedisInstability) {
       logger.warn('⚠️ Redis operations partially failed (instability detected), saving to DB as backup:', {
         sessionId,
@@ -208,7 +209,7 @@ export async function saveMessagesToRedis(
         expireFailed: expireResult === undefined,
         note: 'Messages saved to Redis but also saving to DB as safety backup'
       });
-      
+
       try {
         // Save to DB as backup (non-blocking, don't fail if this also fails)
         await saveMessagesToDB(session, userMessage, response, userId, effectiveSearchOptions);
@@ -234,7 +235,7 @@ export async function saveMessagesToRedis(
     logger.error('❌ Failed to save messages to Redis, falling back to DB:', {
       sessionId,
       error: errorMessage,
-      reason: errorMessage.includes('OOM') || errorMessage.includes('bigredis-max-ram') 
+      reason: errorMessage.includes('OOM') || errorMessage.includes('bigredis-max-ram')
         ? 'Redis OOM error - memory limit reached or connection issue'
         : 'Redis operation failed - connection error or other issue',
       action: 'Falling back to direct database save to ensure data persistence'
@@ -273,7 +274,7 @@ export async function getMessagesFromRedis(
 
   try {
     const messageKey = getMessageKey(sessionId);
-    
+
     // Get all messages from Redis list
     const allMessagesJson = await executeRedisCommand(
       (c) => c.lRange(messageKey, 0, -1),
@@ -300,16 +301,16 @@ export async function getMessagesFromRedis(
 
     // Also get messages from DB (for messages that were flushed)
     const dbResult = await getMessagesFromDB(sessionId, 1000, 0); // Get all from DB
-    
+
     // Merge: DB messages (older, already flushed) + Redis messages (newer, pending flush)
     // Remove duplicates by ID
     const messageMap = new Map<string, any>();
-    
+
     // Add DB messages first (older)
     dbResult.messages.forEach(msg => {
       messageMap.set(msg.id, msg);
     });
-    
+
     // Add Redis messages (newer, will overwrite if duplicate)
     allMessages.forEach(msg => {
       messageMap.set(msg.id, msg);
@@ -317,6 +318,40 @@ export async function getMessagesFromRedis(
 
     // Convert to array and sort chronologically
     const mergedMessages = Array.from(messageMap.values())
+      .map(msg => {
+        // Ensure groupedSources is present (if missing, compute it from sources)
+        if (!msg.groupedSources && msg.sources && msg.sources.length > 0) {
+          const sources = msg.sources as any[];
+          const groupedMap = new Map();
+          for (const s of sources) {
+            const docId = s.doc_id || 'unknown';
+            if (!groupedMap.has(docId)) {
+              groupedMap.set(docId, {
+                doc_id: docId,
+                original_file_name: s.original_file_name,
+                s3_url: s.s3_url,
+                s3_key: s.s3_key,
+                proofs: [],
+                bestScore: 0,
+                totalMatchCount: 0
+              });
+            }
+            const group = groupedMap.get(docId);
+            group.proofs.push({
+              chunk_id: s.chunk_id,
+              text: s.text,
+              score: s.score || 0,
+              page_number: s.page_number,
+              section_title: s.section_title,
+              clause_number: s.clause_number
+            });
+            group.bestScore = Math.max(group.bestScore, s.score || 0);
+            group.totalMatchCount += 1;
+          }
+          msg.groupedSources = Array.from(groupedMap.values()).sort((a, b) => b.bestScore - a.bestScore);
+        }
+        return msg;
+      })
       .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 
     // Apply pagination
@@ -345,32 +380,69 @@ async function getMessagesFromDB(
   limit: number,
   offset: number
 ): Promise<{ messages: any[]; total: number; fromRedis: boolean }> {
-  return await executeWithDbRetry(async () => {
+  const result = await executeWithDbRetry(async () => {
     const messageRepo = AppDataSource.getRepository(ChatMessage);
-    
     const [messages, total] = await messageRepo.findAndCount({
       where: { session: { id: sessionId } },
-      order: { createdAt: 'ASC' }, // Oldest first
+      order: { createdAt: 'ASC', id: 'ASC' },
       take: limit,
       skip: offset
     });
 
-    return {
-      messages: messages.map(msg => ({
+    const mappedMessages = messages.map(msg => {
+      const dbSources = (msg.sources as any[]) || [];
+      const groupedSources = dbSources.length > 0 ? (() => {
+        const groupedMap = new Map<string, any>();
+        for (const s of dbSources) {
+          const docId = s.doc_id || 'unknown';
+          if (!groupedMap.has(docId)) {
+            groupedMap.set(docId, {
+              doc_id: docId,
+              original_file_name: s.original_file_name,
+              s3_url: s.s3_url,
+              s3_key: s.s3_key,
+              proofs: [],
+              bestScore: 0,
+              totalMatchCount: 0
+            });
+          }
+          const group = groupedMap.get(docId)!;
+          group.proofs.push({
+            chunk_id: s.chunk_id,
+            text: s.text,
+            score: s.score || 0,
+            page_number: s.page_number,
+            section_title: s.section_title,
+            clause_number: s.clause_number
+          });
+          group.bestScore = Math.max(group.bestScore, s.score || 0);
+          group.totalMatchCount += 1;
+        }
+        return Array.from(groupedMap.values()).sort((a, b) => b.bestScore - a.bestScore);
+      })() : [];
+
+      return {
         id: msg.id,
         sessionId,
         userId: msg.user?.id || '',
         type: msg.type,
         content: msg.content,
         sources: msg.sources,
+        groupedSources,
         metadata: msg.metadata,
         activeDocuments: msg.activeDocuments,
         createdAt: msg.createdAt.toISOString()
-      })),
+      };
+    });
+
+    return {
+      messages: mappedMessages,
       total,
       fromRedis: false
     };
   });
+
+  return result;
 }
 
 /**
@@ -387,7 +459,7 @@ async function saveMessagesToDB(
   await executeWithDbRetry(async () => {
     const messageRepo = AppDataSource.getRepository(ChatMessage);
     const sessionRepo = AppDataSource.getRepository(ChatSession);
-    
+
     // Sanitize data
     const sanitizedSearchOptions = sanitizeForJSON(sanitizeSearchOptions(effectiveSearchOptions));
     const sanitizedActiveDocuments = sanitizeForJSON(sanitizeActiveDocuments(session.attachedDocuments));
@@ -448,7 +520,7 @@ export async function flushMessagesToDB(sessionId: string): Promise<boolean> {
 
   try {
     const messageKey = getMessageKey(sessionId);
-    
+
     // Get all messages from Redis
     const messagesJson = await executeRedisCommand(
       (c) => c.lRange(messageKey, 0, -1),
@@ -479,7 +551,7 @@ export async function flushMessagesToDB(sessionId: string): Promise<boolean> {
     await executeWithDbRetry(async () => {
       const messageRepo = AppDataSource.getRepository(ChatMessage);
       const sessionRepo = AppDataSource.getRepository(ChatSession);
-      
+
       const session = await sessionRepo.findOne({ where: { id: sessionId } });
       if (!session) {
         logger.warn('⚠️ Session not found for message flush:', { sessionId });

@@ -434,6 +434,7 @@ async function processChatJob(job: Job<ChatJobData, ChatJobResult>): Promise<Cha
         model: response.model,
         usage: response.usage,
         sources: response.sources,
+        groupedSources: response.groupedSources,
         documentMatches: response.documentMatches,
         llmContextChunkIds: response.llmContextChunkIds,
         similarFiles: response.similarFiles,

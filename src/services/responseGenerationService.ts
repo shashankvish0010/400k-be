@@ -2,7 +2,7 @@ import { QuerySpec } from '../types/queryTransformation';
 import { CleanRAGContext } from './retrievalService';
 import { ChatResponse, ChatRequestOptions, ChatMessage } from './aiService';
 import { buildRagMessages } from './helpers/ragHelpers';
-import { buildSources, aggregateDocumentMatches } from './helpers/responseHelpers';
+import { buildSources, buildGroupedSources, aggregateDocumentMatches } from './helpers/responseHelpers';
 import { selectModelByTokenCount, selectChunksForLLM } from '../utils/contextWindowManager';
 import { getDefaultModel } from '../utils/modelUtils';
 import { HYBRID_MODEL_CONFIG } from '../config/retrievalConfig';
@@ -112,6 +112,7 @@ export async function generateResponse(
         );
 
         const sources = await buildSources(ragContext.chunks, options.bucket);
+        const groupedSources = await buildGroupedSources(ragContext.chunks, options.bucket);
         const llmContextChunkIds = temporalResult.events.map(e => e.sourceChunkId).filter(Boolean) as string[];
         const documentMatches = aggregateDocumentMatches(ragContext.chunks, {
           llmContextChunkIds,
@@ -128,6 +129,7 @@ export async function generateResponse(
           text: temporalResult.answer,
           model: temporalModel,
           sources,
+          groupedSources,
           documentMatches,
           llmContextChunkIds,
           usage: {
@@ -214,7 +216,11 @@ export async function generateResponse(
         .replace(/\*\*(.*?)\*\*/g, '$1')
         .replace(/__(.*?)__/g, '$1')
         // Remove header hash marks at the start of lines
-        .replace(/^#{1,6}\s+/gm, '');
+        .replace(/^#{1,6}\s+/gm, '')
+        // Remove horizontal lines
+        .replace(/^\s*[-*_]{3,}\s*$/gm, '')
+        // Replace bullet points (dash or asterisk) with standard text indent/newlines
+        .replace(/^\s*[-*]\s+/gm, '  ');
     }
 
     const generationTime = Date.now() - startTime;
@@ -369,6 +375,7 @@ async function generateMasterSlaveResponse(
     text: masterSlaveResult.finalResponse,
     model: masterSlaveModel,
     sources,
+    groupedSources: await buildGroupedSources(ragContext.chunks.filter(c => llmContextChunkIds.includes(c.chunk_id || '')), options.bucket),
     documentMatches,
     llmContextChunkIds,
     usage: {
@@ -439,6 +446,7 @@ async function generateRLMResponse(
     text: rlmResult.finalAnswer,
     model: rlmResult.rootModel,
     sources,
+    groupedSources: await buildGroupedSources(usedChunks, options.bucket),
     documentMatches,
     llmContextChunkIds,
     usage: {
@@ -499,6 +507,7 @@ async function generateDirectResponse(
       text: cachedResponse,
       model: responseModel,
       sources,
+      groupedSources: await buildGroupedSources(ragContext.chunks, options.bucket),
       documentMatches,
       llmContextChunkIds,
       usage: {
@@ -651,6 +660,7 @@ async function generateDirectResponse(
     model: response.model || selectedModel,
     usage: response.usage,
     sources,
+    groupedSources: await buildGroupedSources(finalChunksToUse, options.bucket),
     documentMatches,
     llmContextChunkIds
   };
