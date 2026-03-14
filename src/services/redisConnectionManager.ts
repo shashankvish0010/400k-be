@@ -99,8 +99,8 @@ async function initializeSharedConnection(): Promise<RedisClientType> {
       },
       keepAlive: true,
       keepAliveInitialDelay: 10000, // 10 seconds
-      // TCP keepalive: 5 minutes (300000ms) - prevents connection from being closed by network infrastructure
-      keepAliveInterval: 300000,
+      // TCP keepalive: aligned with factory best practices (prevent cloud LB drops)
+      keepAliveInterval: KEEP_ALIVE_INTERVAL,
     };
 
     if (USE_TLS) {

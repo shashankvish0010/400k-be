@@ -136,9 +136,9 @@ function withJitter(delayMs: number): number {
  *    Reconnects with delays of ~200ms → ~400ms → ~800ms … up to ~20s,
  *    with ±25% jitter to spread reconnect storms across time.
  *
- *  commandTimeout: 30 000 ms (30 s, env-overridable)
- *    Time to wait for a Redis command response. 30 s is generous for cloud
- *    Redis latency (typically <50ms) while still catching genuine stalls.
+ *  commandTimeout: 60 000 ms (60 s, env-overridable)
+ *    Time to wait for a Redis command response. 60 s is generous for cloud
+ *    Redis latency (typically <50ms, but ~100ms+ for cross-region) while still catching genuine stalls.
  *
  *  connectTimeout: 20 000 ms (20 s, env-overridable)
  *    Time allowed to establish the TCP connection on startup.
@@ -180,7 +180,7 @@ export function getBullMQConnection(): ConnectionOptions {
 
     // ── Timeouts ─────────────────────────────────────────────────────────────
     connectTimeout: parseInt(process.env.REDIS_CONNECT_TIMEOUT || '20000', 10),
-    commandTimeout: parseInt(process.env.REDIS_COMMAND_TIMEOUT || '30000', 10),
+    commandTimeout: parseInt(process.env.REDIS_COMMAND_TIMEOUT || '60000', 10),
 
     // ── Retry strategy: jittered exponential backoff ─────────────────────────
     // Covers transient disconnects. Max 8 retries → ~80s total window.
