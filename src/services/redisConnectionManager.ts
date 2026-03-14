@@ -118,13 +118,13 @@ async function initializeSharedConnection(): Promise<RedisClientType> {
     // Error handling - never throw, just log
     sharedRedisClient.on('error', (err: any) => {
       const errorMessage = err?.message || String(err) || 'Unknown error';
-      
+
       // Throttle error logging for common connection errors to prevent spam
-      const isConnectionError = errorMessage.includes('Socket closed') || 
-                                errorMessage.includes('ECONNRESET') || 
-                                errorMessage.includes('ETIMEDOUT') ||
-                                errorMessage.includes('ECONNREFUSED');
-      
+      const isConnectionError = errorMessage.includes('Socket closed') ||
+        errorMessage.includes('ECONNRESET') ||
+        errorMessage.includes('ETIMEDOUT') ||
+        errorMessage.includes('ECONNREFUSED');
+
       if (isConnectionError) {
         // Log connection errors at debug level (they're handled by reconnection)
         logger.debug('⚠️ Shared Redis client connection error (will reconnect):', {
@@ -134,9 +134,9 @@ async function initializeSharedConnection(): Promise<RedisClientType> {
         // Log other errors at error level
         logger.error('❌ Shared Redis client error:', err);
       }
-      
+
       consecutiveFailures++;
-      
+
       // If too many failures, mark as unavailable but don't break
       if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
         if (consecutiveFailures === MAX_CONSECUTIVE_FAILURES) {
@@ -158,7 +158,7 @@ async function initializeSharedConnection(): Promise<RedisClientType> {
       consecutiveFailures = 0;
       lastHealthCheck = new Date();
       lastHealthCheckError = null; // Reset error timestamp on reconnection
-      
+
       // Start periodic health checks (restart if they were stopped)
       startHealthChecks();
     });
@@ -179,7 +179,7 @@ async function initializeSharedConnection(): Promise<RedisClientType> {
     // Connect with timeout
     await Promise.race([
       sharedRedisClient.connect(),
-      new Promise((_, reject) => 
+      new Promise((_, reject) =>
         setTimeout(() => reject(new Error('Connection timeout')), CONNECTION_TIMEOUT)
       )
     ]);
@@ -229,19 +229,19 @@ function startHealthChecks(): void {
       lastHealthCheckError = null; // Reset error timestamp on success
     } catch (error: any) {
       consecutiveFailures++;
-      
+
       // Throttle error logging to prevent spam
       const now = new Date();
-      const shouldLogError = !lastHealthCheckError || 
-                            (now.getTime() - lastHealthCheckError.getTime()) >= HEALTH_CHECK_ERROR_THROTTLE_MS;
-      
+      const shouldLogError = !lastHealthCheckError ||
+        (now.getTime() - lastHealthCheckError.getTime()) >= HEALTH_CHECK_ERROR_THROTTLE_MS;
+
       if (shouldLogError) {
         const errorMessage = error?.message || String(error) || 'Unknown error';
-        
+
         // Only log at warn level if it's a connection issue, debug for transient errors
-        if (errorMessage.includes('Socket closed') || 
-            errorMessage.includes('ECONNRESET') || 
-            errorMessage.includes('ETIMEDOUT')) {
+        if (errorMessage.includes('Socket closed') ||
+          errorMessage.includes('ECONNRESET') ||
+          errorMessage.includes('ETIMEDOUT')) {
           logger.debug('⚠️ Redis health check failed (connection issue):', {
             error: errorMessage,
             consecutiveFailures,
@@ -253,10 +253,10 @@ function startHealthChecks(): void {
             consecutiveFailures
           });
         }
-        
+
         lastHealthCheckError = now;
       }
-      
+
       if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
         // Only log this once when threshold is reached
         if (consecutiveFailures === MAX_CONSECUTIVE_FAILURES) {
@@ -285,10 +285,10 @@ function stopHealthChecks(): void {
  * Check if Redis is available and healthy
  */
 export function isRedisAvailable(): boolean {
-  return isInitialized && 
-         sharedRedisClient !== null && 
-         sharedRedisClient.isReady &&
-         consecutiveFailures < MAX_CONSECUTIVE_FAILURES;
+  return isInitialized &&
+    sharedRedisClient !== null &&
+    sharedRedisClient.isReady &&
+    consecutiveFailures < MAX_CONSECUTIVE_FAILURES;
 }
 
 /**
@@ -315,7 +315,7 @@ export function getConnectionHealth(): {
  */
 export async function closeSharedRedisConnection(): Promise<void> {
   stopHealthChecks();
-  
+
   if (sharedRedisClient) {
     try {
       if (sharedRedisClient.isReady || sharedRedisClient.isOpen) {
@@ -360,10 +360,10 @@ export async function executeRedisCommand<T>(
     return await command(client);
   } catch (error: any) {
     const errorMessage = error?.message || String(error) || '';
-    const isOOMErrorPattern = errorMessage.includes('OOM') || 
-                              errorMessage.includes('bigredis-max-ram') ||
-                              errorMessage.includes('command not allowed when used RAM');
-    
+    const isOOMErrorPattern = errorMessage.includes('OOM') ||
+      errorMessage.includes('bigredis-max-ram') ||
+      errorMessage.includes('command not allowed when used RAM');
+
     // CRITICAL FIX: Verify actual memory usage before logging OOM warnings
     // This prevents false positive warnings when memory is actually fine
     if (isOOMErrorPattern) {
@@ -371,7 +371,7 @@ export async function executeRedisCommand<T>(
         // Check actual memory usage to confirm if it's really an OOM error
         const { getRedisMemoryInfo } = await import('./redisMemoryMonitor');
         const memoryInfo = await getRedisMemoryInfo();
-        
+
         // Only log OOM warning if memory usage is actually high (>= 85%)
         // If memory is fine, it's likely a false positive or transient error
         if (memoryInfo && memoryInfo.usagePercentRss >= 85) {
