@@ -15,6 +15,7 @@ export interface SplitDocumentOptions {
   itemId?: string;
   tenantId?: string;
   userId?: string;
+  userAccessList?: string[];
   pagesPerChunk?: number; // Default: 20 pages per chunk
   requiresOCR?: boolean;
   ocrJobs?: string; // OCR threads (default: '1' for low memory)
@@ -187,7 +188,8 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
     requiresOCR = false,
     ocrJobs = '1',
     contentType = 'application/pdf',
-    fileSizeBytes
+    fileSizeBytes,
+    userAccessList
   } = options;
   
   const jobId = uuidv4();
@@ -418,6 +420,7 @@ export async function splitDocumentIntoPageChunks(options: SplitDocumentOptions)
           itemId,
           tenantId,
           userId,
+          userAccessList,
           requiresOCR,
           ocrJobs,
           contentType

@@ -108,6 +108,13 @@ Respond with a JSON object in this exact format:
     "identifiersInMust": true or false,
     "useShouldClause": true or false,
     "minimumShouldMatch": 1 or null
+  } or null,
+  "discovery": {
+    "citations": ["Ref: DOC-123"] or null,
+    "temporal": {
+      "before": "Event A" or null,
+      "after": "Event B" or null
+    } or null
   } or null
 }
 
@@ -142,6 +149,11 @@ Understand entities and concepts from context and meaning, not just surface patt
   - Date ranges: "between January 1, 2020 and December 31, 2023" → from_date: "2020-01-01", to_date: "2023-12-31"
   - Always use ISO format (YYYY-MM-DD) for specific dates
   - Understand relative dates: "recent", "last year", "this month" from context
+  - Understand temporal qualifiers: "before May 2021" → to_date: "2021-05-01", "after March 2020" → from_date: "2020-03-31"
+
+- **discovery**:
+  - **citations**: Extract explicit mentions of other documents or exhibits (e.g., "See Exhibit A", "Ref: DOC-123")
+  - **temporal**: Extract relative temporal descriptions (e.g., "before the signing", "after the termination notice")
 
 - **filters**: Understand document type and format requirements semantically
   - **doc_types**: Understand document types from context:

@@ -8,7 +8,7 @@ import { splitPdfIntoChunks } from '../utils/qpdf';
 import { ocrPdfBuffer } from '../utils/ocrmypdf';
 import { chunkWithLegalStructure } from './chunkService';
 import aiService from './aiService';
-import { indexChunk } from './searchService';
+import { indexChunk, indexPage, indexDocument } from './searchService';
 import { getS3DownloadUrl } from './s3Service';
 import { updateChunkProgress } from './documentSplitterService';
 import { v4 as uuidv4 } from 'uuid';
@@ -31,6 +31,7 @@ export interface PageChunkOptions {
   itemId?: string;
   tenantId?: string;
   userId?: string;
+  userAccessList?: string[];
   requiresOCR?: boolean;
   ocrJobs?: string;
   contentType?: string;
@@ -92,6 +93,7 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
     itemId,
     tenantId,
     userId,
+    userAccessList,
     requiresOCR = false,
     ocrJobs = '1',
     contentType = 'application/pdf'
@@ -513,393 +515,102 @@ export async function processPageChunk(options: PageChunkOptions): Promise<Chunk
       entities = {}; // Continue with empty entities
     }
 
-    // Step 7: Generate embeddings in batches to avoid token limit
-    logger.info(`🧠 Generating embeddings for chunk ${chunkIndex} (${textChunks.length} chunks)...`);
+    // Step 7: Group by Page for Hierarchical Indexing
+    const chunksByPage: Map<number, typeof textChunks> = new Map();
+    textChunks.forEach(c => {
+      const pg = c.pageNumber || startPage;
+      if (!chunksByPage.has(pg)) chunksByPage.set(pg, []);
+      chunksByPage.get(pg)!.push(c);
+    });
 
-    // text-embedding-3-small has a max of 8192 tokens per request
-    // Some text can tokenize very densely (1-2 chars per token with numbers/special chars)
-    // Example: 9290 chars = 9118 tokens (1.02 chars/token) - way denser than expected!
-    const MAX_TOKENS_PER_REQUEST = 8192; // text-embedding-3-small limit
-    const ESTIMATED_CHARS_PER_TOKEN = 2; // Very conservative: 2 chars per token (worst case)
-    const MAX_CHARS_PER_CHUNK = 5000; // Hard limit: ~2500 tokens max per chunk (safety margin)
-    const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.4; // 40% safety margin
-
-    // Adaptive batch size based on memory usage and chunk sizes
-    const currentMemMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
-    let EMBEDDING_BATCH_SIZE;
-
-    // Calculate max safe batch size based on chunk sizes
-    const avgChunkSize = textChunks.length > 0 ?
-      textChunks.reduce((sum, c) => sum + c.text.length, 0) / textChunks.length : 2000;
-    const maxBatchBySize = Math.max(1, Math.floor(MAX_CHARS_PER_BATCH / avgChunkSize));
-
-    if (currentMemMB > 700) {
-      EMBEDDING_BATCH_SIZE = Math.min(3, maxBatchBySize); // Very small batches if memory high
-      logger.warn(`⚠️ High memory (${currentMemMB}MB), using small batch size: ${EMBEDDING_BATCH_SIZE}`);
-    } else if (currentMemMB > 600) {
-      EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize); // Small batches if memory moderate
-      logger.warn(`⚠️ Moderate memory (${currentMemMB}MB), using batch size: ${EMBEDDING_BATCH_SIZE}`);
-    } else if (fileSizeMB > 100) {
-      EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize); // Small batches for large files
-    } else {
-      // Start with batch size of 5 to be conservative (reduced from 50)
-      EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize);
-    }
-
-    logger.info(`📊 Embedding batch configuration: max=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}, maxBatchChars=${Math.round(MAX_CHARS_PER_BATCH)}`);
-    let allVectors: number[][] = [];
+    // Step 8: Generate Embeddings (Robust Batching)
+    logger.info(`🧠 Generating embeddings for chunk ${chunkIndex} (${textChunks.length} fragments)...`);
+    const vectors: number[][] = [];
     let modelVersion: string | undefined;
-    let indexedCount = 0;
+    const chunkTexts = textChunks.map(c => c.text);
+    const EMBEDDING_BATCH_SIZE = 5;
 
-    // Get S3 URL once (reused for all batches)
-    const s3Url = await getS3DownloadUrl(key, 86400, undefined, bucket); // 24 hour expiry
-
-    // Process embeddings in batches
-    for (let i = 0; i < textChunks.length; i += EMBEDDING_BATCH_SIZE) {
-      // Check memory before each batch
-      const batchMemMB = Math.round(process.memoryUsage().rss / 1024 / 1024);
-      if (batchMemMB > 900) { // 90% of 1GB
-        logger.warn(`⚠️ Memory critical (${batchMemMB}MB), stopping embedding at batch ${i}/${textChunks.length} for chunk ${chunkIndex}`);
-        break; // Stop processing to prevent OOM
-      }
-
-      const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textChunks.length);
-      const batch = textChunks.slice(i, batchEnd);
-
-      logger.info(`📦 Processing embedding batch ${i}-${batchEnd} (Memory: ${batchMemMB}MB)`);
-
-      // First check: ensure no individual chunk exceeds character limit
-      const oversizedChunks = batch.filter(c => c.text.length > MAX_CHARS_PER_CHUNK);
-      if (oversizedChunks.length > 0) {
-        logger.warn(`⚠️ Found ${oversizedChunks.length} chunks exceeding ${MAX_CHARS_PER_CHUNK} chars, processing individually...`);
-        // Process individually to handle oversized chunks
-        for (const singleChunk of batch) {
-          try {
-            if (singleChunk.text.length > MAX_CHARS_PER_CHUNK) {
-              logger.warn(`⚠️ Chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
-              const zeroVector = new Array(1536).fill(0);
-              allVectors.push(zeroVector);
-              continue;
-            }
-            const chunkTokens = Math.ceil(singleChunk.text.length / ESTIMATED_CHARS_PER_TOKEN);
-            if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
-              logger.warn(`⚠️ Single chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
-              const zeroVector = new Array(1536).fill(0);
-              allVectors.push(zeroVector);
-              continue;
-            }
-            const embedRes = await aiService.embed([singleChunk.text]);
-            const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
-            if (!modelVersion) {
-              modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-            }
-            allVectors.push(vector);
-          } catch (embedError: any) {
-            logger.error(`❌ Failed to embed chunk: ${embedError?.message?.substring(0, 100)}`);
-            const zeroVector = new Array(1536).fill(0);
-            allVectors.push(zeroVector);
-          }
-        }
-        continue;
-      }
-
-      // Check if batch exceeds token limit by character count
-      const batchChars = batch.reduce((sum, c) => sum + c.text.length, 0);
-      const batchTokens = Math.ceil(batchChars / ESTIMATED_CHARS_PER_TOKEN);
-
-      // Validate batch doesn't exceed token limit
-      if (batchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
-        logger.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST} tokens, ${batchChars} chars), processing ${batch.length} chunks individually...`);
-        for (const singleChunk of batch) {
-          try {
-            // Check character limit first (more reliable than token estimation)
-            if (singleChunk.text.length > MAX_CHARS_PER_CHUNK) {
-              logger.warn(`⚠️ Single chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
-              // Create a zero vector as placeholder
-              const zeroVector = new Array(1536).fill(0);
-              const chunk_id = uuidv4();
-              const now = new Date().toISOString();
-              await indexChunk({
-                chunk_id,
-                doc_id: itemId || jobId,
-                original_file_name: key.split('/').pop(),
-                s3_url: s3Url,
-                s3_key: key,
-                text: singleChunk.text,
-                page_start: startPage,
-                page_end: endPage,
-                page_number: startPage,
-                section_title: singleChunk.sectionTitle,
-                clause_number: singleChunk.clauseNumber,
-                source_context: singleChunk.sourceContext,
-                start_index: singleChunk.startIndex,
-                end_index: singleChunk.endIndex,
-                embedding: zeroVector,
-                model_version: String(modelVersion || ''),
-                created_at: now,
-                tenant_id: tenantId,
-                judiciary: entities.judiciary || [],
-                parties: entities.parties || [],
-                dates: entities.dates || [],
-                jurisdictions: entities.jurisdictions || [],
-                case_names: entities.case_names || [],
-                topics: entities.topics || [],
-                case_numbers: entities.case_numbers || [],
-                language: entities.language || []
-              });
-              indexedCount++;
-              continue;
-            }
-
-            const embedRes = await aiService.embed([singleChunk.text]);
-            const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
-            if (!modelVersion) {
-              modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-            }
-
-            // Index immediately
-            const chunk_id = uuidv4();
-            const now = new Date().toISOString();
-            await indexChunk({
-              chunk_id,
-              doc_id: itemId || jobId,
-              original_file_name: key.split('/').pop(),
-              s3_url: s3Url,
-              s3_key: key,
-              text: singleChunk.text,
-              page_start: startPage,
-              page_end: endPage,
-              page_number: startPage,
-              section_title: singleChunk.sectionTitle,
-              clause_number: singleChunk.clauseNumber,
-              source_context: singleChunk.sourceContext,
-              start_index: singleChunk.startIndex,
-              end_index: singleChunk.endIndex,
-              embedding: vector,
-              model_version: String(modelVersion || ''),
-              created_at: now,
-              tenant_id: tenantId,
-              judiciary: entities.judiciary || [],
-              parties: entities.parties || [],
-              dates: entities.dates || [],
-              jurisdictions: entities.jurisdictions || [],
-              case_names: entities.case_names || [],
-              topics: entities.topics || [],
-              case_numbers: entities.case_numbers || [],
-              language: entities.language || []
-            });
-            indexedCount++;
-          } catch (embedError: any) {
-            const errorMsg = embedError?.message || String(embedError);
-            logger.error(`❌ Failed to embed chunk ${i} in page chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
-            // Continue with next chunk - don't fail entire batch
-          }
-        }
-        continue;
-      }
-
+    for (let i = 0; i < chunkTexts.length; i += EMBEDDING_BATCH_SIZE) {
+      const batch = chunkTexts.slice(i, i + EMBEDDING_BATCH_SIZE);
       try {
-        // Generate embeddings for this batch
-        const batchTexts = batch.map(c => c.text);
-
-        // Double-check batch size before embedding
-        const finalBatchTokens = Math.ceil(batchTexts.reduce((sum, t) => sum + t.length, 0) / ESTIMATED_CHARS_PER_TOKEN);
-        if (finalBatchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
-          logger.warn(`⚠️ Final batch check: exceeds token limit (${finalBatchTokens}/${MAX_TOKENS_PER_REQUEST} tokens), reducing batch size`);
-          // Process individually instead
-          for (const singleChunk of batch) {
-            try {
-              // Check character limit first
-              if (singleChunk.text.length > MAX_CHARS_PER_CHUNK) {
-                logger.warn(`⚠️ Single chunk exceeds character limit (${singleChunk.text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
-                const zeroVector = new Array(1536).fill(0);
-                allVectors.push(zeroVector);
-                continue;
-              }
-              const chunkTokens = Math.ceil(singleChunk.text.length / ESTIMATED_CHARS_PER_TOKEN);
-              if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
-                logger.warn(`⚠️ Single chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
-                const zeroVector = new Array(1536).fill(0);
-                allVectors.push(zeroVector);
-                continue;
-              }
-              const embedRes = await aiService.embed([singleChunk.text]);
-              const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
-              if (!modelVersion) {
-                modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-              }
-              allVectors.push(vector);
-            } catch (embedError: any) {
-              logger.error(`❌ Failed to embed individual chunk: ${embedError?.message?.substring(0, 100)}`);
-              // Use zero vector as fallback
-              const zeroVector = new Array(1536).fill(0);
-              allVectors.push(zeroVector);
-            }
-          }
-          continue;
-        }
-
-        const embedRes = await aiService.embed(batchTexts);
-        const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
+        const embedRes = await aiService.embed(batch);
+        const batchVectors = Array.isArray(embedRes) ? embedRes.map((e: any) => e.vector) : [embedRes.vector];
+        vectors.push(...batchVectors);
         if (!modelVersion) {
           modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
         }
-        allVectors.push(...vectors);
+      } catch (embedError: any) {
+        logger.warn(`⚠️ Embedding batch ${i} failed, using zero vectors as fallback:`, embedError.message);
+        batch.forEach(() => vectors.push(new Array(1536).fill(0)));
+      }
+      optimizeMemory();
+    }
 
-        // Index each chunk in this batch
-        const now = new Date().toISOString();
-        for (let j = 0; j < batch.length; j++) {
-          const chunkData = batch[j];
-          const chunk_id = uuidv4();
+    // Step 9: Hierarchical Indexing (Pages and Fragments)
+    const now = new Date().toISOString();
+    let indexedCount = 0;
+    const s3Url = await getS3DownloadUrl(key, 86400, undefined, bucket);
 
-          await indexChunk({
-            chunk_id,
-            doc_id: itemId || jobId,
-            original_file_name: key.split('/').pop(),
-            s3_url: s3Url,
-            s3_key: key,
-            text: chunkData.text,
-            page_start: startPage,
-            page_end: endPage,
-            page_number: startPage,
-            section_title: chunkData.sectionTitle,
-            clause_number: chunkData.clauseNumber,
-            source_context: chunkData.sourceContext,
-            start_index: chunkData.startIndex,
-            end_index: chunkData.endIndex,
-            embedding: vectors[j],
-            model_version: String(modelVersion || ''),
-            created_at: now,
-            tenant_id: tenantId,
-            judiciary: entities.judiciary || [],
-            parties: entities.parties || [],
-            dates: entities.dates || [],
-            jurisdictions: entities.jurisdictions || [],
-            case_names: entities.case_names || [],
-            topics: entities.topics || [],
-            case_numbers: entities.case_numbers || [],
-            language: entities.language || []
-          });
-          indexedCount++;
-        }
+    for (const [pageNum, pageChunks] of chunksByPage.entries()) {
+      const page_id = uuidv4();
+      const pageText = pageChunks.map(c => c.text).join(' ');
+      
+      // Page-level context extraction
+      const pageEntities = await extractEntitiesFromText(pageText, 5000);
 
-        // Clear batch data to help GC
-        batch.length = 0;
+      await indexPage({
+        page_id,
+        doc_id: itemId || jobId,
+        tenant_id: tenantId,
+        page_number: pageNum,
+        summary: `Page ${pageNum} analysis`,
+        relationships: pageEntities.relationships,
+        citations: pageEntities.citations,
+        sequence_number: pageNum * 1000,
+        ...pageEntities
+      });
 
-        // Free memory after each batch
-        optimizeMemory();
-
-        // Small delay to allow GC to run
-        await new Promise(resolve => setTimeout(resolve, 100));
-
-      } catch (batchError: any) {
-        const errorMsg = batchError?.message || String(batchError);
-        const isTokenLimit = errorMsg.includes('max_tokens') ||
-          errorMsg.includes('token length') ||
-          errorMsg.includes('requested') ||
-          errorMsg.includes('context length');
-
-        if (isTokenLimit) {
-          logger.warn(`⚠️ Batch ${i}-${batchEnd} exceeded token limit, processing chunks individually...`);
-          // Retry each chunk individually
-          for (const singleChunk of batch) {
-            try {
-              const chunkTokens = Math.ceil(singleChunk.text.length / ESTIMATED_CHARS_PER_TOKEN);
-              if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.9) {
-                logger.warn(`⚠️ Individual chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
-                const zeroVector = new Array(1536).fill(0);
-                const chunk_id = uuidv4();
-                const now = new Date().toISOString();
-                await indexChunk({
-                  chunk_id,
-                  doc_id: itemId || jobId,
-                  original_file_name: key.split('/').pop(),
-                  s3_url: s3Url,
-                  s3_key: key,
-                  text: singleChunk.text,
-                  page_start: startPage,
-                  page_end: endPage,
-                  page_number: startPage,
-                  section_title: singleChunk.sectionTitle,
-                  clause_number: singleChunk.clauseNumber,
-                  source_context: singleChunk.sourceContext,
-                  start_index: singleChunk.startIndex,
-                  end_index: singleChunk.endIndex,
-                  embedding: zeroVector,
-                  model_version: String(modelVersion || ''),
-                  created_at: now,
-                  tenant_id: tenantId,
-                  judiciary: entities.judiciary || [],
-                  parties: entities.parties || [],
-                  dates: entities.dates || [],
-                  jurisdictions: entities.jurisdictions || [],
-                  case_names: entities.case_names || [],
-                  topics: entities.topics || [],
-                  case_numbers: entities.case_numbers || [],
-                  language: entities.language || []
-                });
-                indexedCount++;
-                continue;
-              }
-
-              const embedRes = await aiService.embed([singleChunk.text]);
-              const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
-              if (!modelVersion) {
-                modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-              }
-
-              // Index immediately
-              const chunk_id = uuidv4();
-              const now = new Date().toISOString();
-              await indexChunk({
-                chunk_id,
-                doc_id: itemId || jobId,
-                original_file_name: key.split('/').pop(),
-                s3_url: s3Url,
-                s3_key: key,
-                text: singleChunk.text,
-                page_start: startPage,
-                page_end: endPage,
-                page_number: startPage,
-                section_title: singleChunk.sectionTitle,
-                clause_number: singleChunk.clauseNumber,
-                source_context: singleChunk.sourceContext,
-                start_index: singleChunk.startIndex,
-                end_index: singleChunk.endIndex,
-                embedding: vector,
-                model_version: String(modelVersion || ''),
-                created_at: now,
-                tenant_id: tenantId,
-                judiciary: entities.judiciary || [],
-                parties: entities.parties || [],
-                dates: entities.dates || [],
-                jurisdictions: entities.jurisdictions || [],
-                case_names: entities.case_names || [],
-                topics: entities.topics || [],
-                case_numbers: entities.case_numbers || [],
-                language: entities.language || []
-              });
-              indexedCount++;
-            } catch (embedError: any) {
-              const embedErrorMsg = embedError?.message || String(embedError);
-              if (embedErrorMsg.includes('max_tokens') || embedErrorMsg.includes('token')) {
-                logger.warn(`⚠️ Individual chunk still exceeds token limit, using zero vector`);
-                const zeroVector = new Array(1536).fill(0);
-                // Store the vector anyway
-              } else {
-                logger.error(`❌ Failed to embed individual chunk in page chunk ${chunkIndex}: ${embedErrorMsg.substring(0, 200)}`);
-              }
-              // Continue with next chunk
-            }
-          }
-        } else {
-          logger.error(`❌ Failed to embed batch ${i}-${batchEnd} in page chunk ${chunkIndex}: ${errorMsg.substring(0, 200)}`);
-          // Continue with next batch - don't fail entire chunk processing
-        }
+      for (const chunkData of pageChunks) {
+        const chunkIdx = textChunks.indexOf(chunkData);
+        const vector = vectors[chunkIdx] || new Array(1536).fill(0);
+        
+        await indexChunk({
+          chunk_id: uuidv4(),
+          doc_id: itemId || jobId,
+          page_id, // Link to Parent Page
+          s3_url: s3Url,
+          s3_key: key,
+          text: chunkData.text,
+          page_number: pageNum,
+          section_title: chunkData.sectionTitle,
+          clause_number: chunkData.clauseNumber,
+          source_context: chunkData.sourceContext,
+          embedding: vector,
+          model_version: String(modelVersion || ''),
+          created_at: now,
+          tenant_id: tenantId,
+          // Precision context inheritance from Page Discovery
+          events: pageEntities.events,
+          incidents: pageEntities.incidents,
+          people_involved: pageEntities.people_involved,
+          emails_involved: pageEntities.emails_involved,
+          user_access_list: userAccessList,
+          relationships: pageEntities.relationships,
+          citations: pageEntities.citations,
+          sequence_number: (pageNum * 1000) + pageChunks.indexOf(chunkData),
+          // Merge with global entities if available
+          judiciary: entities.judiciary,
+          parties: entities.parties,
+          jurisdictions: entities.jurisdictions,
+          case_names: entities.case_names,
+          topics: entities.topics,
+          language: entities.language
+        });
+        indexedCount++;
       }
     }
 
-    logger.info(`✅ Generated and indexed ${indexedCount} embeddings for chunk ${chunkIndex} (out of ${textChunks.length} chunks)`);
+    logger.info(`✅ Hierarchical Indexing Complete: ${indexedCount} fragments stored for page chunk ${chunkIndex}.`);
 
     // Clear text chunks to free memory
     textChunks.length = 0;

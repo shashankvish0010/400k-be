@@ -41,6 +41,8 @@ export interface IngestMessageBody {
   fileSizeBytes?: number; // File size in bytes
   // For image processing
   imageType?: string;
+  // ACL / Tenant Fields
+  userAccessList?: string[];
   // Retry mechanism
   retryCount?: number;
   maxRetries?: number;

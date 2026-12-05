@@ -64,14 +64,24 @@ export function classifyQuerySearchMode(querySpec: QuerySpec): QueryClassificati
     useDeterministicMode: querySpec.retrievalCharacteristics?.useDeterministicMode
   });
   
+  // Check for discovery entities
+  const hasDiscoveryEntities = (querySpec.events?.length || 0) > 0 || 
+                               (querySpec.incidents?.length || 0) > 0 || 
+                               (querySpec.people_involved?.length || 0) > 0;
+
+  // Check for page filter
+  const hasPageFilter = !!querySpec.page_number;
+  
   // Determine mode
-  if (explicitDeterministic || hasExactIdentifiers || hasParties || hasDateRange || isListingIntent) {
+  if (explicitDeterministic || hasExactIdentifiers || hasParties || hasDateRange || isListingIntent || hasDiscoveryEntities || hasPageFilter) {
     const reasons: string[] = [];
     if (explicitDeterministic) reasons.push('explicit flag');
     if (hasExactIdentifiers) reasons.push(`${querySpec.exactIdentifiers?.length} exact identifiers`);
     if (hasParties) reasons.push(`${querySpec.parties?.length} parties`);
     if (hasDateRange) reasons.push('date range filter');
     if (isListingIntent) reasons.push('listing intent');
+    if (hasDiscoveryEntities) reasons.push('discovery entities');
+    if (hasPageFilter) reasons.push(`page ${querySpec.page_number} filter`);
     
     return {
       mode: 'deterministic',

@@ -3,6 +3,7 @@ export interface ExtractResult {
   pageCount?: number;
   extractionMethod?: 'native' | 'ocr';
   wordCount?: number;
+  pages?: Array<{ page_number: number; text: string }>;
 }
 
 import fs from 'node:fs/promises';
@@ -12,7 +13,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { optimizeMemory } from '../utils/memoryUtils';
 import { v4 as uuidv4 } from 'uuid';
-import { ocrPdf, ocrImage } from './ocrApiService';
+import { ocrPdf, ocrImage, ocrPdfFull } from './ocrApiService';
 import { ocrJobTracker } from './ocrJobTracker';
 import logger from '../utils/logger';
 
@@ -58,27 +59,34 @@ async function extractPdf(buffer: Buffer, s3Key?: string): Promise<ExtractResult
     await fs.writeFile(tempFilePath, buffer);
     logger.info(`💾 Written PDF to temp file: ${tempFilePath} (${Math.round(fileSizeBytes / 1024 / 1024)}MB)`);
     
-    // Call OCR API (file will be deleted inside ocrPdf after upload)
-    logger.info('📤 Sending PDF to OCR API...');
-    const extractedText = await ocrPdf(tempFilePath);
-    tempFilePath = null; // File already deleted by ocrPdf
+    // Call OCR API (file will be deleted inside ocrPdfFull after upload)
+    logger.info('📤 Sending PDF to OCR API for structured extraction...');
+    const ocrResult = await ocrPdfFull(tempFilePath);
+    tempFilePath = null; // File already deleted
     
     // Optimize memory after processing
     optimizeMemory();
     
+    const extractedText = ocrResult.pages
+      .sort((a, b) => a.page_number - b.page_number)
+      .map(p => p.text)
+      .join('\n\n');
+
     const words = extractedText.trim().split(/\s+/).filter((word: string) => word.length > 0);
     const wordCount = words.length;
     
     logger.info('✅ PDF OCR extraction completed:', {
       textLength: extractedText.length,
-      wordCount,
-      textPreview: extractedText.substring(0, 200) + (extractedText.length > 200 ? '...' : '')
+      pageCount: ocrResult.pages.length,
+      wordCount
     });
     
     return {
       text: extractedText,
       extractionMethod: 'ocr',
-      wordCount
+      wordCount,
+      pages: ocrResult.pages,
+      pageCount: ocrResult.pages.length
     };
     
   } catch (error: any) {

@@ -15,6 +15,7 @@ const PASS = process.env.OPENSEARCH_PASSWORD as string | undefined;
 const EMBED_DIM = Number(process.env.EMBEDDING_DIM || 1536);
 export const CHUNKS_INDEX = process.env.OS_CHUNKS_INDEX || 'chunks';
 export const DOCS_INDEX = process.env.OS_DOCS_INDEX || 'documents';
+export const PAGES_INDEX = process.env.OS_PAGES_INDEX || 'pages';
 // Allow field/query-style overrides for compatibility with existing indices
 const VECTOR_FIELD = process.env.OS_VECTOR_FIELD || 'embedding';
 const TEXT_FIELD = process.env.OS_TEXT_FIELD || 'text';
@@ -365,6 +366,7 @@ async function ensureChunksIndex() {
       properties: {
         chunk_id: { type: 'keyword' },
         doc_id: { type: 'keyword' },
+        page_id: { type: 'keyword' }, // Link to parent page object
         tenant_id: { type: 'keyword' },
         original_file_name: { type: 'keyword' },
         s3_url: { type: 'keyword' },
@@ -375,13 +377,27 @@ async function ensureChunksIndex() {
         page_number: { type: 'integer' },
         section_title: { type: 'text', analyzer: 'standard' },
         clause_number: { type: 'keyword' },
+        legal_tag: { type: 'keyword' }, // e.g., 'Defined Term', 'Termination'
         source_context: { type: 'text', analyzer: 'standard' },
         start_index: { type: 'integer' },
         end_index: { type: 'integer' },
         model_version: { type: 'keyword' },
         embedding: { type: 'knn_vector', dimension: EMBED_DIM },
         created_at: { type: 'date' },
-        // Entity fields for enrichment
+        // ACL / Tenant Fields
+        user_access_list: { type: 'keyword' },
+        // Phase 2: Relationship Triplets
+        relationships: {
+          type: 'nested',
+          properties: {
+            subject: { type: 'keyword' },
+            predicate: { type: 'keyword' },
+            object: { type: 'keyword' }
+          }
+        },
+        citations: { type: 'keyword' },
+        sequence_number: { type: 'long' },
+        // Entity fields duplicated from page for convenience
         judiciary: { type: 'keyword' },
         parties: { type: 'keyword' },
         dates: { type: 'keyword' },
@@ -390,6 +406,10 @@ async function ensureChunksIndex() {
         topics: { type: 'keyword' },
         case_numbers: { type: 'keyword' },
         language: { type: 'keyword' },
+        events: { type: 'keyword' },
+        incidents: { type: 'keyword' },
+        people_involved: { type: 'keyword' },
+        emails_involved: { type: 'keyword' },
       },
     },
   } as any;
@@ -402,6 +422,55 @@ async function ensureChunksIndex() {
       logger.info('ℹ️ Chunks index already exists, skipping creation');
     } else {
       logger.error('❌ Failed to create chunks index:', e);
+      throw e;
+    }
+  }
+}
+
+async function ensurePagesIndex() {
+  const mapping = {
+    settings: { index: { number_of_shards: 3, number_of_replicas: 1 } },
+    mappings: {
+      properties: {
+        page_id: { type: 'keyword' },
+        doc_id: { type: 'keyword' },
+        tenant_id: { type: 'keyword' },
+        page_number: { type: 'integer' },
+        summary: { type: 'text' },
+        events: { type: 'keyword' },
+        incidents: { type: 'keyword' },
+        people_involved: { type: 'keyword' },
+        emails_involved: { type: 'keyword' },
+        locations: { type: 'keyword' },
+        judiciary: { type: 'keyword' },
+        parties: { type: 'keyword' },
+        dates: { type: 'keyword' },
+        jurisdictions: { type: 'keyword' },
+        topics: { type: 'keyword' },
+        created_at: { type: 'date' },
+        // ACL / Tenant Fields
+        user_access_list: { type: 'keyword' },
+        // Phase 2: Relationship Triplets
+        relationships: {
+          type: 'nested',
+          properties: {
+            subject: { type: 'keyword' },
+            predicate: { type: 'keyword' },
+            object: { type: 'keyword' }
+          }
+        },
+      },
+    },
+  } as any;
+  try {
+    logger.info('🔧 Creating pages index...');
+    await request(`/${PAGES_INDEX}`, { method: 'PUT', body: JSON.stringify(mapping) });
+    logger.info('✅ Pages index created successfully');
+  } catch (e: any) {
+    if (String(e.message).includes('resource_already_exists_exception')) {
+      logger.info('ℹ️ Pages index already exists, skipping creation');
+    } else {
+      logger.error('❌ Failed to create pages index:', e);
       throw e;
     }
   }
@@ -421,6 +490,24 @@ async function ensureDocsIndex() {
         acl: { type: 'keyword' },
         created_at: { type: 'date' },
         updated_at: { type: 'date' },
+        // Global Entity Registry (Normalized)
+        people_involved: { type: 'keyword' },
+        global_events: { type: 'keyword' },
+        global_incidents: { type: 'keyword' },
+        emails_involved: { type: 'keyword' },
+        jurisdictions: { type: 'keyword' },
+        judiciary: { type: 'keyword' },
+        // ACL / Tenant Fields
+        user_access_list: { type: 'keyword' },
+        // Phase 2: Relationship Triplets
+        relationships: {
+          type: 'nested',
+          properties: {
+            subject: { type: 'keyword' },
+            predicate: { type: 'keyword' },
+            object: { type: 'keyword' }
+          }
+        },
       },
     },
   } as any;
@@ -441,6 +528,7 @@ async function ensureDocsIndex() {
 export async function indexChunk(doc: {
   chunk_id: string;
   doc_id: string;
+  page_id?: string;
   tenant_id?: string;
   original_file_name?: string;
   s3_url?: string;
@@ -457,7 +545,7 @@ export async function indexChunk(doc: {
   embedding?: number[];
   model_version?: string;
   created_at?: string;
-  // Entity fields for enrichment
+  // Discovery Layer Entities
   judiciary?: string[];
   parties?: string[];
   dates?: string[];
@@ -466,6 +554,16 @@ export async function indexChunk(doc: {
   topics?: string[];
   case_numbers?: string[];
   language?: string[];
+  events?: string[];
+  incidents?: string[];
+  people_involved?: string[];
+  emails_involved?: string[];
+  // ACL / Tenant Fields
+  user_access_list?: string[];
+  // Phase 2: Relationship Triplets
+  relationships?: Array<{ subject: string; predicate: string; object: string }>;
+  citations?: string[];
+  sequence_number?: number;
 }, chunksIndex?: string) {
   const targetIndex = chunksIndex || CHUNKS_INDEX;
   logger.info('📝 Indexing chunk to OpenSearch:', {
@@ -528,10 +626,144 @@ export async function indexChunk(doc: {
   }
 }
 
-// Types for search functionality
+export async function indexPage(page: {
+  page_id: string;
+  doc_id: string;
+  tenant_id?: string;
+  page_number: number;
+  summary?: string;
+  events?: string[];
+  incidents?: string[];
+  people_involved?: string[];
+  emails_involved?: string[];
+  locations?: string[];
+  judiciary?: string[];
+  parties?: string[];
+  dates?: string[];
+  jurisdictions?: string[];
+  topics?: string[];
+  created_at?: string;
+  // ACL / Tenant Fields
+  user_access_list?: string[];
+  // Phase 2: Relationship Triplets
+  relationships?: Array<{ subject: string; predicate: string; object: string }>;
+  // Phase 3: Citation Engine
+  citations?: string[];
+  // Phase 4: Temporal Ordering
+  sequence_number?: number;
+}) {
+  logger.info('📝 Indexing page to OpenSearch:', {
+    page_id: page.page_id,
+    doc_id: page.doc_id,
+    page_number: page.page_number
+  });
+
+  try {
+    const response = await request(`/${PAGES_INDEX}/_doc/${encodeURIComponent(page.page_id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(page),
+    });
+    return response;
+  } catch (error) {
+    logger.error('❌ Failed to index page:', error);
+    throw error;
+  }
+}
+
+export async function indexDocument(doc: {
+  doc_id: string;
+  tenant_id?: string;
+  title: string;
+  doc_type?: string;
+  date?: string;
+  acl?: string[];
+  created_at?: string;
+  updated_at?: string;
+  // Global registries
+  people_involved?: string[];
+  global_events?: string[];
+  global_incidents?: string[];
+  emails_involved?: string[];
+  jurisdictions?: string[];
+  judiciary?: string[];
+  // ACL / Tenant Fields
+  user_access_list?: string[];
+  // Phase 2: Relationship Triplets
+  relationships?: Array<{ subject: string; predicate: string; object: string }>;
+  // Phase 3: Citation Engine
+  citations?: string[];
+}) {
+  logger.info('📝 Indexing document metadata to OpenSearch:', {
+    doc_id: doc.doc_id,
+    title: doc.title
+  });
+
+  try {
+    const response = await request(`/${DOCS_INDEX}/_doc/${encodeURIComponent(doc.doc_id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(doc),
+    });
+    return response;
+  } catch (error) {
+    logger.error('❌ Failed to index document:', error);
+    throw error;
+  }
+}
+
+export async function saveHierarchical(data: {
+  doc: {
+    doc_id: string;
+    tenant_id?: string;
+    title: string;
+    doc_type?: string;
+    date?: string;
+    acl?: string[];
+    people_involved?: string[];
+    global_events?: string[];
+    global_incidents?: string[];
+    emails_involved?: string[];
+    jurisdictions?: string[];
+    judiciary?: string[];
+  };
+  pages: Array<{
+    page_id: string;
+    page_number: number;
+    summary?: string;
+    events?: string[];
+    incidents?: string[];
+    people_involved?: string[];
+    emails_involved?: string[];
+    text: string;
+  }>;
+}) {
+  const { doc, pages } = data;
+  const now = new Date().toISOString();
+
+  // 1. Index Document Metadata
+  await indexDocument({
+    ...doc,
+    created_at: now,
+    updated_at: now
+  });
+
+  // 2. Index Pages
+  for (const page of pages) {
+    await indexPage({
+      ...page,
+      doc_id: doc.doc_id,
+      tenant_id: doc.tenant_id,
+      created_at: now
+    });
+    // Fragments/Chunks are usually indexed by the worker after embedding
+  }
+}
+
+// Search functionality
 export interface SearchOptions {
   size?: number;
   tenantId?: string;
+  userId?: string; // Current user ID for ACL check
+  userAccessList?: string[]; // Groups/teams for ACL check
   docId?: string;
   minScore?: number;
   includeMetadata?: boolean;
@@ -770,6 +1002,15 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
     // This will be handled in the search functions after getting results
   }
 
+  // ✅ Page Number Filter
+  if (querySpec.page_number) {
+    filters.push({
+      term: {
+        page_number: querySpec.page_number
+      }
+    });
+  }
+
   // ✅ Geographic filter for customer location
   // Filters documents based on customer address/location mentioned in text
   if (querySpec.additionalFilters?.geographic) {
@@ -804,6 +1045,68 @@ function buildQuerySpecFilters(querySpec?: import('../types/queryTransformation'
     } else {
       logger.warn(`⚠️ No geographic terms defined for: ${geo}`);
     }
+  }
+
+  // ✅ Discovery Layer Filters
+  if (querySpec.events && querySpec.events.length > 0) {
+    const events = (querySpec.events as string[]).slice(0, 50); // Hard cap for safety
+    filters.push({
+      terms: {
+        events: events
+      }
+    });
+  }
+
+  if (querySpec.incidents && querySpec.incidents.length > 0) {
+    const incidents = (querySpec.incidents as string[]).slice(0, 50);
+    filters.push({
+      terms: {
+        incidents: incidents
+      }
+    });
+  }
+
+  if (querySpec.people_involved && querySpec.people_involved.length > 0) {
+    const people = (querySpec.people_involved as string[]).slice(0, 50);
+    filters.push({
+      terms: {
+        people_involved: people
+      }
+    });
+  }
+
+  if (querySpec.emails_involved && querySpec.emails_involved.length > 0) {
+    const emails = (querySpec.emails_involved as string[]).slice(0, 50);
+    filters.push({
+      terms: {
+        emails_involved: emails
+      }
+    });
+  }
+
+  // ✅ ACL / Tenant Filters from QuerySpec
+  if (querySpec.tenant_id) {
+    filters.push({
+      term: {
+        tenant_id: querySpec.tenant_id
+      }
+    });
+  }
+
+  if (querySpec.user_access_list && querySpec.user_access_list.length > 0) {
+    filters.push({
+      terms: {
+        user_access_list: querySpec.user_access_list
+      }
+    });
+  }
+
+  // ✅ Temporal Filters for sequence_number
+  if ((querySpec.filters as any)?.before_sequence_number) {
+    filters.push({ range: { sequence_number: { lt: (querySpec.filters as any).before_sequence_number } } });
+  }
+  if ((querySpec.filters as any)?.after_sequence_number) {
+    filters.push({ range: { sequence_number: { gt: (querySpec.filters as any).after_sequence_number } } });
   }
 
   return filters;
@@ -897,6 +1200,12 @@ export interface SearchResult {
   topics?: string[];
   case_numbers?: string[];
   language?: string[];
+  events?: string[];
+  incidents?: string[];
+  people_involved?: string[];
+  emails_involved?: string[];
+  citations?: string[];
+  sequence_number?: number;
   // Phase 6 reconstruction flags
   _reconstructed?: boolean;
   _segmentCount?: number;
@@ -928,7 +1237,18 @@ export async function searchChunksByVector(
 
     // Build filters array
     const filters: any[] = [];
-    // tenant_id filter removed - field doesn't exist in OpenSearch index
+    // 1. Tenant Filter (Mandatory)
+    const tenantId = options.tenantId || options.querySpec?.tenant_id;
+    if (tenantId) {
+      filters.push({ term: { tenant_id: tenantId } });
+    }
+
+    // 2. ACL Filter (Mandatory if provided)
+    const userAccessList = options.userAccessList || options.querySpec?.user_access_list;
+    if (userAccessList && userAccessList.length > 0) {
+      filters.push({ terms: { user_access_list: userAccessList } });
+    }
+
     if (effectiveDocId) {
       // If QuerySpec has multiple doc_refs, use terms query for multiple docs
       if (options.querySpec?.doc_refs && options.querySpec.doc_refs.length > 1) {
@@ -1093,10 +1413,20 @@ export async function searchChunksByText(
   }
 
   // Build filters array
-  // Note: doc_id, and s3_key are keyword type in the index mapping,
-  // so we query them directly without .keyword suffix
   const filters: any[] = [];
-  // tenant_id filter removed - field doesn't exist in OpenSearch index
+
+  // 1. Tenant Filter (Mandatory)
+  const tenantId = options.tenantId || options.querySpec?.tenant_id;
+  if (tenantId) {
+    filters.push({ term: { tenant_id: tenantId } });
+  }
+
+  // 2. ACL Filter (Mandatory if ual provided)
+  const userAccessList = options.userAccessList || options.querySpec?.user_access_list;
+  if (userAccessList && userAccessList.length > 0) {
+    filters.push({ terms: { user_access_list: userAccessList } });
+  }
+
   if (docIdsToSearch.length > 0) {
     if (docIdsToSearch.length > 1) {
       filters.push({ terms: { doc_id: docIdsToSearch } });
@@ -1530,6 +1860,38 @@ function buildEntityBasedQuery(
       }
 
     }
+  }
+  // 2b. Discovery Layer Entities - match_phrase on respective fields for boosting
+  if (querySpec?.events && querySpec.events.length > 0) {
+    const events = querySpec.events.slice(0, 5); // Limit to top 5
+    const eventClauses = events.map(event => ({
+      match_phrase: { events: { query: event, boost: 2.0 } }
+    }));
+    shouldClauses.push(...eventClauses);
+  }
+
+  if (querySpec?.incidents && querySpec.incidents.length > 0) {
+    const incidents = querySpec.incidents.slice(0, 5);
+    const incidentClauses = incidents.map(incident => ({
+      match_phrase: { incidents: { query: incident, boost: 2.0 } }
+    }));
+    shouldClauses.push(...incidentClauses);
+  }
+
+  if (querySpec?.people_involved && querySpec.people_involved.length > 0) {
+    const people = querySpec.people_involved.slice(0, 10);
+    const peopleClauses = people.map(person => ({
+      match_phrase: { people_involved: { query: person, boost: 1.5 } }
+    }));
+    shouldClauses.push(...peopleClauses);
+  }
+
+  if (querySpec?.emails_involved && querySpec.emails_involved.length > 0) {
+    const emails = querySpec.emails_involved.slice(0, 10);
+    const emailClauses = emails.map(email => ({
+      match_phrase: { emails_involved: { query: email, boost: 1.5 } }
+    }));
+    shouldClauses.push(...emailClauses);
   }
 
   // 3. Add vector/semantic search to should if available

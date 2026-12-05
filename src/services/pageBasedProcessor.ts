@@ -23,6 +23,7 @@ interface PageBasedProcessingOptions {
   itemId?: string;
   tenantId?: string;
   userId?: string;
+  userAccessList?: string[];
   pagesPerChunk?: number; // Default: 20 pages per chunk
   ocrJobs?: string; // OCR threads (default: '1' for low memory)
 }
@@ -165,6 +166,7 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
     itemId,
     tenantId,
     userId,
+    userAccessList,
     pagesPerChunk = 20,
     ocrJobs = '1' // Single thread for low memory usage
   } = options;
@@ -389,6 +391,10 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
               embedding: vectors[j],
               model_version: String(modelVersion || ''),
               created_at: now,
+              user_access_list: userAccessList,
+              relationships: entities.relationships,
+              citations: entities.citations,
+              sequence_number: ((chunkData.pageNumber || 1) * 1000) + j,
             });
 
             indexedCount++;
@@ -426,6 +432,10 @@ export async function processPdfWithManyPages(options: PageBasedProcessingOption
             embedding: vectors[j],
             model_version: String(modelVersion || ''),
             created_at: now,
+            user_access_list: userAccessList,
+            relationships: entities.relationships,
+            citations: entities.citations,
+            sequence_number: (1 * 1000) + j, // Fallback to page 1
           });
 
           indexedCount++;

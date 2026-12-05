@@ -355,16 +355,10 @@ export async function ocrImage(filePath: string, ourJobId?: string, s3Key?: stri
 }
 
 /**
- * Process PDF with OCR API using hybrid-extract
- * Returns extracted text from all pages
- * Deletes file immediately after upload
- * @param filePath - Path to the PDF file
- * @param dpi - DPI for OCR processing (default: 300)
- * @param ourJobId - Optional Redis job ID for status tracking
- * @param s3Key - Optional S3 key for tracking
+ * Process PDF with OCR API and return the full structured result (including pages)
  */
-export async function ocrPdf(filePath: string, dpi: number = 300, ourJobId?: string, s3Key?: string): Promise<string> {
-  logger.info(`📤 Uploading PDF to OCR API: ${filePath}${ourJobId ? ` (job: ${ourJobId})` : ''}`);
+export async function ocrPdfFull(filePath: string, dpi: number = 300, ourJobId?: string, s3Key?: string): Promise<OCRPdfResult> {
+  logger.info(`📤 Uploading PDF to OCR API for structured result: ${filePath}${ourJobId ? ` (job: ${ourJobId})` : ''}`);
 
   const aizenJobId = await uploadPdf(filePath, dpi);
   logger.info(`✅ PDF uploaded, AizenOCR job ID: ${aizenJobId}`);
@@ -378,34 +372,46 @@ export async function ocrPdf(filePath: string, dpi: number = 300, ourJobId?: str
     // Ignore if file doesn't exist
   }
 
-  // Register with tracker for async polling if ourJobId provided
+  // Register with tracker
   if (ourJobId) {
     ocrJobTracker.addJob(aizenJobId, filePath, 'pdf', s3Key || filePath, fileSizeBytes, ourJobId);
-    logger.info(`📝 Registered OCR job ${aizenJobId} with tracker for async polling`);
   }
 
   // Delete file immediately after upload
   try {
     await fs.unlink(filePath);
-    logger.info(`🗑️ Deleted PDF file immediately after upload: ${filePath}`);
   } catch (cleanupError: any) {
     logger.warn(`⚠️ Could not delete PDF file after upload: ${cleanupError.message}`);
   }
 
-  // Poll for result synchronously (blocking)
   const result = await pollJobResult(aizenJobId, 'pdf');
 
   if (result.status === 'completed' && 'pages' in result) {
-    // Extract text from all pages
-    const allText = result.pages
-      .sort((a, b) => a.page_number - b.page_number)
-      .map(page => page.text)
-      .join('\n\n');
-
-    return allText || result.full_text || '';
+    return result as OCRPdfResult;
   }
 
-  throw new Error('PDF OCR job completed but no text found');
+  throw new Error('PDF OCR job completed but result is missing page data');
+}
+
+/**
+ * Process PDF with OCR API using hybrid-extract
+ * Returns extracted text from all pages
+ * Deletes file immediately after upload
+ * @param filePath - Path to the PDF file
+ * @param dpi - DPI for OCR processing (default: 300)
+ * @param ourJobId - Optional Redis job ID for status tracking
+ * @param s3Key - Optional S3 key for tracking
+ */
+export async function ocrPdf(filePath: string, dpi: number = 300, ourJobId?: string, s3Key?: string): Promise<string> {
+  const result = await ocrPdfFull(filePath, dpi, ourJobId, s3Key);
+  
+  // Extract text from all pages
+  const allText = result.pages
+    .sort((a, b) => a.page_number - b.page_number)
+    .map(page => page.text)
+    .join('\n\n');
+
+  return allText || result.full_text || '';
 }
 
 /**

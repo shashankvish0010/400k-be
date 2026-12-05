@@ -79,8 +79,11 @@ export async function transformQuery(
     logger.info('🔄 Step 2: Extracting parties from query...');
     const parties = await extractParties(rawQuery);
     
+    logger.info('🔄 Step 2b: Extracting discovery entities from query...');
+    const discoveryEntities = await extractDiscoveryEntities(rawQuery);
+    
     logger.info('🔄 Step 3: Building QuerySpec with extracted entities...');
-    querySpec = await buildQuerySpecWithCodes(rawQuery, exactCodes, parties, context);
+    querySpec = await buildQuerySpecWithCodes(rawQuery, exactCodes, parties, discoveryEntities, context);
   } else {
     // Fallback to pattern-based transformation
     const intent = interpretIntent(rawQuery, context);
@@ -497,6 +500,77 @@ Now process the following user query:
 }
 
 /**
+ * Step 2b: Extract Discovery Layer entities (events, incidents, specialized people)
+ */
+async function extractDiscoveryEntities(rawQuery: string): Promise<{
+  events: string[];
+  incidents: string[];
+  people_involved: string[];
+  emails_involved: string[];
+  citations: string[];
+  temporal: { before?: string; after?: string };
+}> {
+  const service = await getAIService();
+  const extractorPrompt = `You are a legal discovery entity extractor.
+Your task is to identify specific legal entities in the user query that map to our Discovery Layer.
+
+Categories:
+1. EVENTS: Significant occurrences mentioned (e.g., "fire", "merger hearing", "board meeting", "signing", "closing").
+2. INCIDENTS: Specific negative or legal events (e.g., "data breach", "accident", "theft", "harassment claim", "leak").
+3. PEOPLE_INVOLVED: Individuals mentioned who are NOT primary parties.
+4. EMAILS_INVOLVED: Specific email addresses.
+5. CITATIONS: Cross-references to other documents or exhibits (e.g., "Exhibit A", "Ref: DOC-123").
+6. TEMPORAL: Relative temporal context (e.g., "before the signing", "after the breach").
+
+Rules:
+- Extract EXACTLY as written in the query.
+- Only include specific entities, not generic categories (unless the category is the specific target).
+- Return an empty array if none are found.
+
+Return JSON ONLY:
+{
+  "events": string[],
+  "incidents": string[],
+  "people_involved": string[],
+  "emails_involved": string[],
+  "citations": string[],
+  "temporal": { "before": string | null, "after": string | null }
+}
+
+User Query: "${rawQuery}"`;
+
+  try {
+    const response = await service.chat([
+      { role: 'system', content: 'You are a precise discovery entity extractor. Return only valid JSON.' },
+      { role: 'user', content: extractorPrompt }
+    ], {
+      model: getDefaultModel(),
+      temperature: 0,
+      operation: 'discovery-extraction'
+    });
+
+    const jsonMatch = response.text.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return { events: [], incidents: [], people_involved: [], emails_involved: [], citations: [], temporal: {} };
+
+    const result = JSON.parse(jsonMatch[0]);
+    const final = {
+      events: Array.isArray(result.events) ? result.events : [],
+      incidents: Array.isArray(result.incidents) ? result.incidents : [],
+      people_involved: Array.isArray(result.people_involved) ? result.people_involved : [],
+      emails_involved: Array.isArray(result.emails_involved) ? result.emails_involved : [],
+      citations: Array.isArray(result.citations) ? result.citations : [],
+      temporal: result.temporal || {}
+    };
+    
+    logger.info('✅ Discovery entity extraction complete:', final);
+    return final;
+  } catch (error) {
+    logger.error('❌ Discovery entity extraction failed:', error);
+    return { events: [], incidents: [], people_involved: [], emails_involved: [], citations: [], temporal: {} };
+  }
+}
+
+/**
  * Step 3: Build QuerySpec with forced exactCodes and parties
  * This call focuses on taskType, retrieval characteristics, and MUST use the provided exactCodes and parties
  */
@@ -504,6 +578,14 @@ async function buildQuerySpecWithCodes(
   rawQuery: string,
   exactCodes: string[],
   parties: string[],
+  discoveryEntities: {
+    events: string[];
+    incidents: string[];
+    people_involved: string[];
+    emails_involved: string[];
+    citations: string[];
+    temporal: { before?: string; after?: string };
+  },
   context?: ConversationContext
 ): Promise<QuerySpec> {
   const service = await getAIService();
@@ -534,6 +616,9 @@ ${JSON.stringify(exactCodes, null, 2)}
 
 We have ALREADY extracted these parties/entities from the query:
 ${JSON.stringify(parties, null, 2)}
+
+We have ALREADY extracted these discovery entities from the query:
+${JSON.stringify(discoveryEntities, null, 2)}
 
 You MUST:
 - Respect the provided exactCodes as-is (these are identifiers like PO numbers, invoice numbers, part codes).
@@ -582,6 +667,10 @@ Your job is to return a QuerySpec with this EXACT structure:
     "useDeterministicMode": true or false,
     "useShouldClause": true or false,
     "minimumShouldMatch": 1 or null
+  },
+  "discovery": {
+    "citations": ["Ref: DOC-123"] or null,
+    "temporal": { "before": "Event A", "after": "Event B" } or null
   }
 }
 
@@ -675,6 +764,18 @@ Return ONLY valid JSON. No explanations.`;
     if (llmResult.topics && Array.isArray(llmResult.topics) && llmResult.topics.length > 0) {
       querySpec.topics = llmResult.topics;
     }
+    
+    // Discovery Layer Integration
+    if (llmResult.discovery || discoveryEntities.citations.length > 0 || Object.keys(discoveryEntities.temporal).length > 0) {
+      querySpec.discovery = {
+        citations: llmResult.discovery?.citations || (discoveryEntities.citations.length > 0 ? discoveryEntities.citations : undefined),
+        temporal: llmResult.discovery?.temporal || (Object.keys(discoveryEntities.temporal).length > 0 ? discoveryEntities.temporal : undefined)
+      };
+      // Clean up if empty
+      if (!querySpec.discovery.citations && !querySpec.discovery.temporal) {
+        delete querySpec.discovery;
+      }
+    }
     if (docRefs.length > 0) {
       querySpec.doc_refs = docRefs;
     }
@@ -710,6 +811,15 @@ Return ONLY valid JSON. No explanations.`;
     }
     if (llmResult.notes) {
       querySpec.notes = llmResult.notes;
+    }
+    
+    // ✅ Extract page number from query if present
+    const pageMatch = rawQuery.match(/\b(?:page|p\.|pg)\s*(\d+)\b/i);
+    if (pageMatch) {
+      querySpec.page_number = parseInt(pageMatch[1], 10);
+      logger.info(`📄 Detected page number filter: ${querySpec.page_number}`);
+    } else if (llmResult.page_number) {
+      querySpec.page_number = llmResult.page_number;
     }
     
     // ✅ Geographic filter detection (for customer location filtering)
@@ -807,6 +917,18 @@ Return ONLY valid JSON. No explanations.`;
         });
       }
     }
+
+    // FORCE discovery entities from Step 2b
+    if (discoveryEntities.events.length > 0) querySpec.events = discoveryEntities.events;
+    if (discoveryEntities.incidents.length > 0) querySpec.incidents = discoveryEntities.incidents;
+    if (discoveryEntities.people_involved.length > 0) querySpec.people_involved = discoveryEntities.people_involved;
+    if (discoveryEntities.emails_involved.length > 0) querySpec.emails_involved = discoveryEntities.emails_involved;
+
+    logger.info('✅ Discovery entities forced:', {
+      events: querySpec.events?.length || 0,
+      incidents: querySpec.incidents?.length || 0,
+      people: querySpec.people_involved?.length || 0
+    });
 
     // Extract and validate retrieval characteristics
     if (llmResult.retrievalCharacteristics) {

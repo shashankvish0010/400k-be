@@ -8,7 +8,7 @@ import { isCorruptedPdfError, getCorruptedPdfMessage } from '../utils/pdfErrorHa
 import { extractText } from '../services/textExtractors';
 import { simpleChunk, chunkWithLegalStructure } from '../services/chunkService';
 import aiService from '../services/aiService';
-import { ensureIndices, indexChunk } from '../services/searchService';
+import { ensureIndices, indexChunk, indexPage, indexDocument, PAGES_INDEX } from '../services/searchService';
 import { generateS3Url } from '../services/s3Service';
 import { v4 as uuidv4 } from 'uuid';
 import pLimit from 'p-limit';
@@ -46,7 +46,7 @@ const limit = pLimit(MAX_CONCURRENT_PROCESSING);
 
 // Memory-efficient streaming text extraction
 // For files > 10MB, this will still load into memory but we check size before calling this
-async function streamToText(stream: any, contentType: string, fileName?: string): Promise<string> {
+async function streamToText(stream: any, contentType: string, fileName?: string): Promise<any> {
   return new Promise(async (resolve, reject) => {
     try {
       const fileNameLower = (fileName || '').toLowerCase();
@@ -99,7 +99,7 @@ async function streamToText(stream: any, contentType: string, fileName?: string)
             // Clear buffer reference to help GC
             chunks.length = 0;
 
-            resolve(result.text);
+            resolve(result);
           } catch (error) {
             reject(error);
           }
@@ -110,7 +110,7 @@ async function streamToText(stream: any, contentType: string, fileName?: string)
         stream.setEncoding('utf8');
         stream.on('data', (chunk: string) => text += chunk);
         stream.on('error', reject);
-        stream.on('end', () => resolve(text));
+        stream.on('end', () => resolve({ text }));
       }
     } catch (error) {
       reject(error);
@@ -419,7 +419,7 @@ export class IngestionWorker {
   }
 
   private async processLargePdf(body: any): Promise<void> {
-    const { bucket, key, itemId, tenantId, createdByUserId, pagesPerChunk, ocrJobs, retryCount = 0, maxRetries = 3, userRole } = body;
+    const { bucket, key, itemId, tenantId, createdByUserId, userAccessList, pagesPerChunk, ocrJobs, retryCount = 0, maxRetries = 3, userRole } = body;
 
     // Get role-based configuration
     const config = getConfigForRole(userRole);
@@ -444,6 +444,7 @@ export class IngestionWorker {
         itemId,
         tenantId,
         userId: createdByUserId,
+        userAccessList,
         pagesPerChunk: pagesPerChunk || 20,
         ocrJobs: ocrJobs || '1'
       });
@@ -484,6 +485,7 @@ export class IngestionWorker {
           itemId,
           tenantId,
           createdByUserId,
+          userAccessList,
           userRole,
           pagesPerChunk,
           ocrJobs,
@@ -515,7 +517,7 @@ export class IngestionWorker {
   }
 
   private async processManyPagesPdf(body: any): Promise<void> {
-    const { bucket, key, itemId, tenantId, createdByUserId, pagesPerChunk, ocrJobs, retryCount = 0, maxRetries = 3, userRole } = body;
+    const { bucket, key, itemId, tenantId, createdByUserId, userAccessList, pagesPerChunk, ocrJobs, retryCount = 0, maxRetries = 3, userRole } = body;
 
     // Get role-based configuration
     const config = getConfigForRole(userRole);
@@ -540,6 +542,7 @@ export class IngestionWorker {
         itemId,
         tenantId,
         userId: createdByUserId,
+        userAccessList,
         pagesPerChunk: pagesPerChunk || 20,
         ocrJobs: ocrJobs || '1'
       });
@@ -580,6 +583,7 @@ export class IngestionWorker {
           itemId,
           tenantId,
           createdByUserId,
+          userAccessList,
           userRole,
           pagesPerChunk,
           ocrJobs,
@@ -611,7 +615,7 @@ export class IngestionWorker {
   }
 
   private async processImage(body: any): Promise<void> {
-    const { bucket, key, itemId, tenantId, createdByUserId, imageType, retryCount = 0, maxRetries = 3, userRole } = body;
+    const { bucket, key, itemId, tenantId, createdByUserId, userAccessList, imageType, retryCount = 0, maxRetries = 3, userRole } = body;
 
     // Get role-based configuration
     const config = getConfigForRole(userRole);
@@ -720,6 +724,10 @@ export class IngestionWorker {
           embedding: vectors[i],
           model_version: modelVersion || 'text-embedding-3-small',
           created_at: now,
+          user_access_list: userAccessList,
+          relationships: entities.relationships,
+          citations: entities.citations,
+          sequence_number: 1000, // Default for single image
         });
         chunksIndexed++;
       }
@@ -756,6 +764,7 @@ export class IngestionWorker {
           itemId,
           tenantId,
           createdByUserId,
+          userAccessList,
           imageType,
           retryCount: newRetryCount,
           maxRetries
@@ -785,11 +794,13 @@ export class IngestionWorker {
   }
 
   private async processObject(body: any): Promise<void> {
-    const { bucket, key, itemId, contentType, retryCount = 0, maxRetries = 3, jobId, userRole } = body as {
+    const { bucket, key, itemId, contentType, tenantId, userAccessList, retryCount = 0, maxRetries = 3, jobId, userRole } = body as {
       bucket: string;
       key: string;
       itemId?: string;
       contentType?: string;
+      tenantId?: string;
+      userAccessList?: string[];
       retryCount?: number;
       maxRetries?: number;
       jobId?: string;
@@ -926,15 +937,7 @@ export class IngestionWorker {
 
       // Extract text using streaming approach
       console.log('📝 Extracting text from document...');
-      const text = await streamToText(bodyStream, contentType || (getRes.ContentType || 'application/octet-stream'), key.split('/').pop());
-
-      // Create extract result object to match expected interface
-      const extract = {
-        text,
-        pageCount: 0, // Will be updated if available
-        extractionMethod: 'streaming' as const,
-        wordCount: text.trim().split(/\s+/).filter(word => word.length > 0).length
-      };
+      const extract: any = await streamToText(bodyStream, contentType || (getRes.ContentType || 'application/octet-stream'), key.split('/').pop());
 
       if (!extract.text || extract.text.trim().length === 0) {
         console.log('⚠️ No text extracted from document');
@@ -951,318 +954,135 @@ export class IngestionWorker {
 
       console.log(`📄 Extracted ${extract.text.length} characters of text`);
 
-      // Chunk with legal structure awareness
-      console.log('✂️ Chunking text with legal structure analysis...');
-      const chunksWithMetadata = chunkWithLegalStructure(extract.text, { chunkSize: 2000, overlap: 200 });
+      // 1. Chunking Strategy: Use structured pages if available, otherwise fallback to full text
+      let chunksWithMetadata: any[] = [];
+      if (extract.pages && extract.pages.length > 0) {
+        console.log(`📑 Using ${extract.pages.length} structured pages for chunking...`);
+        for (const page of extract.pages) {
+          const pageChunks = chunkWithLegalStructure(page.text, { chunkSize: 2000, overlap: 200 });
+          pageChunks.forEach(c => {
+            c.pageNumber = page.page_number; // Force correct page number
+          });
+          chunksWithMetadata.push(...pageChunks);
+        }
+      } else {
+        console.log('✂️ Chunking full text with legal structure analysis...');
+        chunksWithMetadata = chunkWithLegalStructure(extract.text, { chunkSize: 2000, overlap: 200 });
+      }
+
       if (chunksWithMetadata.length === 0) {
         console.log('⚠️ No chunks created');
         return;
       }
-      console.log(`📦 Created ${chunksWithMetadata.length} chunks with metadata:`, {
-        totalChunks: chunksWithMetadata.length,
-        chunkSizes: chunksWithMetadata.map(c => c.text.length),
-        totalTextLength: chunksWithMetadata.reduce((sum, c) => sum + c.text.length, 0),
-        averageChunkSize: Math.round(chunksWithMetadata.reduce((sum, c) => sum + c.text.length, 0) / chunksWithMetadata.length),
-        chunksWithSections: chunksWithMetadata.filter(c => c.sectionTitle).length,
-        chunksWithClauses: chunksWithMetadata.filter(c => c.clauseNumber).length
+
+      // 2. Group Chunks by Page for Hierarchical Indexing
+      const chunksByPage: Map<number, typeof chunksWithMetadata> = new Map();
+      chunksWithMetadata.forEach(c => {
+        const pg = c.pageNumber || 1;
+        if (!chunksByPage.has(pg)) chunksByPage.set(pg, []);
+        chunksByPage.get(pg)!.push(c);
       });
 
-      // Extract entities from full text (enrich before embedding)
-      console.log('🔍 Extracting entities from document...');
-      const entities = await extractEntitiesFromText(extract.text);
-      console.log('✅ Extracted entities:', {
-        judiciary: entities.judiciary?.length || 0,
-        parties: entities.parties?.length || 0,
-        dates: entities.dates?.length || 0,
-        jurisdictions: entities.jurisdictions?.length || 0,
-        case_names: entities.case_names?.length || 0,
-        topics: entities.topics?.length || 0,
-        case_numbers: entities.case_numbers?.length || 0,
-        language: entities.language || []
-      });
+      console.log(`📂 Hierarchical Structure: ${chunksByPage.size} pages detected.`);
 
-      // Embeddings (batch in smaller chunks to reduce memory pressure)
-      console.log('🧠 Generating embeddings...');
+      // 3. Generate Embeddings for all fragments (Robust Batching)
+      console.log('🧠 Generating embeddings for all fragments...');
+      const vectors: number[][] = [];
+      let modelVersion: string | undefined;
+      
       try {
         const chunkTexts = chunksWithMetadata.map(c => c.text);
-
-        // text-embedding-3-small has a max of 8192 tokens per request
-        // Some text can tokenize very densely (1-2 chars per token with numbers/special chars)
-        // Example: 9290 chars = 9118 tokens (1.02 chars/token) - way denser than expected!
         const MAX_TOKENS_PER_REQUEST = 8192;
-        const ESTIMATED_CHARS_PER_TOKEN = 2; // Very conservative: 2 chars per token (worst case)
-        const MAX_CHARS_PER_CHUNK = 5000; // Hard limit: ~2500 tokens max per chunk (safety margin)
-        const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.4; // 40% safety margin
-
-        // Calculate adaptive batch size
-        const avgChunkSize = chunkTexts.length > 0 ?
+        const ESTIMATED_CHARS_PER_TOKEN = 2;
+        const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.4;
+        
+        const avgChunkSize = chunkTexts.length > 0 ? 
           chunkTexts.reduce((sum, t) => sum + t.length, 0) / chunkTexts.length : 2000;
         const maxBatchBySize = Math.max(1, Math.floor(MAX_CHARS_PER_BATCH / avgChunkSize));
-        const EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize); // Conservative batch size
-
-        const vectors: number[][] = [];
-        let modelVersion: string | undefined;
-
-        console.log(`📊 Embedding configuration: batch=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}, maxBatchChars=${Math.round(MAX_CHARS_PER_BATCH)}`);
+        const EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize);
 
         for (let i = 0; i < chunkTexts.length; i += EMBEDDING_BATCH_SIZE) {
           const batch = chunkTexts.slice(i, i + EMBEDDING_BATCH_SIZE);
-          console.log(`🔄 Generating embeddings batch ${Math.floor(i / EMBEDDING_BATCH_SIZE) + 1}/${Math.ceil(chunkTexts.length / EMBEDDING_BATCH_SIZE)} (${batch.length} chunks)`);
-
-          try {
-            // First check: ensure no individual chunk exceeds character limit
-            const oversizedChunks = batch.filter(t => t.length > MAX_CHARS_PER_CHUNK);
-            if (oversizedChunks.length > 0) {
-              console.warn(`⚠️ Found ${oversizedChunks.length} chunks exceeding ${MAX_CHARS_PER_CHUNK} chars, processing individually...`);
-              // Process individually to handle oversized chunks
-              for (const text of batch) {
-                if (text.length > MAX_CHARS_PER_CHUNK) {
-                  console.warn(`⚠️ Chunk exceeds character limit (${text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
-                  vectors.push(new Array(1536).fill(0));
-                } else {
-                  const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
-                  if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
-                    console.warn(`⚠️ Chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
-                    vectors.push(new Array(1536).fill(0));
-                  } else {
-                    const embedRes = await aiService.embed([text]);
-                    const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
-                    vectors.push(vector);
-                    if (!modelVersion) {
-                      modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-                    }
-                  }
-                }
-              }
-              continue;
-            }
-
-            // Validate batch size before embedding
-            const batchTokens = Math.ceil(batch.reduce((sum, t) => sum + t.length, 0) / ESTIMATED_CHARS_PER_TOKEN);
-            if (batchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
-              console.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST}), processing individually...`);
-              for (const text of batch) {
-                // Check character limit first (more reliable than token estimation)
-                if (text.length > MAX_CHARS_PER_CHUNK) {
-                  console.warn(`⚠️ Single chunk exceeds character limit (${text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
-                  vectors.push(new Array(1536).fill(0));
-                } else {
-                  const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
-                  if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
-                    console.warn(`⚠️ Single chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
-                    vectors.push(new Array(1536).fill(0));
-                  } else {
-                    const embedRes = await aiService.embed([text]);
-                    const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
-                    vectors.push(vector);
-                    if (!modelVersion) {
-                      modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-                    }
-                  }
-                }
-              }
-            } else {
-              const embedRes = await aiService.embed(batch);
-              const batchVectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
-              vectors.push(...batchVectors);
-
-              if (!modelVersion) {
-                modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-              }
-            }
-          } catch (batchError: any) {
-            const errorMsg = String(batchError?.message || batchError);
-            if (errorMsg.includes('max_tokens') || errorMsg.includes('token length') || errorMsg.includes('context length')) {
-              console.warn(`⚠️ Batch exceeded token limit, processing individually...`);
-              for (const text of batch) {
-                try {
-                  // Check character limit first (more reliable than token estimation)
-                  if (text.length > MAX_CHARS_PER_CHUNK) {
-                    console.warn(`⚠️ Chunk exceeds character limit (${text.length}/${MAX_CHARS_PER_CHUNK} chars), using zero vector`);
-                    vectors.push(new Array(1536).fill(0));
-                  } else {
-                    const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
-                    if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.8) {
-                      console.warn(`⚠️ Chunk exceeds token limit (${chunkTokens} tokens), using zero vector`);
-                      vectors.push(new Array(1536).fill(0));
-                    } else {
-                      const embedRes = await aiService.embed([text]);
-                      const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
-                      vectors.push(vector);
-                      if (!modelVersion) {
-                        modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-                      }
-                    }
-                  }
-                } catch (chunkError) {
-                  console.warn(`⚠️ Failed to embed chunk, using zero vector`);
-                  vectors.push(new Array(1536).fill(0));
-                }
-              }
-            } else {
-              throw batchError;
-            }
+          const embedRes = await aiService.embed(batch);
+          const batchVectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
+          vectors.push(...batchVectors);
+          if (!modelVersion) {
+             modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
           }
-
-          // Memory cleanup after each batch
           optimizeMemory();
         }
-
-        console.log(`🔢 Generated ${vectors.length} embeddings:`, {
-          vectorCount: vectors.length,
-          vectorDimensions: vectors[0]?.length || 0,
-          model: modelVersion,
-          allVectorsValid: vectors.every(v => Array.isArray(v) && v.length > 0)
-        });
-
-        // Validate vectors before indexing
-        const invalidVectors = vectors.filter((v, i) => !Array.isArray(v) || v.length === 0);
-        if (invalidVectors.length > 0) {
-          console.error('❌ Invalid vectors detected:', {
-            invalidCount: invalidVectors.length,
-            invalidIndices: vectors.map((v, i) => !Array.isArray(v) || v.length === 0 ? i : null).filter(i => i !== null)
-          });
-          throw new Error(`Found ${invalidVectors.length} invalid vectors`);
-        }
-
-        // Get original file name from database
-        let originalFileName: string | undefined;
-        try {
-          const repo = AppDataSource.getRepository(UploadItem);
-          let item: UploadItem | null = null;
-
-          if (itemId) {
-            item = await repo.findOne({ where: { id: itemId } });
-          }
-
-          if (!item) {
-            item = await repo.findOne({ where: { objectKey: key } });
-          }
-
-          if (item) {
-            originalFileName = item.originalFileName;
-            console.log('📄 Retrieved original file name from database:', originalFileName);
-          } else {
-            // Fallback: extract filename from S3 key
-            const keyParts = key.split('/');
-            const fileNameFromKey = keyParts[keyParts.length - 1];
-            if (fileNameFromKey && fileNameFromKey !== key) {
-              // Try to extract filename from UUID-filename pattern
-              const uuidMatch = fileNameFromKey.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-(.+)$/i);
-              if (uuidMatch && uuidMatch[1]) {
-                originalFileName = uuidMatch[1];
-                console.log('📄 Extracted original file name from S3 key:', originalFileName);
-              } else if (fileNameFromKey.includes('.')) {
-                // Use the key as filename if it looks like a file
-                originalFileName = fileNameFromKey;
-                console.log('📄 Using filename from S3 key:', originalFileName);
-              }
-            }
-          }
-        } catch (error) {
-          console.warn('⚠️ Could not retrieve original file name:', error);
-          // Last resort: extract from key
-          const keyParts = key.split('/');
-          const fileNameFromKey = keyParts[keyParts.length - 1];
-          if (fileNameFromKey && fileNameFromKey !== key) {
-            const uuidMatch = fileNameFromKey.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-(.+)$/i);
-            if (uuidMatch && uuidMatch[1]) {
-              originalFileName = uuidMatch[1];
-            } else if (fileNameFromKey.includes('.')) {
-              originalFileName = fileNameFromKey;
-            }
-          }
-        }
-
-        // Optimize memory after text extraction
-        optimizeMemory();
-
-        // Index in parallel
-        console.log('💾 Indexing chunks in OpenSearch...');
-        const now = new Date().toISOString();
-
-        // Generate presigned S3 URL for the document
-        const s3Url = await getS3DownloadUrl(key, 86400, undefined, targetBucket); // 24 hour expiry
-        console.log('🔗 Generated presigned S3 URL:', s3Url);
-
-        // Index chunks in smaller batches to reduce memory pressure
-        const INDEXING_BATCH_SIZE = 5;
-        console.log(`💾 Indexing ${chunksWithMetadata.length} chunks in batches of ${INDEXING_BATCH_SIZE}...`);
-
-        // Update job status to indexing if jobId is provided
-        if (jobId) {
-          await jobStatusService.updateJobStatus(jobId, JobStage.INDEXING).catch(err => {
-            console.warn(`⚠️ Failed to update job status for ${jobId}:`, err.message);
-          });
-        }
-
-        for (let i = 0; i < chunksWithMetadata.length; i += INDEXING_BATCH_SIZE) {
-          const batch = chunksWithMetadata.slice(i, i + INDEXING_BATCH_SIZE);
-          const batchVectors = vectors.slice(i, i + INDEXING_BATCH_SIZE);
-
-          console.log(`🔄 Indexing batch ${Math.floor(i / INDEXING_BATCH_SIZE) + 1}/${Math.ceil(chunksWithMetadata.length / INDEXING_BATCH_SIZE)} (${batch.length} chunks)`);
-
-          const indexingPromises = batch.map(async (chunkData, batchIdx) => {
-            const globalIdx = i + batchIdx;
-            const chunk_id = uuidv4();
-
-            try {
-              await indexChunk({
-                chunk_id,
-                doc_id: itemId || key,
-                original_file_name: originalFileName,
-                s3_url: s3Url,
-                s3_key: key,
-                text: chunkData.text,
-                page_start: chunkData.startIndex,
-                page_end: chunkData.endIndex,
-                page_number: chunkData.pageNumber,
-                section_title: chunkData.sectionTitle,
-                clause_number: chunkData.clauseNumber,
-                source_context: chunkData.sourceContext,
-                start_index: chunkData.startIndex,
-                end_index: chunkData.endIndex,
-                embedding: batchVectors[batchIdx],
-                model_version: String(modelVersion || ''),
-                created_at: now,
-                // Add enriched entity fields
-                judiciary: entities.judiciary,
-                parties: entities.parties,
-                dates: entities.dates,
-                jurisdictions: entities.jurisdictions,
-                case_names: entities.case_names,
-                topics: entities.topics,
-                case_numbers: entities.case_numbers,
-                language: entities.language
-              }, targetIndex);
-              console.log(`✅ Successfully indexed chunk ${globalIdx + 1}/${chunksWithMetadata.length}`);
-            } catch (chunkError) {
-              console.error(`❌ Failed to index chunk ${globalIdx + 1}/${chunksWithMetadata.length}:`, {
-                chunk_id,
-                error: chunkError
-              });
-              throw chunkError;
-            }
-          });
-
-          await Promise.all(indexingPromises);
-
-          // Memory cleanup after each batch
-          if (i + INDEXING_BATCH_SIZE < chunksWithMetadata.length) {
-            optimizeMemory();
-          }
-        }
-
-        console.log('✅ All chunks indexed successfully');
-
       } catch (embedError) {
-        console.error('❌ Embedding generation failed:', {
-          error: embedError,
-          chunkCount: chunksWithMetadata.length,
-          textLength: extract.text.length
-        });
+        console.error('❌ Embedding generation failed:', embedError);
         throw embedError;
       }
+
+      // 3. Hierarchical Indexing
+      console.log('🔍 Performing discovery-grade entity extraction and indexing...');
+      const globalEntities = await extractEntitiesFromText(extract.text, 15000);
+      
+      const docIdForIndex = itemId || uuidv4();
+      await indexDocument({
+        doc_id: docIdForIndex,
+        title: key.split('/').pop() || 'Untitled Document',
+        tenant_id: (body as any).tenantId,
+        doc_type: globalEntities.topics?.[0] || 'Legal Document',
+        people_involved: globalEntities.people_involved,
+        global_events: globalEntities.events,
+        global_incidents: globalEntities.incidents,
+        emails_involved: globalEntities.emails_involved,
+        jurisdictions: globalEntities.jurisdictions,
+        judiciary: globalEntities.judiciary,
+        created_at: new Date().toISOString()
+      });
+
+      const now = new Date().toISOString();
+      const s3Url = await getS3DownloadUrl(key, 86400, undefined, targetBucket);
+      
+      let totalIndexed = 0;
+      for (const [pageNum, pageChunks] of chunksByPage.entries()) {
+        const page_id = uuidv4();
+        const pageText = pageChunks.map(c => c.text).join(' ');
+        const pageEntities = await extractEntitiesFromText(pageText, 5000);
+        
+        await indexPage({
+          page_id,
+          doc_id: docIdForIndex,
+          page_number: pageNum,
+          summary: `Page ${pageNum} analysis`,
+          events: pageEntities.events,
+          incidents: pageEntities.incidents,
+          people_involved: pageEntities.people_involved,
+          emails_involved: pageEntities.emails_involved,
+          ...pageEntities
+        });
+
+        for (const chunkData of pageChunks) {
+          const chunk_id = uuidv4();
+          const chunkIdx = chunksWithMetadata.indexOf(chunkData);
+          const vector = vectors[chunkIdx] || new Array(1536).fill(0);
+
+          await indexChunk({
+            chunk_id,
+            doc_id: docIdForIndex,
+            page_id, // Link to Parent Page
+            text: chunkData.text,
+            page_number: pageNum,
+            section_title: chunkData.sectionTitle,
+            clause_number: chunkData.clauseNumber,
+            embedding: vector,
+            s3_url: s3Url,
+            s3_key: key,
+            created_at: now,
+            // Inherit from page for precision search
+            events: pageEntities.events,
+            incidents: pageEntities.incidents,
+            people_involved: pageEntities.people_involved,
+            emails_involved: pageEntities.emails_involved
+          }, targetIndex);
+          totalIndexed++;
+        }
+      }
+      console.log(`✅ Hierarchical Indexing Complete: ${totalIndexed} fragments stored.`);
 
       // Update stats
       this.processingStats.totalChunks += chunksWithMetadata.length;
@@ -1333,6 +1153,8 @@ export class IngestionWorker {
           key,
           itemId,
           contentType,
+          tenantId,
+          userAccessList,
           retryCount: newRetryCount,
           maxRetries
         });
@@ -1361,7 +1183,7 @@ export class IngestionWorker {
   }
 
   private async splitDocument(body: any): Promise<void> {
-    const { bucket, key, itemId, tenantId, createdByUserId, pagesPerChunk, requiresOCR, ocrJobs, contentType, fileSizeBytes, userRole } = body;
+    const { bucket, key, itemId, tenantId, createdByUserId, userAccessList, pagesPerChunk, requiresOCR, ocrJobs, contentType, fileSizeBytes, userRole } = body;
 
     // Get role-based configuration
     const config = getConfigForRole(userRole);
@@ -1455,7 +1277,8 @@ export class IngestionWorker {
       requiresOCR,
       ocrJobs,
       contentType,
-      userRole
+      userRole,
+      userAccessList
     } = body;
 
     // Get role-based configuration

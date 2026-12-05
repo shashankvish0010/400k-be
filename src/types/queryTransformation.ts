@@ -54,6 +54,16 @@ export interface QuerySpec {
     languages?: string[]; // e.g., ["en", "ko"]
     doc_types?: string[]; // e.g., ["case_law", "order", "pleading"]
     file_extensions?: string[]; // e.g., ["jpg", "png", "pdf"] - for filtering by file type
+    before_sequence_number?: number;
+    after_sequence_number?: number;
+    [key: string]: any;
+  };
+  discovery?: {
+    citations?: string[];
+    temporal?: {
+      before?: string;
+      after?: string;
+    };
   };
   similar_to_doc_id?: string | null; // For SIMILAR_CASES intent
   limit?: number; // Result limit (default: 30)
@@ -84,6 +94,15 @@ export interface QuerySpec {
     geographic?: string; // "Korea", "USA", "China" - for customer location filtering
     geographicMatchType?: 'customer_address' | 'any_mention'; // How to apply geographic filter
   };
+  page_number?: number; // Target a specific page
+  // Discovery Layer Entities
+  events?: string[];
+  incidents?: string[];
+  people_involved?: string[];
+  emails_involved?: string[];
+  // ACL / Tenant Fields
+  tenant_id?: string;
+  user_access_list?: string[];
 }
 
 export interface ConversationContext {

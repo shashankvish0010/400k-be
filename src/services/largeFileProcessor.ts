@@ -3,12 +3,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { splitPdfBufferIntoChunks } from '../utils/qpdf';
-import { ocrPdfBuffer } from '../utils/ocrmypdf';
+import { ocrPdfFull } from './ocrApiService';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
 import { s3Client } from './s3Service';
 import { chunkWithLegalStructure } from './chunkService';
 import aiService from './aiService';
-import { indexChunk } from './searchService';
+import { indexChunk, indexPage, indexDocument } from './searchService';
 import { extractEntitiesFromText } from './entityExtractionService';
 import { v4 as uuidv4 } from 'uuid';
 import { optimizeMemory } from '../utils/memoryUtils';
@@ -28,6 +28,7 @@ interface LargeFileProcessingOptions {
   itemId?: string;
   tenantId?: string;
   userId?: string;
+  userAccessList?: string[];
   pagesPerChunk?: number; // Default: 20 pages per chunk
   ocrJobs?: string; // OCR threads (default: '1' for low memory)
 }
@@ -208,6 +209,7 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
     itemId,
     tenantId,
     userId,
+    userAccessList,
     pagesPerChunk = 20,
     ocrJobs = '1' // Single thread for low memory usage
   } = options;
@@ -275,12 +277,19 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
         // Read chunk file
         const chunkBuffer = await fs.readFile(chunkPath);
 
-        // Perform OCR on this chunk (single-threaded, low RAM)
-        // For image-based PDFs, skip OCR and use GPT-4 vision directly
+        // Perform OCR on this chunk using mandated AizenOCR API
         let ocrResult;
         try {
-          ocrResult = await ocrPdfBuffer(chunkBuffer, ocrJobs);
-          logger.info(`✅ Chunk ${chunkIndex}: ${ocrResult.text.length} chars`);
+          ocrResult = await ocrPdfFull(chunkPath);
+          const chunkText = ocrResult.pages.map(p => p.text).join('\n\n');
+          logger.info(`✅ Chunk ${chunkIndex}: ${chunkText.length} chars from ${ocrResult.pages.length} pages`);
+          
+          // Store result with text and pages
+          ocrResult = { 
+            text: chunkText, 
+            pages: ocrResult.pages,
+            workdir: null 
+          };
         } catch (ocrError: any) {
           const errorMsg = String(ocrError.message || ocrError || '').toLowerCase();
           const errorStack = String(ocrError.stack || '').toLowerCase();
@@ -378,148 +387,116 @@ export async function processLargePdfWithOCR(options: LargeFileProcessingOptions
       throw new Error('No text extracted from any chunks');
     }
 
-    // Step 5: Extract entities from full text (enrichment before embedding)
-    logger.info('🔍 Extracting entities from document...');
-    const entities = await extractEntitiesFromText(combinedText);
-    logger.info('✅ Extracted entities:', {
-      judiciary: entities.judiciary?.length || 0,
-      parties: entities.parties?.length || 0,
-      dates: entities.dates?.length || 0,
-      jurisdictions: entities.jurisdictions?.length || 0,
-      case_names: entities.case_names?.length || 0,
-      topics: entities.topics?.length || 0,
-      case_numbers: entities.case_numbers?.length || 0,
-      language: entities.language || []
+    // Step 5: Extract entities from full text (Discovery Layer)
+    logger.info('🔍 Extracting discovery-grade entities from document...');
+    const globalEntities = await extractEntitiesFromText(combinedText, 15000);
+    
+    // Step 6: Index Document Metadata
+    const docIdForIndex = itemId || key;
+    await indexDocument({
+      doc_id: docIdForIndex,
+      title: key.split('/').pop() || 'Untitled Document',
+      tenant_id: tenantId,
+      doc_type: globalEntities.topics?.[0] || 'Legal Document',
+      people_involved: globalEntities.people_involved,
+      global_events: globalEntities.events,
+      global_incidents: globalEntities.incidents,
+      emails_involved: globalEntities.emails_involved,
+      jurisdictions: globalEntities.jurisdictions,
+      judiciary: globalEntities.judiciary,
+      user_access_list: userAccessList,
+      relationships: globalEntities.relationships,
+      citations: globalEntities.citations,
+      created_at: new Date().toISOString()
     });
 
-    // Step 6: Chunk the text for indexing
+    // Step 7: Chunk and Group by Page
     const textChunks = chunkWithLegalStructure(combinedText, { chunkSize: 2000, overlap: 200 });
-    logger.info(`📦 Text chunks: ${textChunks.length}`);
+    const chunksByPage: Map<number, typeof textChunks> = new Map();
+    textChunks.forEach(c => {
+      const pg = c.pageNumber || 1;
+      if (!chunksByPage.has(pg)) chunksByPage.set(pg, []);
+      chunksByPage.get(pg)!.push(c);
+    });
 
-    // Step 7: Generate embeddings and index
+    logger.info(`📦 Text chunks: ${textChunks.length}, Pages: ${chunksByPage.size}`);
 
-    // text-embedding-3-small has a max of 8192 tokens per request
-    const MAX_TOKENS_PER_REQUEST = 8192;
-    const ESTIMATED_CHARS_PER_TOKEN = 4;
-    const MAX_CHARS_PER_BATCH = (MAX_TOKENS_PER_REQUEST * ESTIMATED_CHARS_PER_TOKEN) * 0.6; // 60% safety
+    // Step 8: Generate Embeddings (Robust Batching)
+    logger.info('🧠 Generating embeddings for fragments...');
+    const vectors: number[][] = [];
+    let modelVersion: string | undefined;
+    
+    const chunkTexts = textChunks.map(c => c.text);
+    const BATCH_SIZE = 5;
+    for (let i = 0; i < chunkTexts.length; i += BATCH_SIZE) {
+      const batch = chunkTexts.slice(i, i + BATCH_SIZE);
+      const embedRes = await aiService.embed(batch);
+      const batchVectors = Array.isArray(embedRes) ? embedRes.map((e: any) => e.vector) : [embedRes.vector];
+      vectors.push(...batchVectors);
+      if (!modelVersion) {
+        modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
+      }
+      optimizeMemory();
+    }
 
-    // Calculate adaptive batch size
-    const avgChunkSize = textChunks.length > 0 ?
-      textChunks.reduce((sum, c) => sum + c.text.length, 0) / textChunks.length : 2000;
-    const maxBatchBySize = Math.max(1, Math.floor(MAX_CHARS_PER_BATCH / avgChunkSize));
-    const EMBEDDING_BATCH_SIZE = Math.min(5, maxBatchBySize); // Conservative batch size
+    // Step 9: Index Pages and Fragments
+    const s3Url = await getS3DownloadUrl(key, 86400, undefined, bucket);
+    const now = new Date().toISOString();
+    let totalIndexed = 0;
 
-    logger.info(`📊 Embedding config: batch=${EMBEDDING_BATCH_SIZE}, avgChunkSize=${Math.round(avgChunkSize)}`);
-    let indexedCount = 0;
+    for (const [pageNum, pageChunks] of chunksByPage.entries()) {
+      const page_id = uuidv4();
+      const pageText = pageChunks.map(c => c.text).join(' ');
+      const pageEntities = await extractEntitiesFromText(pageText, 5000);
+      
+      await indexPage({
+        page_id,
+        doc_id: docIdForIndex,
+        page_number: pageNum,
+        summary: `Page ${pageNum} analysis`,
+        events: pageEntities.events,
+        incidents: pageEntities.incidents,
+        people_involved: pageEntities.people_involved,
+        emails_involved: pageEntities.emails_involved,
+        user_access_list: userAccessList,
+        relationships: pageEntities.relationships,
+        citations: pageEntities.citations,
+        sequence_number: pageNum * 1000, // Page sequence base
+        ...pageEntities
+      });
 
-    for (let i = 0; i < textChunks.length; i += EMBEDDING_BATCH_SIZE) {
-      const batchEnd = Math.min(i + EMBEDDING_BATCH_SIZE, textChunks.length);
-      const batch = textChunks.slice(i, batchEnd);
-
-      try {
-        // Generate embeddings for this batch
-        const batchTexts = batch.map(c => c.text);
-
-        // Validate batch size before embedding
-        const batchTokens = Math.ceil(batchTexts.reduce((sum, t) => sum + t.length, 0) / ESTIMATED_CHARS_PER_TOKEN);
-        if (batchTokens > MAX_TOKENS_PER_REQUEST * 0.95) {
-          logger.warn(`⚠️ Batch exceeds token limit (${batchTokens}/${MAX_TOKENS_PER_REQUEST}), processing individually...`);
-          // Process chunks individually
-          const vectors = [];
-          let modelVersion: string | undefined;
-          for (const text of batchTexts) {
-            const chunkTokens = Math.ceil(text.length / ESTIMATED_CHARS_PER_TOKEN);
-            if (chunkTokens > MAX_TOKENS_PER_REQUEST * 0.9) {
-              logger.warn(`⚠️ Single chunk exceeds limit (${chunkTokens} tokens), using zero vector`);
-              vectors.push(new Array(1536).fill(0));
-            } else {
-              const embedRes = await aiService.embed([text]);
-              const vector = Array.isArray(embedRes) ? embedRes[0].vector : embedRes.vector;
-              vectors.push(vector);
-              if (!modelVersion) {
-                modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-              }
-            }
-          }
-
-          // Get S3 download URL
-          const s3Url = await getS3DownloadUrl(key, 86400, undefined, bucket); // 24 hour expiry
-
-          // Index each chunk
-          const now = new Date().toISOString();
-          for (let j = 0; j < batch.length; j++) {
-            const chunkData = batch[j];
-            const chunk_id = uuidv4();
-
-            await indexChunk({
-              chunk_id,
-              doc_id: itemId || key,
-              s3_url: s3Url,
-              s3_key: key,
-              text: chunkData.text,
-              page_start: chunkData.startIndex,
-              page_end: chunkData.endIndex,
-              page_number: chunkData.pageNumber,
-              section_title: chunkData.sectionTitle,
-              clause_number: chunkData.clauseNumber,
-              source_context: chunkData.sourceContext,
-              start_index: chunkData.startIndex,
-              end_index: chunkData.endIndex,
-              embedding: vectors[j],
-              model_version: String(modelVersion || ''),
-              created_at: now,
-            });
-
-            indexedCount++;
-          }
-          continue;
-        }
-
-        const embedRes = await aiService.embed(batchTexts);
-        const vectors = Array.isArray(embedRes) ? embedRes.map(e => e.vector) : [embedRes.vector];
-        const modelVersion = Array.isArray(embedRes) ? (embedRes[0] as any)?.model : (embedRes as any)?.model;
-
-        // Get S3 download URL
-        const s3Url = await getS3DownloadUrl(key, 86400, undefined, bucket); // 24 hour expiry
-
-        // Index each chunk
-        const now = new Date().toISOString();
-        for (let j = 0; j < batch.length; j++) {
-          const chunkData = batch[j];
-          const chunk_id = uuidv4();
-
-          await indexChunk({
-            chunk_id,
-            doc_id: itemId || key,
-            s3_url: s3Url,
-            s3_key: key,
-            text: chunkData.text,
-            page_start: chunkData.startIndex,
-            page_end: chunkData.endIndex,
-            page_number: chunkData.pageNumber,
-            section_title: chunkData.sectionTitle,
-            clause_number: chunkData.clauseNumber,
-            source_context: chunkData.sourceContext,
-            start_index: chunkData.startIndex,
-            end_index: chunkData.endIndex,
-            embedding: vectors[j],
-            model_version: String(modelVersion || ''),
-            created_at: now,
-          });
-
-          indexedCount++;
-        }
-
-        // Free memory after each batch
-        optimizeMemory();
-
-      } catch (batchError) {
-        logger.error(`❌ Failed to process batch ${Math.floor(i / EMBEDDING_BATCH_SIZE) + 1}:`, batchError);
-        throw batchError;
+      for (const chunkData of pageChunks) {
+        const chunkIdx = textChunks.indexOf(chunkData);
+        const vector = vectors[chunkIdx] || new Array(1536).fill(0);
+        
+        await indexChunk({
+          chunk_id: uuidv4(),
+          doc_id: docIdForIndex,
+          page_id, // Parent Link
+          s3_url: s3Url,
+          s3_key: key,
+          text: chunkData.text,
+          page_number: pageNum,
+          section_title: chunkData.sectionTitle,
+          clause_number: chunkData.clauseNumber,
+          source_context: chunkData.sourceContext,
+          embedding: vector,
+          model_version: String(modelVersion || ''),
+          created_at: now,
+          // Precision context inheritance
+          events: pageEntities.events,
+          incidents: pageEntities.incidents,
+          people_involved: pageEntities.people_involved,
+          user_access_list: userAccessList,
+          relationships: pageEntities.relationships,
+          citations: pageEntities.citations,
+          sequence_number: (pageNum * 1000) + pageChunks.indexOf(chunkData)
+        });
+        totalIndexed++;
       }
     }
 
-    logger.info(`✅ Indexed: ${indexedCount} chunks`);
+    logger.info(`✅ Indexed: ${totalIndexed} chunks`);
 
     // Step 7: Cleanup
     if (workdir) {

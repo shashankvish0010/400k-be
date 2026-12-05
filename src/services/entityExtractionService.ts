@@ -12,21 +12,30 @@ export interface ExtractedEntities {
   case_names?: string[];       // Case name references
   topics?: string[];           // Legal topics
   case_numbers?: string[];     // Case/docket numbers
-  language?: string[];         // Detected languages (ISO 639-1 codes: en, ko, hi, etc.)
+  language?: string[];         // Detected languages (ISO 639-1)
+  events?: string[];           // Key events (Bank Transfer, Signing)
+  incidents?: string[];        // Negative incidents (Fraud, Corruption)
+  people_involved?: string[];  // Names of individuals
+  emails_involved?: string[];  // Email addresses
+  locations?: string[];        // Cities, addresses
+  // Phase 2: Relationship Triplets
+  relationships?: Array<{ subject: string; predicate: string; object: string }>;
+  // Phase 3: Citation Engine
+  citations?: string[];
 }
 
 /**
  * Extract entities from text using GPT-4
  * Uses a fast, focused extraction prompt
  */
-export async function extractEntitiesFromText(text: string): Promise<ExtractedEntities> {
+export async function extractEntitiesFromText(text: string, maxChars: number = 10000): Promise<ExtractedEntities> {
   // For very short text, skip extraction
   if (!text || text.trim().length < 100) {
     return {};
   }
 
-  // Truncate very long text to first 3000 chars for efficiency
-  const textToAnalyze = text.length > 3000 ? text.substring(0, 3000) + '...' : text;
+  // Truncate text for efficiency (e.g., 3000 for chunks, 10000 for pages)
+  const textToAnalyze = text.length > maxChars ? text.substring(0, maxChars) + '...' : text;
 
   const systemPrompt = ENTITY_EXTRACTION_SYSTEM_PROMPT;
   const userPrompt = getEntityExtractionUserPrompt(textToAnalyze);
@@ -78,6 +87,15 @@ export async function extractEntitiesFromText(text: string): Promise<ExtractedEn
     if (entities.topics && entities.topics.length > 0) cleaned.topics = entities.topics;
     if (entities.case_numbers && entities.case_numbers.length > 0) cleaned.case_numbers = entities.case_numbers;
     if (entities.language && entities.language.length > 0) cleaned.language = entities.language;
+    if (entities.events && entities.events.length > 0) cleaned.events = entities.events;
+    if (entities.incidents && entities.incidents.length > 0) cleaned.incidents = entities.incidents;
+    if (entities.people_involved && entities.people_involved.length > 0) cleaned.people_involved = entities.people_involved;
+    if (entities.emails_involved && entities.emails_involved.length > 0) cleaned.emails_involved = entities.emails_involved;
+    if (entities.locations && entities.locations.length > 0) cleaned.locations = entities.locations;
+    if (entities.relationships && entities.relationships.length > 0) {
+      cleaned.relationships = entities.relationships.filter(r => r.subject && r.predicate && r.object);
+    }
+    if (entities.citations && entities.citations.length > 0) cleaned.citations = entities.citations;
 
     return cleaned;
   } catch (error: any) {
